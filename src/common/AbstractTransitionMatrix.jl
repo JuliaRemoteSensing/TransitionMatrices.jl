@@ -93,7 +93,20 @@ Parameters:
 - `φᵢ`: the incidence azimuthal angle in radians.
 - `ϑₛ`: the scattering zenith angle in radians.
 - `φₛ`: the scattering azimuthal angle in radians.
-- `λ`: the wavelength of the incident wave in the host medium. Default to 2π.
+- `λ`: the wavelength of the incident wave in the host medium. Default to `2π`.
+
+The angles `(ϑᵢ, φᵢ)` and `(ϑₛ, φₛ)` specify the propagation unit vectors
+``\hat{\mathbf{n}}(\vartheta,\varphi) = (\sin\vartheta\cos\varphi, \sin\vartheta\sin\varphi, \cos\vartheta)``.
+In particular:
+- **Forward scattering** (``\hat{\mathbf{n}}^{\text{sca}} = \hat{\mathbf{n}}^{\text{inc}}``):
+  `ϑₛ = ϑᵢ`, `φₛ = φᵢ`.
+- **Exact backscattering** (``\hat{\mathbf{n}}^{\text{sca}} = -\hat{\mathbf{n}}^{\text{inc}}``):
+  `ϑₛ = π - ϑᵢ`, `φₛ = mod(φᵢ + π, 2π)`.
+
+Because `amplitude_matrix` divides by ``k_1 = 2\pi / \lambda``, the returned matrix ``\mathbf{S}``
+has dimensions of **length** (in the same unit as `λ`), so the backscattering cross section is
+``\sigma_{\text{back}} = 4\pi |S|^2`` (with no extra ``1/k_1^2`` factor). With the default
+`λ = 2π` (``k_1 = 1``), the returned matrix is the dimensionless ``k_1 \mathbf{S}``.
 
 For a general T-Matrix, Mishchenko et al. (2002), Eqs. (5.11)–(5.17), is used as a fallback.
 

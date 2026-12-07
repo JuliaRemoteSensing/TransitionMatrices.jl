@@ -14,9 +14,11 @@ Parameters:
 - `φᵢ`: the azimuth angle of the incident wave.
 - `ϑₛ`: the zenith angle of the scattered wave.
 - `φₛ`: the azimuth angle of the scattered wave.
-- `λ`: the wavelength of the incident wave in the host medium. Default to 2π.
+- `λ`: the wavelength of the incident wave in the host medium. Default to `2π` (returning dimensionless ``k_1\mathbf{S}``; pass the physical `λ` for length-valued ``\mathbf{S}``).
 - `rot`: the rotation of the scatterer.
 
+For exact backscattering (``\hat{\mathbf{n}}^{\text{sca}} = -\hat{\mathbf{n}}^{\text{inc}}``),
+use `ϑₛ = π - ϑᵢ` and `φₛ = mod(φᵢ + π, 2π)`.
 """
 function amplitude_matrix(axi::AxisymmetricTransitionMatrix{CT, N, V, T}, ϑᵢ, φᵢ, ϑₛ, φₛ;
         λ = 2π,

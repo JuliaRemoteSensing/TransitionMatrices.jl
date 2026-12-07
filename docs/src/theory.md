@@ -58,10 +58,12 @@ x = k r = \frac{2\pi r}{\lambda}.
 ```
 
 The refractive index `m` passed to a shape is **relative** to the host medium
-(``m = m_\text{particle}/m_\text{host}``); a complex `m` carries absorption in
-its imaginary part. The default wavelength in the API is ``\lambda = 2\pi``, for
-which ``k = 1`` and the size parameter equals the radius numerically — convenient
-for quick experiments.
+(``m = m_\text{particle}/m_\text{host}``). Following MTL's ``e^{-i\omega t}``
+time-harmonic convention, passive absorbing media have a **non-negative**
+imaginary part (``\operatorname{Im}(m) \ge 0``; a negative imaginary part acts
+as an amplifying medium and yields negative absorption). The default wavelength
+in the API is ``\lambda = 2\pi``, for which ``k = 1`` and the size parameter
+equals the radius numerically — convenient for quick experiments.
 
 The truncation order needed for convergence grows with the size parameter
 (roughly ``n_{\max} \gtrsim x + c\,x^{1/3}``), which is why large particles are
@@ -101,8 +103,17 @@ matrix ``\mathbf{S}`` maps the incident to the scattered transverse field
     \begin{bmatrix} E_\vartheta^{\text{inc}} \\ E_\varphi^{\text{inc}} \end{bmatrix}.
 ```
 
-[`amplitude_matrix`](@ref) returns ``\mathbf{S}`` for given incidence/scattering
-angles.
+[`amplitude_matrix`](@ref) returns ``\mathbf{S}`` for given incidence and
+scattering propagation directions ``(\vartheta_i, \varphi_i)`` and
+``(\vartheta_s, \varphi_s)`` in spherical coordinates. Forward scattering is
+``(\vartheta_s, \varphi_s) = (\vartheta_i, \varphi_i)``, while **exact
+backscattering** (``\hat{\mathbf{n}}^{\text{sca}} = -\hat{\mathbf{n}}^{\text{inc}}``)
+is ``(\vartheta_s, \varphi_s) = (\pi - \vartheta_i,\; \varphi_i + \pi \bmod 2\pi)``.
+When the physical wavelength `λ` is supplied, ``\mathbf{S}`` carries units of
+length (the same unit as `λ`), so the backscattering cross section is
+``\sigma_\text{back} = 4\pi |S|^2`` without an extra ``1/k^2`` factor; with the
+default `λ = 2π` (``k = 1``), [`amplitude_matrix`](@ref) returns the
+dimensionless matrix ``k\,\mathbf{S}``.
 
 ### Phase (Mueller) matrix
 

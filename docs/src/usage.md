@@ -94,9 +94,10 @@ and the regime:
 | --- | --- |
 | Sphere or coated sphere | Mie (`bhmie` / `bhcoat`) — analytic and exact |
 | Axisymmetric, moderate size and aspect ratio | bare `transition_matrix(s, λ)` (auto-converged classic EBCM) |
-| High-aspect-ratio **spheroid** | [`Iterative(EBCM; stable = true)`](@ref Iterative) (see the next section) |
+| High-aspect-ratio or plasmonic **spheroid** | [`Iterative(EBCM; stable = true)`](@ref Iterative) (see the next section) |
+| Subwavelength metallic / plasmonic **cylinder** | [`EBCM`](@ref) (with `Double64` / `Arb` if aspect ratio is high) — standard IITM converges slowly for strongly negative permittivity |
 | Non-axisymmetric shape (e.g. a prism) | [`IITM`](@ref) — the only built-in route |
-| Axisymmetric but EBCM ill-conditioned | [`IITM`](@ref) |
+| Large dielectric axisymmetric particle where EBCM is ill-conditioned | [`IITM`](@ref) |
 | Many wavelengths / refractive indices for **one** shape | [`ShMatrix`](@ref) / [`prepare_sh`](@ref) — prepare once, reuse |
 
 Two orthogonal knobs control accuracy in hard cases:
