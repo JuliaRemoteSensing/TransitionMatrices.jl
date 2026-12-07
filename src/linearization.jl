@@ -20,25 +20,28 @@ end
 """
     MieLinearization()
 
-Backend marker for future analytical derivatives of Mie transition matrices.
+Backend marker for analytical forward-tangent derivatives of Mie transition
+matrices and observables with respect to sphere radius, wavelength, and
+refractive index.
 """
 struct MieLinearization <: AbstractLinearizationBackend end
 
 """
     EBCMLinearization()
 
-Backend marker for linearized EBCM transition matrices. The current supported
-slice uses analytical `P`/`U` derivatives for fixed-order, fixed-quadrature
-Spheroid, Chebyshev, and Cylinder problems, then propagates those derivatives
-through the analytical EBCM matrix identity.
+Backend marker for linearized EBCM transition matrices. Uses analytical `P`/`U`
+derivatives for fixed-order, fixed-quadrature `Spheroid`, `Chebyshev`, and
+`Cylinder` problems, then propagates those derivatives through the analytical
+EBCM matrix identity.
 """
 struct EBCMLinearization <: AbstractLinearizationBackend end
 
 """
     IITMLinearization([variant])
 
-Backend marker for future analytical derivatives of IITM transition matrices.
-`variant` distinguishes `:axisymmetric`, `:nfold`, `:arbitrary`, or `:auto`.
+Backend marker for analytical forward-tangent derivatives of fixed-geometry
+IITM transition matrices and observables. `variant` distinguishes
+`:axisymmetric`, `:nfold`, `:arbitrary`, or `:auto`.
 """
 struct IITMLinearization <: AbstractLinearizationBackend
     variant::Symbol
@@ -77,9 +80,22 @@ function LinearizationProblem(x::AbstractVector; variables, rebuild)
     return LinearizationProblem(rebuild, x; variables)
 end
 
+"""
+    variables(problem::LinearizationProblem) -> Tuple{Symbol, ...}
+    variables(result::LinearizationResult) -> Tuple{Symbol, ...}
+
+Return the tuple of parameter names associated with `problem` or `result`.
+"""
 variables(problem::LinearizationProblem) = problem.variables
 Base.length(problem::LinearizationProblem) = length(problem.x)
 Base.getindex(problem::LinearizationProblem, i) = problem.x[i]
+
+"""
+    rebuild(problem::LinearizationProblem, x = problem.x)
+
+Evaluate `problem.rebuild(x)` to construct the physical scattering problem for
+parameter vector `x`.
+"""
 rebuild(problem::LinearizationProblem, x = problem.x) = problem.rebuild(x)
 
 """
@@ -103,20 +119,20 @@ end
 
 variables(result::LinearizationResult) = result.variables
 
-"""
-    derivative(result, i)
-    derivative(result, variable)
-
-Return the derivative slice for the `i`th variable, or for the named
-`variable`. If the Jacobian stores parameter derivatives along its last
-dimension, the returned object is a view of that slice.
-"""
 function _linearization_variable_index(vars, variable::Symbol)
     i = findfirst(isequal(variable), vars)
     isnothing(i) && throw(ArgumentError("unknown linearization variable: $variable"))
     return i
 end
 
+"""
+    derivative(result::LinearizationResult, i::Integer)
+    derivative(result::LinearizationResult, variable::Symbol)
+
+Return the derivative slice for the `i`th variable, or for the named
+`variable`. If the Jacobian stores parameter derivatives along its last
+dimension, the returned object is a view of that slice.
+"""
 function derivative(result::LinearizationResult, i::Integer)
     1 <= i <= length(result.variables) || throw(BoundsError(result.variables, i))
     J = result.jacobian

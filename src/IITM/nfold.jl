@@ -20,7 +20,7 @@ Keyword arguments:
 
 Returns:
 
-- `𝐓`: an `AxisymmetricTransitionMatrix` struct representing the T-Matrix.
+- `𝐓`: a `TransitionMatrix` struct representing the T-Matrix.
 """
 function transition_matrix_iitm(s::AbstractNFoldShape{N, T, CT}, λ, nₘₐₓ, Nr, Nϑ,
         Nφ; rₘᵢₙ = rmin(s)) where {N, T, CT}

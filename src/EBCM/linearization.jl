@@ -1,3 +1,9 @@
+# ── Analytical forward-tangent linearization for axisymmetric EBCM ───────────
+#
+# Propagates parameter tangents through the Gauss–Legendre surface quadrature,
+# Riccati–Bessel and Wigner-d tables, and `𝐏`/`𝐔` surface integrals, then
+# applies ∂𝐓 = -(∂𝐏 + 𝐓 · ∂𝐔) · 𝐔⁻¹ without finite-differencing the solver.
+
 const _EBCM_SPHEROID_LINEARIZATION_VARIABLES = (:a, :c, :mᵣ, :mᵢ, :λ)
 const _EBCM_CHEBYSHEV_LINEARIZATION_VARIABLES = (:r₀, :ε, :mᵣ, :mᵢ, :λ)
 const _EBCM_CYLINDER_LINEARIZATION_VARIABLES = (:r, :h, :mᵣ, :mᵢ, :λ)

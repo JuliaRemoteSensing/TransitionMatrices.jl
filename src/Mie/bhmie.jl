@@ -17,7 +17,7 @@ Inputs:
 
 Keyword arguments:
 
-- `nₘₐₓ`: Maximum order of the Mie coefficients. Default to ``\max(x + 4\sqrt{3}{x} + 2, |m|x)``.
+- `nₘₐₓ`: Maximum order of the Mie coefficients. Default to ``\max(x + 4\sqrt[3]{x} + 2, |m|x)``.
 
 Outputs:
 

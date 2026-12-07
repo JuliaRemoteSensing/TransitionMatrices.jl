@@ -311,14 +311,11 @@ function ebcm_matrices_m₀(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐₓ,
     ψₛ = zeros(CT, ng, nₘₐₓ)
     zₛ = zeros(CT, nₘₐₓ + nₑₓₜᵣₐ, ng)
     ψₛ′ = similar(ψₛ)
-    χₛ = similar(ψₛ)
-    χₛ′ = similar(ψₛ)
 
     Threads.@threads for i in 1:ng
         kₛr = k * s.m * r[i]
         ricattibesselj!(view(ψₛ, i, :), view(ψₛ′, i, :), view(zₛ, :, i), nₘₐₓ, nₑₓₜᵣₐ,
             kₛr)
-        ricattibessely!(view(χₛ, i, :), view(χₛ′, i, :), nₘₐₓ, kₛr)
     end
 
     d = OffsetArray(zeros(T, Ng, nₘₐₓ + 1), 1:Ng, 0:nₘₐₓ)
@@ -444,7 +441,7 @@ function ebcm_matrices_m₀(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐₓ,
     if reuse
         # `Fmats` (the per-quadrature-point F⁺ matrices) depend only on s.m, k and
         # r[i] — not on m — so they are computed once here and reused for all m>0.
-        cache = x, w, r, r′, ϑ, a, A, ψ, ψ′, χ, χ′, ψₛ, ψₛ′, χₛ, χₛ′, Fmats
+        cache = x, w, r, r′, ϑ, a, A, ψ, ψ′, χ, χ′, ψₛ, ψₛ′, Fmats
         return 𝐏, 𝐔, cache
     end
 
@@ -489,7 +486,7 @@ function ebcm_matrices_m(m, s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐₓ,
     ng = sym ? Ng ÷ 2 : Ng
 
     if !isnothing(cache)
-        _, w, r, r′, ϑ, a, A, ψ, ψ′, χ, χ′, ψₛ, ψₛ′, _, _, Fmats = cache
+        _, w, r, r′, ϑ, a, A, ψ, ψ′, χ, χ′, ψₛ, ψₛ′, Fmats = cache
         return _transition_matrix_m_core(m, s, k, nₘₐₓ, Ng, nₘᵢₙ, nn, ng, sym, zerofn,
             w, r, r′, ϑ, a, A, ψ, ψ′, χ, χ′, ψₛ, ψₛ′, Fmats)
     else

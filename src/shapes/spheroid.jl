@@ -3,8 +3,8 @@ A spheroidal scatterer.
 
 Attributes:
 
-- `a`: the length of the semi-major axis.
-- `c`: the length of the semi-minor axis.
+- `a`: equatorial semi-axis length (in the `x`-`y` plane).
+- `c`: polar semi-axis length (along the `z` rotational symmetry axis).
 - `m`: the relative complex refractive index.
 """
 struct Spheroid{T, CT} <: AbstractAxisymmetricShape{T, CT}

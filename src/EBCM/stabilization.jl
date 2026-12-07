@@ -59,8 +59,8 @@ end
 @doc raw"""
     _γ(n, a) -> Rational{BigInt}
 
-``\gamma_{n,a}``: coefficient of ``z^{2a-n}`` in the series of ``\chi_n(z) = -z y_n(z)``
-(DLMF 10.53.2).
+``\gamma_{n,a}``: coefficient of ``z^{2a-n}`` in the series of ``\chi_n(z) = z y_n(z)``
+(negated DLMF 10.53.2, matching this package's `ricattibessely` sign convention).
 """
 function _γ(n::Integer, a::Integer)
     # This package uses χ_n(z) = z·y_n(z) (NO minus sign; see `ricattibessely`),

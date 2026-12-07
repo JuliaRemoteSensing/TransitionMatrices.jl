@@ -1,3 +1,10 @@
+# ── Analytical forward-tangent linearization for fixed-geometry IITM ─────────
+#
+# Supports axisymmetric, N-fold, and arbitrary shapes with fixed geometry
+# (differentiating with respect to wavelength and real/imaginary refractive
+# index). Propagates tangents from the inscribed-sphere Mie seed through each
+# spherical-shell resolvent `𝐐` and invariant-imbedding Riccati update.
+
 const _IITM_FIXED_GEOMETRY_LINEARIZATION_VARIABLES = (:mᵣ, :mᵢ, :λ)
 
 function _iitm_variable_list_message(canonical)
