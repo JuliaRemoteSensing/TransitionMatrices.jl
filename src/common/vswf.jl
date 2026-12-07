@@ -20,7 +20,7 @@
 # scattered field, valid outside the circumscribing sphere).
 #
 # The radial factors are obtained from the package's Riccati–Bessel routines
-# (`ricattibesselj`, `ricattibessely`):
+# (`riccatibesselj`, `riccatibessely`):
 #   jₙ(x) = ψₙ(x)/x,  yₙ(x) = χₙ(x)/x,  hₙ⁽¹⁾(x) = jₙ(x) + i yₙ(x),
 #   [x·zₙ(x)]′/x = ψ′ₙ(x)/x      (regular)   resp.   (ψ′ₙ + i χ′ₙ)/x   (outgoing).
 #
@@ -76,12 +76,12 @@ function _vswf_radial(kind::Symbol, nₘₐₓ::Integer, x::Number)
     _is_regular_origin(kind, x, T) && return _regular_vswf_radial_origin(T, nₘₐₓ, x)
 
     if kind === :regular
-        ψ, ψ′ = ricattibesselj(nₘₐₓ, estimate_ricattibesselj_extra_terms(nₘₐₓ, x), x)
+        ψ, ψ′ = riccatibesselj(nₘₐₓ, estimate_riccatibesselj_extra_terms(nₘₐₓ, x), x)
         zₙ = ψ ./ x
         xzₙ′ = ψ′ ./ x
     elseif kind === :outgoing
-        ψ, ψ′ = ricattibesselj(nₘₐₓ, estimate_ricattibesselj_extra_terms(nₘₐₓ, x), x)
-        χ, χ′ = ricattibessely(nₘₐₓ, x)
+        ψ, ψ′ = riccatibesselj(nₘₐₓ, estimate_riccatibesselj_extra_terms(nₘₐₓ, x), x)
+        χ, χ′ = riccatibessely(nₘₐₓ, x)
         zₙ = (ψ .+ im .* χ) ./ x
         xzₙ′ = (ψ′ .+ im .* χ′) ./ x
     else

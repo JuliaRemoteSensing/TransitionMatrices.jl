@@ -254,7 +254,7 @@ is expanded in radiating vector spherical wave functions with coefficients
 the total external field is ``\mathbf{E}_\text{inc} + \mathbf{E}_\text{sca}``.
 
 The incident plane wave propagates along ``\hat{\mathbf n} = (\vartheta_\text{inc},
-\varphi_\text{inc})`` with a Jones polarization `(Eθ, Eφ)` in the spherical basis
+\varphi_\text{inc})`` with a Jones polarization `(Eϑ, Eφ)` in the spherical basis
 ``(\hat{\boldsymbol\vartheta}, \hat{\boldsymbol\varphi})`` at that direction. Field
 points are Cartesian (any `AbstractVector` of length 3); the polar axis is `+z`.
 
@@ -263,19 +263,19 @@ points are Cartesian (any `AbstractVector` of length 3); the polar axis is `+z`.
 λ = 2π
 
 # +z propagation, x-polarized (θ̂ at ϑ=0 is x̂):
-ϑ_inc, φ_inc, Eθ, Eφ = 0.0, 0.0, 1.0 + 0im, 0.0im
+ϑ_inc, φ_inc, Eϑ, Eφ = 0.0, 0.0, 1.0 + 0im, 0.0im
 r⃗ = [4.0, 0.0, 3.0]                                   # a point outside the particle
 
-E_inc = incident_field(λ, ϑ_inc, φ_inc, Eθ, Eφ, r⃗)   # analytic plane wave
-E_sca = scattered_field(𝐓, λ, ϑ_inc, φ_inc, Eθ, Eφ, r⃗)
-E_tot = total_field(𝐓, λ, ϑ_inc, φ_inc, Eθ, Eφ, r⃗)   # = E_inc + E_sca
+E_inc = incident_field(λ, ϑ_inc, φ_inc, Eϑ, Eφ, r⃗)   # analytic plane wave
+E_sca = scattered_field(𝐓, λ, ϑ_inc, φ_inc, Eϑ, Eφ, r⃗)
+E_tot = total_field(𝐓, λ, ϑ_inc, φ_inc, Eϑ, Eφ, r⃗)   # = E_inc + E_sca
 ```
 
 When evaluating a **dense grid** of field points, compute the scattered
 coefficients once and reuse them:
 
 ```julia
-p, q = scattering_coefficients(𝐓, ϑ_inc, φ_inc, Eθ, Eφ)
+p, q = scattering_coefficients(𝐓, ϑ_inc, φ_inc, Eϑ, Eφ)
 field = [scattered_field(p, q, λ, [x, 0.0, z]) for z in zs, x in xs]
 ```
 
@@ -296,10 +296,10 @@ external [`total_field`](@ref) across the surface:
 x, mᵣ = 3.0, 1.5 + 0.05im                        # size parameter and index
 r⃗ = [0.3, 0.2, 0.5]                              # a point inside the sphere
 
-E_in = internal_field(x, mᵣ, λ, ϑ_inc, φ_inc, Eθ, Eφ, r⃗)
+E_in = internal_field(x, mᵣ, λ, ϑ_inc, φ_inc, Eϑ, Eφ, r⃗)
 
 # reuse the coefficients across a dense interior grid:
-c, d = internal_coefficients(x, mᵣ, ϑ_inc, φ_inc, Eθ, Eφ)
+c, d = internal_coefficients(x, mᵣ, ϑ_inc, φ_inc, Eϑ, Eφ)
 E_in = internal_field(c, d, mᵣ, λ, r⃗)
 ```
 
@@ -309,9 +309,9 @@ azimuthal block), via the shape-based methods:
 
 ```julia
 spheroid = Spheroid(1.0, 2.0, 1.4 + 0.02im)
-E_in = internal_field(spheroid, λ, nmax, Ng, ϑ_inc, φ_inc, Eθ, Eφ, r⃗)
+E_in = internal_field(spheroid, λ, nₘₐₓ, Ng, ϑ_inc, φ_inc, Eϑ, Eφ, r⃗)
 # or, reused across a grid:
-c, d = internal_coefficients(spheroid, λ, nmax, Ng, ϑ_inc, φ_inc, Eθ, Eφ)
+c, d = internal_coefficients(spheroid, λ, nₘₐₓ, Ng, ϑ_inc, φ_inc, Eϑ, Eφ)
 E_in = internal_field(c, d, spheroid.m, λ, r⃗)
 ```
 
@@ -320,9 +320,9 @@ E_in = internal_field(c, d, spheroid.m, λ, r⃗)
     (radius `rmin(shape)`); empirically it stays stable and physical throughout the
     interior (it does **not** diverge past the inscribed sphere). The binding limit
     is instead EBCM ``\mathbf{Q}``-matrix conditioning at high aspect ratio with
-    high `nmax` — since ``\mathbf{c} = \tfrac12\mathbf{Q}^{-1}\mathbf{a}`` inherits
+    high `nₘₐₓ` — since ``\mathbf{c} = \tfrac12\mathbf{Q}^{-1}\mathbf{a}`` inherits
     ``\mathbf{Q}^{-1}``, the same Float64 cancellation that limits the T-matrix
-    corrupts the coefficients everywhere — so keep `nmax`/aspect where the T-matrix
+    corrupts the coefficients everywhere — so keep `nₘₐₓ`/aspect where the T-matrix
     is reliable. The convention is validated against Mie on the degenerate sphere
     (`Spheroid(R, R, mᵣ)`); absolute accuracy beyond the inscribed sphere for
     non-spherical shapes is not independently verified.

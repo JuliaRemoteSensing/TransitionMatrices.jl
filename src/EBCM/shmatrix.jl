@@ -71,21 +71,21 @@ end
 
 # ── Precomputed coefficient tables (size/material-independent) ────────────────
 """
-    _sh_coeff_tables(nmax, B, R) -> NamedTuple(ψ, ψ′, χ, χ′)
+    _sh_coeff_tables(nₘₐₓ, B, R) -> NamedTuple(ψ, ψ′, χ, χ′)
 
 Build the radial power-series coefficient tables once (they depend only on the
 order and `B`, not on `k`/`mᵣ`), so a parameter sweep never re-runs the BigInt
-`_β`/`_γ` arithmetic. Each entry is an `OffsetVector` over `n = 1:nmax` of
+`_β`/`_γ` arithmetic. Each entry is an `OffsetVector` over `n = 1:nₘₐₓ` of
 `(base, coeffs)` from `_sh_series`.
 """
-function _sh_coeff_tables(nmax::Integer, B::Integer, ::Type{R}) where {R}
-    mk(kind) = OffsetArray([_sh_series(kind, n, B, R) for n in 1:nmax], 1:nmax)
+function _sh_coeff_tables(nₘₐₓ::Integer, B::Integer, ::Type{R}) where {R}
+    mk(kind) = OffsetArray([_sh_series(kind, n, B, R) for n in 1:nₘₐₓ], 1:nₘₐₓ)
     return (ψ = mk(:ψ), ψ′ = mk(:ψ′), χ = mk(:χ), χ′ = mk(:χ′))
 end
 
 # ── Per-evaluation power weighting ────────────────────────────────────────────
 @doc raw"""
-    _sh_weighted(tbl, nmin, nmax, z) -> OffsetVector of (base, w)
+    _sh_weighted(tbl, nₘᵢₙ, nₘₐₓ, z) -> OffsetVector of (base, w)
 
 Fold the argument power ``z^{\text{base}+2b}`` into the series coefficients, giving
 ``w[b+1] = \text{coeffs}[b+1]\cdot z^{\text{base}+2b}``, with `z = k` for the regular factor `f(kr)`
@@ -94,11 +94,11 @@ per order and reused across all integrands. Powers advance incrementally — no
 `^` in the hot loop. The `base` is kept so `_sh_conv` can index the
 shape moment by the correct `r`-power.
 """
-function _sh_weighted(tbl, nmin::Integer, nmax::Integer, z::Number)
+function _sh_weighted(tbl, nₘᵢₙ::Integer, nₘₐₓ::Integer, z::Number)
     z2 = z * z
-    Tz = typeof(z * one(eltype(tbl[nmin][2])))
-    out = OffsetArray(Vector{Tuple{Int, Vector{Tz}}}(undef, nmax - nmin + 1), nmin:nmax)
-    for n in nmin:nmax
+    Tz = typeof(z * one(eltype(tbl[nₘᵢₙ][2])))
+    out = OffsetArray(Vector{Tuple{Int, Vector{Tz}}}(undef, nₘₐₓ - nₘᵢₙ + 1), nₘᵢₙ:nₘₐₓ)
+    for n in nₘᵢₙ:nₘₐₓ
         base, cf = tbl[n]
         B = length(cf)
         w = Vector{Tz}(undef, B)
@@ -163,7 +163,7 @@ by every azimuthal block,
   ``Wq[i,q] = w_i r_i^q``          (for the `ππττ` family, which carries no `r′`)
 
 `gaussquad` and the ``r_i^q`` table do not depend on `m`, so hoisting them out of
-the per-`m` loop avoids recomputing them `nmax+1` times.
+the per-`m` loop avoids recomputing them `nₘₐₓ+1` times.
 
 The weights are also returned cast to the fast accumulation type
 `Tf = store<:IEEEFloat ? store : momtype` as `WRf`/`Wqf`: the catastrophic
@@ -211,7 +211,7 @@ function _sh_geometry(shape, Ng::Integer, qlo::Integer, qhi::Integer;
 end
 
 @doc raw"""
-    _sh_moments_m(geom, m, nmax; store) -> NamedTuple
+    _sh_moments_m(geom, m, nₘₐₓ; store) -> NamedTuple
 
 Compute the shape-only moment tables for azimuthal index `m` from the shared
 `_sh_geometry` `geom`, stored as `store` (default `Float64`). Families
@@ -234,7 +234,7 @@ the slow `momtype` accumulation. This is where most of the precompute time goes,
 so the split is the dominant speedup; it leaves results unchanged because the
 ``q \ge 0`` moments never needed the extra precision.
 """
-function _sh_moments_m(geom, m::Integer, nmax::Integer;
+function _sh_moments_m(geom, m::Integer, nₘₐₓ::Integer;
         store::Type{Ts} = Float64, vanish_negative::Bool = false) where {Ts}
     WR, Wq, WRf, Wqf = geom.WR, geom.Wq, geom.WRf, geom.Wqf
     R = eltype(WR)
@@ -244,7 +244,7 @@ function _sh_moments_m(geom, m::Integer, nmax::Integer;
     qlo, qhi = geom.qlo, geom.qhi
     Ng = length(ϑ)
     mm = Int(m)
-    nmin = max(1, mm)
+    nₘᵢₙ = max(1, mm)
     nq = qhi - qlo + 1
 
     # When the negative-power moments vanish analytically (spheroid), skip them
@@ -254,34 +254,34 @@ function _sh_moments_m(geom, m::Integer, nmax::Integer;
     qbulk_lo = vanish_negative ? -1 : 0
     qneg = vanish_negative ? (1:0) : (qlo:-1)
 
-    d = OffsetArray(zeros(R, Ng, nmax - mm + 1), 1:Ng, mm:nmax)
+    d = OffsetArray(zeros(R, Ng, nₘₐₓ - mm + 1), 1:Ng, mm:nₘₐₓ)
     τ = similar(d)
-    𝜋 = similar(d)
+    πₘₙ = similar(d)
     for i in 1:Ng
-        wigner_d_recursion!(view(d, i, :), 0, mm, nmax, ϑ[i]; deriv = view(τ, i, :))
-        for n in mm:nmax
-            𝜋[i, n] = pi_func(R, mm, n, ϑ[i]; d = d[i, n])
+        wigner_d_recursion!(view(d, i, :), 0, mm, nₘₐₓ, ϑ[i]; deriv = view(τ, i, :))
+        for n in mm:nₘₐₓ
+            πₘₙ[i, n] = pi_func(R, mm, n, ϑ[i]; d = d[i, n])
         end
     end
     # Fast-type copies of the angular functions for the well-conditioned q≥0 bulk.
     df = Tf === R ? d : Tf.(d)
     τf = Tf === R ? τ : Tf.(τ)
-    𝜋f = Tf === R ? 𝜋 : Tf.(𝜋)
+    πₘₙf = Tf === R ? πₘₙ : Tf.(πₘₙ)
 
-    Mτd = OffsetArray(zeros(Ts, nmax, nmax, nq), 1:nmax, 1:nmax, qlo:qhi)
-    Mπd = OffsetArray(zeros(Ts, nmax, nmax, nq), 1:nmax, 1:nmax, qlo:qhi)
-    Mππττ = OffsetArray(zeros(Ts, nmax, nq), 1:nmax, qlo:qhi)
+    Mτd = OffsetArray(zeros(Ts, nₘₐₓ, nₘₐₓ, nq), 1:nₘₐₓ, 1:nₘₐₓ, qlo:qhi)
+    Mπd = OffsetArray(zeros(Ts, nₘₐₓ, nₘₐₓ, nq), 1:nₘₐₓ, 1:nₘₐₓ, qlo:qhi)
+    Mππττ = OffsetArray(zeros(Ts, nₘₐₓ, nq), 1:nₘₐₓ, qlo:qhi)
 
     gτd = Vector{R}(undef, ng)
     gπd = Vector{R}(undef, ng)
     gτdf = Vector{Tf}(undef, ng)
     gπdf = Vector{Tf}(undef, ng)
-    for n in nmin:nmax, n′ in nmin:nmax
+    for n in nₘᵢₙ:nₘₐₓ, n′ in nₘᵢₙ:nₘₐₓ
         # q < 0: ill-conditioned, accumulate in momtype precision.
         @inbounds for i in 1:ng
             dᵢ = d[i, n′]
             gτd[i] = τ[i, n] * dᵢ
-            gπd[i] = 𝜋[i, n] * dᵢ
+            gπd[i] = πₘₙ[i, n] * dᵢ
         end
         @inbounds for q in qneg
             sτd = zero(R)
@@ -298,7 +298,7 @@ function _sh_moments_m(geom, m::Integer, nmax::Integer;
         @inbounds for i in 1:ng
             dᵢ = df[i, n′]
             gτdf[i] = τf[i, n] * dᵢ
-            gπdf[i] = 𝜋f[i, n] * dᵢ
+            gπdf[i] = πₘₙf[i, n] * dᵢ
         end
         @inbounds for q in qbulk_lo:qhi
             sτd = zero(Tf)
@@ -315,9 +315,9 @@ function _sh_moments_m(geom, m::Integer, nmax::Integer;
 
     gππττ = Vector{R}(undef, ng)
     gππττf = Vector{Tf}(undef, ng)
-    for n in nmin:nmax
+    for n in nₘᵢₙ:nₘₐₓ
         @inbounds for i in 1:ng
-            gππττ[i] = 𝜋[i, n]^2 + τ[i, n]^2
+            gππττ[i] = πₘₙ[i, n]^2 + τ[i, n]^2
         end
         @inbounds for q in qneg
             sm = zero(R)
@@ -327,7 +327,7 @@ function _sh_moments_m(geom, m::Integer, nmax::Integer;
             Mππττ[n, q] = Ts(sm)
         end
         @inbounds for i in 1:ng
-            gππττf[i] = 𝜋f[i, n]^2 + τf[i, n]^2
+            gππττf[i] = πₘₙf[i, n]^2 + τf[i, n]^2
         end
         @inbounds for q in qbulk_lo:qhi
             sm = zero(Tf)
@@ -338,13 +338,13 @@ function _sh_moments_m(geom, m::Integer, nmax::Integer;
         end
     end
 
-    return (; Mτd, Mπd, Mππττ, nmin, qlo, qhi, sym = geom.sym, ng)
+    return (; Mτd, Mπd, Mππττ, nₘᵢₙ, qlo, qhi, sym = geom.sym, ng)
 end
 
-# Default `q` band wide enough for every `m=0..nmax` integrand:
-#   lowest  : χ′_n·ψ_{n′}/(kr)²  → (-n-1)+(n′)-2 ≥ -(nmax+2)
-#   highest : ψ_n·ψ_{n′}         → (n+1)+(n′+1)+2(B-1) ≤ 2nmax+2B
-_sh_qband(nmax::Integer, B::Integer) = (-(nmax + 2), 2nmax + 2B)
+# Default `q` band wide enough for every `m=0..nₘₐₓ` integrand:
+#   lowest  : χ′_n·ψ_{n′}/(kr)²  → (-n-1)+(n′)-2 ≥ -(nₘₐₓ+2)
+#   highest : ψ_n·ψ_{n′}         → (n+1)+(n′+1)+2(B-1) ≤ 2nₘₐₓ+2B
+_sh_qband(nₘₐₓ::Integer, B::Integer) = (-(nₘₐₓ + 2), 2nₘₐₓ + 2B)
 
 # Bounds-safe moment lookup (terms outside the stored band are negligibly small
 # high-order tails / analytically absent low orders).
@@ -358,46 +358,46 @@ end
 
 # ── m=0 assembly from moments (mirrors `ebcm_matrices_m₀`) ────────────────────
 """
-    _sh_matrices_m₀(mom, coeffs, k, s, nmax, CT) -> (𝐏, 𝐔)
+    _sh_matrices_m₀(mom, coeffs, k, s, nₘₐₓ, CT) -> (𝐏, 𝐔)
 
 Reconstruct the `m=0` `𝐏` and `𝐔` blocks from the precomputed `m=0` moment
 tables `mom` and the size/material-independent coefficient tables `coeffs` at
 size parameter `k` and refractive index `s`. The algebra reproduces
 `ebcm_matrices_m₀` term by term.
 """
-function _sh_matrices_m₀(mom, coeffs, k::Real, s::Number, nmax::Integer,
+function _sh_matrices_m₀(mom, coeffs, k::Real, s::Number, nₘₐₓ::Integer,
         ::Type{CT}) where {CT}
     R = real(CT)
     sym = mom.sym
     qlo, qhi = mom.qlo, mom.qhi
     Mτd, Mππττ = mom.Mτd, mom.Mππττ
 
-    a = [n * (n + 1) for n in 1:nmax]
-    A = [√(R(2n + 1) / (2n * (n + 1))) for n in 1:nmax]
+    a = [n * (n + 1) for n in 1:nₘₐₓ]
+    A = [√(R(2n + 1) / (2n * (n + 1))) for n in 1:nₘₐₓ]
 
     sc = Complex{R}(s)
     kk = R(k)
     sk = sc * kk
-    Uψ = _sh_weighted(coeffs.ψ, 1, nmax, kk)
-    Uψ′ = _sh_weighted(coeffs.ψ′, 1, nmax, kk)
-    Uχ = _sh_weighted(coeffs.χ, 1, nmax, kk)
-    Uχ′ = _sh_weighted(coeffs.χ′, 1, nmax, kk)
-    Vψ = _sh_weighted(coeffs.ψ, 1, nmax, sk)
-    Vψ′ = _sh_weighted(coeffs.ψ′, 1, nmax, sk)
+    Uψ = _sh_weighted(coeffs.ψ, 1, nₘₐₓ, kk)
+    Uψ′ = _sh_weighted(coeffs.ψ′, 1, nₘₐₓ, kk)
+    Uχ = _sh_weighted(coeffs.χ, 1, nₘₐₓ, kk)
+    Uχ′ = _sh_weighted(coeffs.χ′, 1, nₘₐₓ, kk)
+    Vψ = _sh_weighted(coeffs.ψ, 1, nₘₐₓ, sk)
+    Vψ′ = _sh_weighted(coeffs.ψ′, 1, nₘₐₓ, sk)
 
-    𝐏 = zeros(CT, 2nmax, 2nmax)
-    𝐏₁₁ = view(𝐏, 1:nmax, 1:nmax)
-    𝐏₂₂ = view(𝐏, (nmax + 1):(2nmax), (nmax + 1):(2nmax))
-    𝐔 = zeros(CT, 2nmax, 2nmax)
-    𝐔₁₁ = view(𝐔, 1:nmax, 1:nmax)
-    𝐔₂₂ = view(𝐔, (nmax + 1):(2nmax), (nmax + 1):(2nmax))
+    𝐏 = zeros(CT, 2nₘₐₓ, 2nₘₐₓ)
+    𝐏₁₁ = view(𝐏, 1:nₘₐₓ, 1:nₘₐₓ)
+    𝐏₂₂ = view(𝐏, (nₘₐₓ + 1):(2nₘₐₓ), (nₘₐₓ + 1):(2nₘₐₓ))
+    𝐔 = zeros(CT, 2nₘₐₓ, 2nₘₐₓ)
+    𝐔₁₁ = view(𝐔, 1:nₘₐₓ, 1:nₘₐₓ)
+    𝐔₂₂ = view(𝐔, (nₘₐₓ + 1):(2nₘₐₓ), (nₘₐₓ + 1):(2nₘₐₓ))
 
     # Mdτ[n,n′,q] = Mτd[n′,n,q] exactly, so read Mτd with the orders swapped.
     Mτd_q(n, n′) = q -> _sh_lookup(Mτd, n, n′, q, qlo, qhi)
     Mdτ_q(n, n′) = q -> _sh_lookup(Mτd, n′, n, q, qlo, qhi)
     Mππττ_q(n) = q -> _sh_lookup(Mππττ, n, q, qlo, qhi)
 
-    for n in 1:nmax, n′ in 1:nmax
+    for n in 1:nₘₐₓ, n′ in 1:nₘₐₓ
 
         sym && isodd(n + n′) && continue
         if n != n′
@@ -449,48 +449,48 @@ end
 
 # ── m>0 assembly from moments (mirrors `_transition_matrix_m_core`) ───────────
 @doc raw"""
-    _sh_matrices_m(mom, coeffs, m, k, s, nmax, CT) -> (𝐏, 𝐔)
+    _sh_matrices_m(mom, coeffs, m, k, s, nₘₐₓ, CT) -> (𝐏, 𝐔)
 
-Reconstruct the `m`-th `𝐏` and `𝐔` blocks (``2nn \times 2nn``, ``nn = \text{nmax}-m+1`` for
+Reconstruct the `m`-th `𝐏` and `𝐔` blocks (``2nn \times 2nn``, ``nn = n_{\max}-m+1`` for
 ``m \ge 1``) from the precomputed moment tables `mom` for that `m` and the
 size/material-independent coefficient tables `coeffs`. The `K`-blocks use the
 ``M^{\pi d}`` family; the `L`-blocks reuse the same reconstruction as the `m=0` case
 (with the `m`-dependent Wigner functions baked into `mom`). The algebra
 reproduces `_transition_matrix_m_core` term by term.
 """
-function _sh_matrices_m(mom, coeffs, m::Integer, k::Real, s::Number, nmax::Integer,
+function _sh_matrices_m(mom, coeffs, m::Integer, k::Real, s::Number, nₘₐₓ::Integer,
         ::Type{CT}) where {CT}
     R = real(CT)
     sym = mom.sym
     qlo, qhi = mom.qlo, mom.qhi
     Mτd, Mπd, Mππττ = mom.Mτd, mom.Mπd, mom.Mππττ
     nₘᵢₙ = max(1, Int(m))
-    nn = nmax - nₘᵢₙ + 1
+    nn = nₘₐₓ - nₘᵢₙ + 1
 
-    a = OffsetArray([n * (n + 1) for n in nₘᵢₙ:nmax], nₘᵢₙ:nmax)
-    A = OffsetArray([√(R(2n + 1) / (2n * (n + 1))) for n in nₘᵢₙ:nmax], nₘᵢₙ:nmax)
+    a = OffsetArray([n * (n + 1) for n in nₘᵢₙ:nₘₐₓ], nₘᵢₙ:nₘₐₓ)
+    A = OffsetArray([√(R(2n + 1) / (2n * (n + 1))) for n in nₘᵢₙ:nₘₐₓ], nₘᵢₙ:nₘₐₓ)
 
     sc = Complex{R}(s)
     kk = R(k)
     sk = sc * kk
-    Uψ = _sh_weighted(coeffs.ψ, nₘᵢₙ, nmax, kk)
-    Uψ′ = _sh_weighted(coeffs.ψ′, nₘᵢₙ, nmax, kk)
-    Uχ = _sh_weighted(coeffs.χ, nₘᵢₙ, nmax, kk)
-    Uχ′ = _sh_weighted(coeffs.χ′, nₘᵢₙ, nmax, kk)
-    Vψ = _sh_weighted(coeffs.ψ, nₘᵢₙ, nmax, sk)
-    Vψ′ = _sh_weighted(coeffs.ψ′, nₘᵢₙ, nmax, sk)
+    Uψ = _sh_weighted(coeffs.ψ, nₘᵢₙ, nₘₐₓ, kk)
+    Uψ′ = _sh_weighted(coeffs.ψ′, nₘᵢₙ, nₘₐₓ, kk)
+    Uχ = _sh_weighted(coeffs.χ, nₘᵢₙ, nₘₐₓ, kk)
+    Uχ′ = _sh_weighted(coeffs.χ′, nₘᵢₙ, nₘₐₓ, kk)
+    Vψ = _sh_weighted(coeffs.ψ, nₘᵢₙ, nₘₐₓ, sk)
+    Vψ′ = _sh_weighted(coeffs.ψ′, nₘᵢₙ, nₘₐₓ, sk)
 
     𝐏 = zeros(CT, 2nn, 2nn)
-    𝐏₁₁ = OffsetArray(view(𝐏, 1:nn, 1:nn), nₘᵢₙ:nmax, nₘᵢₙ:nmax)
-    𝐏₁₂ = OffsetArray(view(𝐏, 1:nn, (nn + 1):(2nn)), nₘᵢₙ:nmax, nₘᵢₙ:nmax)
-    𝐏₂₁ = OffsetArray(view(𝐏, (nn + 1):(2nn), 1:nn), nₘᵢₙ:nmax, nₘᵢₙ:nmax)
-    𝐏₂₂ = OffsetArray(view(𝐏, (nn + 1):(2nn), (nn + 1):(2nn)), nₘᵢₙ:nmax, nₘᵢₙ:nmax)
+    𝐏₁₁ = OffsetArray(view(𝐏, 1:nn, 1:nn), nₘᵢₙ:nₘₐₓ, nₘᵢₙ:nₘₐₓ)
+    𝐏₁₂ = OffsetArray(view(𝐏, 1:nn, (nn + 1):(2nn)), nₘᵢₙ:nₘₐₓ, nₘᵢₙ:nₘₐₓ)
+    𝐏₂₁ = OffsetArray(view(𝐏, (nn + 1):(2nn), 1:nn), nₘᵢₙ:nₘₐₓ, nₘᵢₙ:nₘₐₓ)
+    𝐏₂₂ = OffsetArray(view(𝐏, (nn + 1):(2nn), (nn + 1):(2nn)), nₘᵢₙ:nₘₐₓ, nₘᵢₙ:nₘₐₓ)
 
     𝐔 = zeros(CT, 2nn, 2nn)
-    𝐔₁₁ = OffsetArray(view(𝐔, 1:nn, 1:nn), nₘᵢₙ:nmax, nₘᵢₙ:nmax)
-    𝐔₁₂ = OffsetArray(view(𝐔, 1:nn, (nn + 1):(2nn)), nₘᵢₙ:nmax, nₘᵢₙ:nmax)
-    𝐔₂₁ = OffsetArray(view(𝐔, (nn + 1):(2nn), 1:nn), nₘᵢₙ:nmax, nₘᵢₙ:nmax)
-    𝐔₂₂ = OffsetArray(view(𝐔, (nn + 1):(2nn), (nn + 1):(2nn)), nₘᵢₙ:nmax, nₘᵢₙ:nmax)
+    𝐔₁₁ = OffsetArray(view(𝐔, 1:nn, 1:nn), nₘᵢₙ:nₘₐₓ, nₘᵢₙ:nₘₐₓ)
+    𝐔₁₂ = OffsetArray(view(𝐔, 1:nn, (nn + 1):(2nn)), nₘᵢₙ:nₘₐₓ, nₘᵢₙ:nₘₐₓ)
+    𝐔₂₁ = OffsetArray(view(𝐔, (nn + 1):(2nn), 1:nn), nₘᵢₙ:nₘₐₓ, nₘᵢₙ:nₘₐₓ)
+    𝐔₂₂ = OffsetArray(view(𝐔, (nn + 1):(2nn), (nn + 1):(2nn)), nₘᵢₙ:nₘₐₓ, nₘᵢₙ:nₘₐₓ)
 
     # Mdτ[n,n′,q] = Mτd[n′,n,q] exactly, so read Mτd with the orders swapped.
     Mτd_q(n, n′) = q -> _sh_lookup(Mτd, n, n′, q, qlo, qhi)
@@ -498,7 +498,7 @@ function _sh_matrices_m(mom, coeffs, m::Integer, k::Real, s::Number, nmax::Integ
     Mπd_q(n, n′) = q -> _sh_lookup(Mπd, n, n′, q, qlo, qhi)
     Mππττ_q(n) = q -> _sh_lookup(Mππττ, n, q, qlo, qhi)
 
-    for n in nₘᵢₙ:nmax, n′ in nₘᵢₙ:nmax
+    for n in nₘᵢₙ:nₘₐₓ, n′ in nₘᵢₙ:nₘₐₓ
 
         if !(sym && iseven(n + n′))
             fπd = Mπd_q(n, n′)
@@ -568,7 +568,7 @@ end
 
 Precomputed shape-only moment tables for the Sh-matrix moment-separation method,
 returned by [`prepare_sh`](@ref). Holds the moments for every azimuthal index
-`m = 0:nmax`, which depend only on the particle geometry — not on the wavelength
+`m = 0:nₘₐₓ`, which depend only on the particle geometry — not on the wavelength
 or refractive index — so a single preparation feeds an arbitrarily long sweep of
 `transition_matrix(prep, λ, mᵣ)` evaluations cheaply.
 
@@ -580,7 +580,7 @@ still correct, but the `𝐔` reconstruction is not stabilized.
 """
 struct ShPreparation{ST, MT, CF}
     shape::ST
-    nmax::Int
+    nₘₐₓ::Int
     Ng::Int
     B::Int
     moments::MT
@@ -589,9 +589,9 @@ struct ShPreparation{ST, MT, CF}
 end
 
 @doc raw"""
-    prepare_sh(shape, nmax, Ng; B, momtype, store) -> ShPreparation
+    prepare_sh(shape, nₘₐₓ, Ng; B, momtype, store) -> ShPreparation
 
-Precompute the Sh-matrix shape-only moment tables for `shape` up to order `nmax`
+Precompute the Sh-matrix shape-only moment tables for `shape` up to order `nₘₐₓ`
 with `Ng` Gauss–Legendre points. The result is reused across many
 `transition_matrix(prep, λ, mᵣ)` calls (a wavelength / refractive-index sweep)
 at the cost of only a cheap coefficient×moment sum each.
@@ -602,7 +602,7 @@ Keyword arguments:
   the largest size parameter the reconstruction resolves (the series, like the
   `F⁺` evaluation, needs more terms as ``k\cdot r_{\max}\cdot|m_r|`` grows); it is fixed at
   preparation time because it determines the moment band. Default `max(30,
-  nmax+15)`.
+  nₘₐₓ+15)`.
 - `momtype`: precision used to accumulate the moments. The default (`nothing`)
   selects automatically: for a `Spheroid` the negative-power moments vanish
   analytically (the `F⁺` result), so they are set to zero and the whole
@@ -619,15 +619,15 @@ Keyword arguments:
 The analytic `𝐔` stabilization is enabled only for `Spheroid` (see
 [`ShPreparation`](@ref)).
 """
-function prepare_sh(shape::AbstractAxisymmetricShape{T}, nmax::Integer, Ng::Integer;
-        B::Integer = max(30, nmax + 15), momtype::Union{Nothing, Type} = nothing,
+function prepare_sh(shape::AbstractAxisymmetricShape{T}, nₘₐₓ::Integer, Ng::Integer;
+        B::Integer = max(30, nₘₐₓ + 15), momtype::Union{Nothing, Type} = nothing,
         store::Type = T) where {T}
     # Only the symmetry shortcut (folding the quadrature to Ng ÷ 2 for shapes with
     # an equatorial symmetry plane) requires an even Ng; see `_sh_geometry`.
     if has_symmetric_plane(shape)
         @assert iseven(Ng) "Ng must be even!"
     end
-    qlo, qhi = _sh_qband(nmax, B)
+    qlo, qhi = _sh_qband(nₘₐₓ, B)
 
     # For a spheroid the negative-r-power moments vanish analytically (the F⁺
     # result), so they can be set to zero and the whole precompute run in fast
@@ -639,9 +639,9 @@ function prepare_sh(shape::AbstractAxisymmetricShape{T}, nmax::Integer, Ng::Inte
     vanish_negative = vanish && (mt <: Base.IEEEFloat)
 
     geom = _sh_geometry(shape, Ng, qlo, qhi; momtype = mt, store)
-    moments = [_sh_moments_m(geom, m, nmax; store, vanish_negative) for m in 0:nmax]
-    coeffs = _sh_coeff_tables(nmax, B, store)
-    return ShPreparation(shape, Int(nmax), Int(Ng), Int(B), moments, coeffs, vanish)
+    moments = [_sh_moments_m(geom, m, nₘₐₓ; store, vanish_negative) for m in 0:nₘₐₓ]
+    coeffs = _sh_coeff_tables(nₘₐₓ, B, store)
+    return ShPreparation(shape, Int(nₘₐₓ), Int(Ng), Int(B), moments, coeffs, vanish)
 end
 
 """
@@ -654,7 +654,7 @@ precomputed moments. This is the cheap inner call of a parameter sweep; the
 expensive geometry quadrature was done once in `prepare_sh`.
 """
 function transition_matrix(prep::ShPreparation, λ::Real, mᵣ::Number)
-    nmax = prep.nmax
+    nₘₐₓ = prep.nₘₐₓ
     R = promote_type(eltype(prep.moments[1].Mτd), typeof(float(λ)),
         typeof(float(real(mᵣ))))
     CT = Complex{R}
@@ -662,15 +662,15 @@ function transition_matrix(prep::ShPreparation, λ::Real, mᵣ::Number)
     s = CT(mᵣ)
     coeffs = prep.coeffs
 
-    𝐓 = Vector{Matrix{CT}}(undef, nmax + 1)
-    𝐏, 𝐔 = _sh_matrices_m₀(prep.moments[1], coeffs, k, s, nmax, CT)
+    𝐓 = Vector{Matrix{CT}}(undef, nₘₐₓ + 1)
+    𝐏, 𝐔 = _sh_matrices_m₀(prep.moments[1], coeffs, k, s, nₘₐₓ, CT)
     𝐓[1] = 𝐓_from_𝐏_and_𝐔(𝐏, 𝐔)
-    for m in 1:nmax
-        𝐏ₘ, 𝐔ₘ = _sh_matrices_m(prep.moments[m + 1], coeffs, m, k, s, nmax, CT)
+    for m in 1:nₘₐₓ
+        𝐏ₘ, 𝐔ₘ = _sh_matrices_m(prep.moments[m + 1], coeffs, m, k, s, nₘₐₓ, CT)
         𝐓[m + 1] = 𝐓_from_𝐏_and_𝐔(𝐏ₘ, 𝐔ₘ)
     end
 
-    return AxisymmetricTransitionMatrix{CT, nmax, typeof(𝐓), R}(𝐓)
+    return AxisymmetricTransitionMatrix{CT, nₘₐₓ, typeof(𝐓), R}(𝐓)
 end
 
 transition_matrix(prep::ShPreparation, λ::Real) = transition_matrix(prep, λ, prep.shape.m)
@@ -707,23 +707,23 @@ end
         for i in axes(A, 1), j in axes(A, 2)); init = 0.0)
 
     a, c, λ, sm = 2.0, 1.0, 2π, 1.5 + 0.02im
-    nmax, Ng, B = 6, 120, 26
+    nₘₐₓ, Ng, B = 6, 120, 26
     shape = Spheroid{Float64, ComplexF64}(a, c, sm)
     k = 2π / λ
-    qlo, qhi = _sh_qband(nmax, B)
-    coeffs = _sh_coeff_tables(nmax, B, Float64)
+    qlo, qhi = _sh_qband(nₘₐₓ, B)
+    coeffs = _sh_coeff_tables(nₘₐₓ, B, Float64)
     geom = _sh_geometry(shape, Ng, qlo, qhi)
 
-    mom0 = _sh_moments_m(geom, 0, nmax)
-    Psh, Ush = _sh_matrices_m₀(mom0, coeffs, k, sm, nmax, ComplexF64)
-    Pref, Uref = ebcm_matrices_m₀(shape, λ, nmax, Ng)
+    mom0 = _sh_moments_m(geom, 0, nₘₐₓ)
+    Psh, Ush = _sh_matrices_m₀(mom0, coeffs, k, sm, nₘₐₓ, ComplexF64)
+    Pref, Uref = ebcm_matrices_m₀(shape, λ, nₘₐₓ, Ng)
     @test relmax(Psh, Pref) < 1e-9
     @test relmax(Ush, Uref) < 1e-7
 
     for m in 1:4
-        mom = _sh_moments_m(geom, m, nmax)
-        Pm, Um = _sh_matrices_m(mom, coeffs, m, k, sm, nmax, ComplexF64)
-        Pr, Ur = ebcm_matrices_m(m, shape, λ, nmax, Ng)
+        mom = _sh_moments_m(geom, m, nₘₐₓ)
+        Pm, Um = _sh_matrices_m(mom, coeffs, m, k, sm, nₘₐₓ, ComplexF64)
+        Pr, Ur = ebcm_matrices_m(m, shape, λ, nₘₐₓ, Ng)
         @test relmax(Pm, Pr) < 1e-9
         @test relmax(Um, Ur) < 1e-7
     end
@@ -734,9 +734,9 @@ end
 
     # Moderate aspect-2 spheroid: full T must match the standard assembly.
     sh = Spheroid{Float64, ComplexF64}(2.0, 1.0, 1.5 + 0.02im)
-    nmax, Ng, λ = 8, 160, 2π
-    Tpkg = transition_matrix(sh, λ, nmax, Ng)
-    prep = prepare_sh(sh, nmax, Ng; B = 28)
+    nₘₐₓ, Ng, λ = 8, 160, 2π
+    Tpkg = transition_matrix(sh, λ, nₘₐₓ, Ng)
+    prep = prepare_sh(sh, nₘₐₓ, Ng; B = 28)
     Tsh = transition_matrix(prep, λ)
     @test prep.stable
     @test calc_Csca(Tsh) ≈ calc_Csca(Tpkg) rtol = 1e-9
@@ -757,15 +757,15 @@ end
                               transition_matrix_spectrum, calc_Csca
 
     sh = Spheroid{Float64, ComplexF64}(2.0, 1.0, 1.5 + 0.02im)
-    nmax, Ng = 8, 160
-    prep = prepare_sh(sh, nmax, Ng; B = 28)
+    nₘₐₓ, Ng = 8, 160
+    prep = prepare_sh(sh, nₘₐₓ, Ng; B = 28)
 
     λs = [2π, 2.3π, 2.6π]
     ms = [1.5 + 0.02im, 1.52 + 0.02im, 1.55 + 0.03im]
     Ts = transition_matrix_spectrum(prep, λs, ms)
     @test length(Ts) == length(λs)
     for (Ti, λi, mi) in zip(Ts, λs, ms)
-        Tp = transition_matrix(Spheroid{Float64, ComplexF64}(2.0, 1.0, mi), λi, nmax, Ng)
+        Tp = transition_matrix(Spheroid{Float64, ComplexF64}(2.0, 1.0, mi), λi, nₘₐₓ, Ng)
         @test calc_Csca(Ti) ≈ calc_Csca(Tp) rtol = 1e-9
     end
 
@@ -786,10 +786,10 @@ end
         (abs(B[i, j]) < tol ? 0.0 : abs(A[i, j] - B[i, j]) / abs(B[i, j])
         for i in axes(A, 1), j in axes(A, 2)); init = 0.0)
 
-    λ, nmax, Ng, B = 2π, 8, 160, 26
+    λ, nₘₐₓ, Ng, B = 2π, 8, 160, 26
     k = 2π / λ
-    qlo, qhi = _sh_qband(nmax, B)
-    coeffs = _sh_coeff_tables(nmax, B, Float64)
+    qlo, qhi = _sh_qband(nₘₐₓ, B)
+    coeffs = _sh_coeff_tables(nₘₐₓ, B, Float64)
 
     @testset "$name" for (name, s) in (
         ("cylinder", Cylinder{Float64, ComplexF64}(1.0, 2.0, 1.5 + 0.02im)),
@@ -797,18 +797,18 @@ end
         # The analytic-zeroing fast path is spheroid-only; non-spheroids use the
         # high-precision moment path. Both P and U still reconstruct correctly at
         # moderate size (the χ negative-power moments are physical, not vanishing).
-        prep = prepare_sh(s, nmax, Ng; B)
+        prep = prepare_sh(s, nₘₐₓ, Ng; B)
         @test prep.stable == false
 
         geom = _sh_geometry(s, Ng, qlo, qhi; momtype = BigFloat, store = Float64)
-        mom = _sh_moments_m(geom, 0, nmax)
-        Psh, Ush = _sh_matrices_m₀(mom, coeffs, k, s.m, nmax, ComplexF64)
-        Pref, Uref = ebcm_matrices_m₀(s, λ, nmax, Ng)
+        mom = _sh_moments_m(geom, 0, nₘₐₓ)
+        Psh, Ush = _sh_matrices_m₀(mom, coeffs, k, s.m, nₘₐₓ, ComplexF64)
+        Pref, Uref = ebcm_matrices_m₀(s, λ, nₘₐₓ, Ng)
         @test relmax(Psh, Pref) < 1e-10
         @test relmax(Ush, Uref) < 1e-10
 
         Tsh = transition_matrix(prep, λ)
-        Tcl = transition_matrix(s, λ, nmax, Ng)
+        Tcl = transition_matrix(s, λ, nₘₐₓ, Ng)
         @test calc_Csca(Tsh) ≈ calc_Csca(Tcl) rtol = 1e-9
         @test calc_Cext(Tsh) ≈ calc_Cext(Tcl) rtol = 1e-9
     end

@@ -65,18 +65,18 @@ function transition_matrix_iitm(s::AbstractNFoldShape{N, T, CT}, λ, nₘₐₓ,
         end
     end
 
-    # Precalculate d, 𝜋 and τ
+    # Precalculate d, πₘₙ and τ
     d = OffsetArray(zeros(T, Nϑ, nₘₐₓ + 1, 2nₘₐₓ + 1), 1:Nϑ, 0:nₘₐₓ, (-nₘₐₓ):nₘₐₓ)
-    𝜋 = similar(d)
+    πₘₙ = similar(d)
     τ = similar(d)
 
     Threads.@threads for (i, m) in collect(Iterators.product(1:Nϑ, (-nₘₐₓ):nₘₐₓ))
-        TransitionMatrices.wigner_d_recursion!(
+        wigner_d_recursion!(
             view(d, i, abs(m):nₘₐₓ, m), 0, m, nₘₐₓ, ϑ[i];
             deriv = view(τ, i, abs(m):nₘₐₓ, m))
 
         for n in max(abs(m), 1):nₘₐₓ
-            𝜋[i, n, m] = TransitionMatrices.pi_func(T, m, n, ϑ[i]; d = d[i, n, m])
+            πₘₙ[i, n, m] = pi_func(T, m, n, ϑ[i]; d = d[i, n, m])
         end
     end
 
@@ -86,7 +86,7 @@ function transition_matrix_iitm(s::AbstractNFoldShape{N, T, CT}, λ, nₘₐₓ,
 
     𝐔s = [zeros(CT, 3 * length(it), 3 * length(it)) for it in its]
 
-    nₑₓₜᵣₐ = estimate_ricattibesselj_extra_terms(nₘₐₓ, k * rₘₐₓ)
+    nₑₓₜᵣₐ = estimate_riccatibesselj_extra_terms(nₘₐₓ, k * rₘₐₓ)
     ψ = zeros(T, nₘₐₓ)
     z = zeros(T, nₘₐₓ + nₑₓₜᵣₐ)
     ψ′ = similar(ψ)
@@ -103,13 +103,13 @@ function transition_matrix_iitm(s::AbstractNFoldShape{N, T, CT}, λ, nₘₐₓ,
     for (r, wri) in zip(xr, wr)
         @debug "Calculating layer r = $r"
 
-        # Calculate Ricatti-Bessel functions and derivatives
+        # Calculate Riccati-Bessel functions and derivatives
         kr = k * r
-        nₑₓₜᵣₐ = estimate_ricattibesselj_extra_terms(nₘₐₓ, kr)
-        ricattibesselj!(ψ, ψ′, z, nₘₐₓ, nₑₓₜᵣₐ, kr)
-        ricattibessely!(χ, χ′, nₘₐₓ, kr)
+        nₑₓₜᵣₐ = estimate_riccatibesselj_extra_terms(nₘₐₓ, kr)
+        riccatibesselj!(ψ, ψ′, z, nₘₐₓ, nₑₓₜᵣₐ, kr)
+        riccatibessely!(χ, χ′, nₘₐₓ, kr)
 
-        # Since we use Ricatti-Bessel instead of spherical Bessel functions,
+        # Since we use Riccati-Bessel instead of spherical Bessel functions,
         # we need to divide the values by an extra `kr`
         𝐉ᵈ = [@SMatrix [ψ[n]/kr 0
                         0 ψ′[n]/kr
@@ -152,8 +152,8 @@ function transition_matrix_iitm(s::AbstractNFoldShape{N, T, CT}, λ, nₘₐₓ,
                     U = zero(SMatrix{3, 3, CT})
 
                     for i in 1:Nϑ
-                        pptt = 𝜋[i, n, m] * 𝜋[i, n′, m′] + τ[i, n, m] * τ[i, n′, m′]
-                        pttp = 𝜋[i, n, m] * τ[i, n′, m′] + τ[i, n, m] * 𝜋[i, n′, m′]
+                        pptt = πₘₙ[i, n, m] * πₘₙ[i, n′, m′] + τ[i, n, m] * τ[i, n′, m′]
+                        pttp = πₘₙ[i, n, m] * τ[i, n′, m′] + τ[i, n, m] * πₘₙ[i, n′, m′]
                         dd = d[i, n, m] * d[i, n′, m′]
 
                         if isnothing(fourier_coeffs)

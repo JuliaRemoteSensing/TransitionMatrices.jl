@@ -92,7 +92,7 @@ the moving piecewise quadrature nodes, weights, and Wigner angular terms.
 These slices use canonical rebuild/config fields `shape`, `λ`, `nₘₐₓ`, and
 `Ng`. They compute analytical forward tangents for the quadrature radius terms,
 material index,
-wavelength-dependent wavenumber, and Ricatti-Bessel functions, then propagate
+wavelength-dependent wavenumber, and Riccati-Bessel functions, then propagate
 `dP` and `dU` through the analytical identity `T = -P * inv(P + im * U)`.
 `ForwardDiff.jl` is still used in tests as the reference, but not in the EBCM
 production linearization path.
@@ -119,7 +119,7 @@ axisymmetric, n-fold, and arbitrary-shape solvers. `IITMLinearization()`,
 `:mᵣ`, `:mᵢ`, and `:λ`. The axisymmetric slice requires canonical
 rebuild/config fields `shape`, `λ`, `nₘₐₓ`, `Nr`, and `Nϑ`; n-fold and
 arbitrary-shape slices also require `Nφ`. These slices differentiate the Mie
-initialization, radial Ricatti-Bessel blocks, shell interaction matrix,
+initialization, radial Riccati-Bessel blocks, shell interaction matrix,
 projected `Q` blocks, derivative Fourier coefficients where the value solver
 uses Fourier acceleration, and the IITM T-matrix recurrence. Geometry variables
 remain unsupported analytically until boundary-aware shape derivatives are

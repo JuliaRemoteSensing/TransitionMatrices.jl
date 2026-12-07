@@ -55,14 +55,14 @@ function bhcoat(T, xᵢₙ,
 
     # Use downward-recursion Riccati–Bessel functions for the outer sphere size
     # parameter y (matching `bhmie`) so high orders n ≫ y stay accurate.
-    nₑₓₜᵣₐ = estimate_ricattibesselj_extra_terms(nₘₐₓ, y)
+    nₑₓₜᵣₐ = estimate_riccatibesselj_extra_terms(nₘₐₓ, y)
     ψy = Vector{T}(undef, nₘₐₓ)
     ψ′y = Vector{T}(undef, nₘₐₓ)
     zy = Vector{T}(undef, nₘₐₓ + nₑₓₜᵣₐ)
     χy = Vector{T}(undef, nₘₐₓ)
     χ′y = Vector{T}(undef, nₘₐₓ)
-    ricattibesselj!(ψy, ψ′y, zy, nₘₐₓ, nₑₓₜᵣₐ, y)
-    ricattibessely!(χy, χ′y, nₘₐₓ, y)
+    riccatibesselj!(ψy, ψ′y, zy, nₘₐₓ, nₑₓₜᵣₐ, y)
+    riccatibessely!(χy, χ′y, nₘₐₓ, y)
     psi1y = sin(y)
     xi1y = complex(sin(y), -cos(y))
 

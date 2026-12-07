@@ -343,14 +343,14 @@ function _conformal_block_iterators(N, nₘₐₓ)
 end
 
 function _conformal_bessel_blocks(::Type{T}, nₘₐₓ, kr, a½) where {T}
-    nₑₓ = estimate_ricattibesselj_extra_terms(nₘₐₓ, kr)
+    nₑₓ = estimate_riccatibesselj_extra_terms(nₘₐₓ, kr)
     ψ = zeros(T, nₘₐₓ)
     zb = zeros(T, nₘₐₓ + nₑₓ)
     ψ′ = similar(ψ)
     χ = similar(ψ)
     χ′ = similar(ψ)
-    ricattibesselj!(ψ, ψ′, zb, nₘₐₓ, nₑₓ, kr)
-    ricattibessely!(χ, χ′, nₘₐₓ, kr)
+    riccatibesselj!(ψ, ψ′, zb, nₘₐₓ, nₑₓ, kr)
+    riccatibessely!(χ, χ′, nₘₐₓ, kr)
     𝐉ᵈ = [@SMatrix [ψ[n]/kr 0; 0 ψ′[n]/kr; 0 a½[n] * ψ[n] / (kr)^2] for n in 1:nₘₐₓ]
     𝐘ᵈ = [@SMatrix [χ[n]/kr 0; 0 χ′[n]/kr; 0 a½[n] * χ[n] / (kr)^2] for n in 1:nₘₐₓ]
     𝐇ᵈ = @. 𝐉ᵈ + 1im * 𝐘ᵈ
@@ -361,34 +361,34 @@ function _conformal_angular_tables(::Type{T}, nₘₐₓ, ϑ) where {T}
     Nϑ = length(ϑ)
     M = max(Nϑ, 1)
     d = OffsetArray(zeros(T, M, nₘₐₓ + 1, 2nₘₐₓ + 1), 1:M, 0:nₘₐₓ, (-nₘₐₓ):nₘₐₓ)
-    𝜋 = similar(d)
+    πₘₙ = similar(d)
     τ = similar(d)
-    Nϑ == 0 && return d, 𝜋, τ
+    Nϑ == 0 && return d, πₘₙ, τ
     Threads.@threads for (i, m) in collect(Iterators.product(1:Nϑ, (-nₘₐₓ):nₘₐₓ))
         wigner_d_recursion!(view(d, i, abs(m):nₘₐₓ, m), 0, m, nₘₐₓ, ϑ[i];
             deriv = view(τ, i, abs(m):nₘₐₓ, m))
         for n in max(abs(m), 1):nₘₐₓ
-            𝜋[i, n, m] = pi_func(T, m, n, ϑ[i]; d = d[i, n, m])
+            πₘₙ[i, n, m] = pi_func(T, m, n, ϑ[i]; d = d[i, n, m])
         end
     end
-    return d, 𝜋, τ
+    return d, πₘₙ, τ
 end
 
 function _conformal_angular_tables_nonneg(::Type{T}, nₘₐₓ, ϑ) where {T}
     Nϑ = length(ϑ)
     M = max(Nϑ, 1)
     d = OffsetArray(zeros(T, M, nₘₐₓ + 1, nₘₐₓ + 1), 1:M, 0:nₘₐₓ, 0:nₘₐₓ)
-    𝜋 = similar(d)
+    πₘₙ = similar(d)
     τ = similar(d)
-    Nϑ == 0 && return d, 𝜋, τ
+    Nϑ == 0 && return d, πₘₙ, τ
     Threads.@threads for (i, m) in collect(Iterators.product(1:Nϑ, 0:nₘₐₓ))
         wigner_d_recursion!(view(d, i, m:nₘₐₓ, m), 0, m, nₘₐₓ, ϑ[i];
             deriv = view(τ, i, m:nₘₐₓ, m))
         for n in max(m, 1):nₘₐₓ
-            𝜋[i, n, m] = pi_func(T, m, n, ϑ[i]; d = d[i, n, m])
+            πₘₙ[i, n, m] = pi_func(T, m, n, ϑ[i]; d = d[i, n, m])
         end
     end
-    return d, 𝜋, τ
+    return d, πₘₙ, τ
 end
 
 function _arc_coeffs!(coeff_ε, coeff_εinv, s, m², nₘₐₓ, i, ρ, zc)
@@ -405,7 +405,7 @@ function _arc_coeffs!(coeff_ε, coeff_εinv, s, m², nₘₐₓ, i, ρ, zc)
     return nothing
 end
 
-function _conformal_assemble_U_nfold!(𝐔, it, d, 𝜋, τ, w, Nϑ, coeff_ε, coeff_εinv,
+function _conformal_assemble_U_nfold!(𝐔, it, d, πₘₙ, τ, w, Nϑ, coeff_ε, coeff_εinv,
         kr, a½, A, N, sympl)
     CT = eltype(𝐔)
     fill!(𝐔, zero(CT))
@@ -423,8 +423,8 @@ function _conformal_assemble_U_nfold!(𝐔, it, d, 𝜋, τ, w, Nϑ, coeff_ε, c
             U = zero(SMatrix{3, 3, CT})
             freq = m′ - m
             for i in 1:Nϑ
-                pptt = 𝜋[i, n, m] * 𝜋[i, n′, m′] + τ[i, n, m] * τ[i, n′, m′]
-                pttp = 𝜋[i, n, m] * τ[i, n′, m′] + τ[i, n, m] * 𝜋[i, n′, m′]
+                pptt = πₘₙ[i, n, m] * πₘₙ[i, n′, m′] + τ[i, n, m] * τ[i, n′, m′]
+                pttp = πₘₙ[i, n, m] * τ[i, n′, m′] + τ[i, n, m] * πₘₙ[i, n′, m′]
                 dd = d[i, n, m] * d[i, n′, m′]
                 cε = coeff_ε[freq, i]
                 cεinv = coeff_εinv[freq, i]
@@ -439,7 +439,7 @@ function _conformal_assemble_U_nfold!(𝐔, it, d, 𝜋, τ, w, Nϑ, coeff_ε, c
     return nothing
 end
 
-function _conformal_assemble_U_axisym(::Type{CT}, m, nₘₐₓ, d, 𝜋, τ, w, Nϑ, m²,
+function _conformal_assemble_U_axisym(::Type{CT}, m, nₘₐₓ, d, πₘₙ, τ, w, Nϑ, m²,
         kr, a½, A, sympl) where {CT}
     nₘᵢₙ = max(1, m)
     nn = nₘₐₓ - nₘᵢₙ + 1
@@ -457,8 +457,8 @@ function _conformal_assemble_U_axisym(::Type{CT}, m, nₘₐₓ, d, 𝜋, τ, w,
         end
         U = zero(SMatrix{3, 3, CT})
         for i in 1:Nϑ
-            pptt = 𝜋[i, n, m] * 𝜋[i, n′, m] + τ[i, n, m] * τ[i, n′, m]
-            pttp = 𝜋[i, n, m] * τ[i, n′, m] + τ[i, n, m] * 𝜋[i, n′, m]
+            pptt = πₘₙ[i, n, m] * πₘₙ[i, n′, m] + τ[i, n, m] * τ[i, n′, m]
+            pttp = πₘₙ[i, n, m] * τ[i, n′, m] + τ[i, n, m] * πₘₙ[i, n′, m]
             dd = d[i, n, m] * d[i, n′, m]
             U += w[i] * @SMatrix [c*pptt*cε -c̃*im*pttp*cε 0
                                   c̃*im*pttp*cε c*pptt*cε 0
@@ -627,10 +627,10 @@ function _transition_matrix_conformal_axisym(s::Union{Spheroid{T, CT}, Cylinder{
         𝐉ᵈ, 𝐇ᵈ = _conformal_bessel_blocks(T, nₘₐₓ, kr, a½)
         ϑ, w = s isa Spheroid ? _spheroid_theta_nodes(s, r, Nϑ) :
                _cylinder_theta_nodes(s, r, Nϑ)
-        d, 𝜋, τ = _conformal_angular_tables_nonneg(T, nₘₐₓ, ϑ)
+        d, πₘₙ, τ = _conformal_angular_tables_nonneg(T, nₘₐₓ, ϑ)
         Uvec = Vector{Matrix{CT}}(undef, nₘₐₓ + 1)
         Threads.@threads for m in 0:nₘₐₓ
-            Uvec[m + 1] = _conformal_assemble_U_axisym(CT, m, nₘₐₓ, d, 𝜋, τ, w,
+            Uvec[m + 1] = _conformal_assemble_U_axisym(CT, m, nₘₐₓ, d, πₘₙ, τ, w,
                 length(ϑ), m², kr, a½, A, sympl)
         end
         return Uvec, 𝐉ᵈ, 𝐇ᵈ
@@ -708,7 +708,7 @@ function _transition_matrix_conformal_nfold(s::Union{Prism{N, T, CT}, Bullet{N, 
         ϑ, w = _conformal_theta_nodes(s, r, Nϑ; sqrt_sub = sqrt_sub)
         nϑ = length(ϑ)
         x = cos.(ϑ)
-        d, 𝜋, τ = _conformal_angular_tables(T, nₘₐₓ, ϑ)
+        d, πₘₙ, τ = _conformal_angular_tables(T, nₘₐₓ, ϑ)
         coeff_ε = OffsetArray(zeros(CT, 4nₘₐₓ + 1, max(nϑ, 1)), (-2nₘₐₓ):(2nₘₐₓ), 1:max(nϑ, 1))
         coeff_εinv = OffsetArray(zeros(CT, 4nₘₐₓ + 1, max(nϑ, 1)), (-2nₘₐₓ):(2nₘₐₓ), 1:max(nϑ, 1))
         for i in 1:nϑ
@@ -718,7 +718,7 @@ function _transition_matrix_conformal_nfold(s::Union{Prism{N, T, CT}, Bullet{N, 
         for (bi, it) in enumerate(its)
             L = length(it)
             𝐔 = zeros(CT, 3L, 3L)
-            _conformal_assemble_U_nfold!(𝐔, it, d, 𝜋, τ, w, nϑ, coeff_ε, coeff_εinv,
+            _conformal_assemble_U_nfold!(𝐔, it, d, πₘₙ, τ, w, nϑ, coeff_ε, coeff_εinv,
                 kr, a½, A, N, sympl)
             Uvec[bi] = 𝐔
         end

@@ -127,14 +127,14 @@ function _bhmie_linearized(::Type{T}, x, m, nₘₐₓ::Integer, ẋ, ṁ) where
 
     # Use downward-recursion Riccati–Bessel functions (matching `bhmie`) so
     # high orders with n ≫ x remain accurate; ψ′ and χ′ directly supply d/dx.
-    nₑₓₜᵣₐ = estimate_ricattibesselj_extra_terms(nₘₐₓ, x)
+    nₑₓₜᵣₐ = estimate_riccatibesselj_extra_terms(nₘₐₓ, x)
     ψ = Vector{T}(undef, nₘₐₓ)
     ψ′ = Vector{T}(undef, nₘₐₓ)
     z = Vector{T}(undef, nₘₐₓ + nₑₓₜᵣₐ)
     χ = Vector{T}(undef, nₘₐₓ)
     χ′ = Vector{T}(undef, nₘₐₓ)
-    ricattibesselj!(ψ, ψ′, z, nₘₐₓ, nₑₓₜᵣₐ, x)
-    ricattibessely!(χ, χ′, nₘₐₓ, x)
+    riccatibesselj!(ψ, ψ′, z, nₘₐₓ, nₑₓₜᵣₐ, x)
+    riccatibessely!(χ, χ′, nₘₐₓ, x)
 
     sinx, cosx = sincos(x)
     ψ_prev = sinx

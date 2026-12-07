@@ -45,8 +45,8 @@ const θs = collect(range(0, π; length = 181))
 let g = SUITE["special_functions"] = BenchmarkGroup(["math", "recurrence"])
     for nmax in (20, 50, 100)
         x = float(nmax)  # argument near the order: the demanding regime
-        nextra = TransitionMatrices.estimate_ricattibesselj_extra_terms(nmax, x)
-        g["ricattibesselj_n$nmax"] = @benchmarkable TransitionMatrices.ricattibesselj(
+        nextra = TransitionMatrices.estimate_riccatibesselj_extra_terms(nmax, x)
+        g["riccatibesselj_n$nmax"] = @benchmarkable TransitionMatrices.riccatibesselj(
             $nmax,
             $nextra,
             $x)

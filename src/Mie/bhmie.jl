@@ -40,15 +40,15 @@ function bhmie(T, x, m; nₘₐₓ = ceil(Int, Float64(max(x + 4 * ∛x + 2, x *
     end
 
     # Use downward recursion for ψₙ(x) so high orders remain accurate for small x.
-    nₑₓₜᵣₐ = estimate_ricattibesselj_extra_terms(nₘₐₓ, _bhmie_abs_float(x))
+    nₑₓₜᵣₐ = estimate_riccatibesselj_extra_terms(nₘₐₓ, _bhmie_abs_float(x))
     ψ = zeros(T, nₘₐₓ)
     ψ′ = zeros(T, nₘₐₓ)
     z = zeros(T, nₘₐₓ + nₑₓₜᵣₐ)
-    ricattibesselj!(ψ, ψ′, z, nₘₐₓ, nₑₓₜᵣₐ, x)
+    riccatibesselj!(ψ, ψ′, z, nₘₐₓ, nₑₓₜᵣₐ, x)
 
     χ = zeros(T, nₘₐₓ)
     χ′ = zeros(T, nₘₐₓ)
-    ricattibessely!(χ, χ′, nₘₐₓ, x)
+    riccatibessely!(χ, χ′, nₘₐₓ, x)
 
     a = zeros(C, nₘₐₓ)
     b = zeros(C, nₘₐₓ)
