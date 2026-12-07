@@ -107,6 +107,16 @@ function _write_tmat_file(path::AbstractString,
     ls, ms, pols = _standard_modes(N)
     b = length(ls)
 
+    # Validate vector-valued constitutive parameters before opening/truncating destination
+    for (pname, pval) in (("embedding_permittivity", embedding_permittivity),
+        ("embedding_permeability", embedding_permeability),
+        ("scatterer_permeability", scatterer_permeability))
+        if pval isa AbstractVector
+            length(pval) == nfreq ||
+                throw(ArgumentError("$pname length $(length(pval)) != $nfreq"))
+        end
+    end
+
     # Convert host wavelengths to vacuum wavelengths
     λ0s = Vector{Float64}(undef, nfreq)
     for k in 1:nfreq

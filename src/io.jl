@@ -340,11 +340,15 @@ function _default_keywords(𝐓_list::AbstractVector{<:AbstractTransitionMatrix}
             push!(kws, "czinfinity")
         end
     else
-        for kw in spec.sym_keywords
-            if kw == "czinfinity" && !all_axi
-                continue
+        # If an axisymmetric shape is paired with non-axisymmetric (e.g. rotated)
+        # matrices, omit coordinate-aligned shape symmetry keywords conservatively.
+        if !(shape isa AbstractAxisymmetricShape && !all_axi)
+            for kw in spec.sym_keywords
+                if kw == "czinfinity" && !all_axi
+                    continue
+                end
+                push!(kws, kw)
             end
-            push!(kws, kw)
         end
     end
     return join(unique(kws), ", ")
@@ -599,6 +603,7 @@ end
             scatterer_permeability = [1.0 + 0im, 1.0 + 0im])
         _, meta_mixed = load_tmatrix(p_mixed)
         @test !occursin("czinfinity", meta_mixed.keywords)
+        @test !occursin("mirrorxy", meta_mixed.keywords)
         @test !haskey(meta_mixed.computation, "analytical_zeros")
 
         # Rotated matrix with no shape/permittivity must not write lone permeability
@@ -664,5 +669,7 @@ end
             zeros(ComplexF64, 1, 1), [1], [0], ["positive"])
         @test_throws ArgumentError export_tmatrix(joinpath(dir, "bad.tmat.h5"), 𝐓_sph, 500.0;
             length_unit = "parsec")
+        @test_throws ArgumentError export_tmatrix(joinpath(dir, "bad_mu.tmat.h5"), 𝐓s, λs;
+            shape = s, scatterer_permeability = [1.0 + 0im, 1.0 + 0im])
     end
 end
