@@ -84,6 +84,12 @@ function transition_matrix_iitm(s::AbstractShape{T, CT}, λ, nₘₐₓ, Nr, Nϑ
     χ = similar(ψ)
     χ′ = similar(ψ)
 
+    ST = _iitm_scale_type(T)
+    s_prev = ones(ST, nₘₐₓ)
+    s_curr = similar(s_prev)
+    s_ratio = similar(s_prev)
+    degrees = [n for (n, _) in it]
+
     # Radial recursion
     for (r, wri) in zip(xr, wr)
         @debug "Calculating layer r = $r"
@@ -105,10 +111,17 @@ function transition_matrix_iitm(s::AbstractShape{T, CT}, λ, nₘₐₓ, Nr, Nϑ
                         0 a½[n] * χ[n]/(kr)^2] for n in 1:nₘₐₓ]
         𝐇ᵈ = @. 𝐉ᵈ + 1im * 𝐘ᵈ
 
-        # Make block diagonal matrices
+        for n in 1:nₘₐₓ
+            sn = _iitm_order_scale(T, 𝐉ᵈ[n], 𝐇ᵈ[n])
+            s_curr[n] = sn
+            s_ratio[n] = s_prev[n] / sn
+        end
+
+        # Make diagonally balanced block diagonal matrices (𝐆 is invariant under S)
         for (i, (n, m)) in enumerate(it)
-            𝐉[(3i - 2):(3i), (2i - 1):(2i)] .= 𝐉ᵈ[n]
-            𝐇[(3i - 2):(3i), (2i - 1):(2i)] .= 𝐇ᵈ[n]
+            sn = s_curr[n]
+            𝐉[(3i - 2):(3i), (2i - 1):(2i)] .= 𝐉ᵈ[n] ./ sn
+            𝐇[(3i - 2):(3i), (2i - 1):(2i)] .= 𝐇ᵈ[n] .* sn
 
             # 𝐆 is averaged from both sides
             𝐆[(3i - 2):(3i), (3i - 2):(3i)] .= (𝐇ᵈ[n] * transpose(𝐉ᵈ[n]) .+
@@ -172,13 +185,19 @@ function transition_matrix_iitm(s::AbstractShape{T, CT}, λ, nₘₐₓ, Nr, Nϑ
         𝐐ₕⱼ = im * k * transpose(𝐇) * 𝐐 * 𝐉
         𝐐ₕₕ = im * k * transpose(𝐇) * 𝐐 * 𝐇
 
+        _iitm_rescale_block!(𝐓, s_ratio, degrees)
+
         # Johnson (1988), Eq. (97). Note: 𝐐ⱼₕ'==𝐐ₕⱼ only holds for spheres
         # Bi et al. (2013), Eq. (38)
         # Doicu & Wriedt (2018), Eq. (2.40)
         # Hu (2018), Eq. (5.71)
         # Sun et al. (2019), Eq. (4.2.36). Note: incorrect multiplication order
         𝐓 = 𝐐ⱼⱼ + (𝐈 + 𝐐ⱼₕ) * _iitm_ldiv(𝐈 - 𝐓 * 𝐐ₕₕ, 𝐓) * (𝐈 + 𝐐ₕⱼ)
+
+        copyto!(s_prev, s_curr)
     end
+
+    _iitm_rescale_block!(𝐓, s_prev, degrees)
 
     𝐓′ = OffsetArray(zeros(CT, 2nₘₐₓ + 1, nₘₐₓ, 2nₘₐₓ + 1, nₘₐₓ, 2, 2), (-nₘₐₓ):nₘₐₓ,
         1:nₘₐₓ, (-nₘₐₓ):nₘₐₓ, 1:nₘₐₓ, 1:2, 1:2)
