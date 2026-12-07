@@ -318,10 +318,27 @@ function _is_passive_val(z)
     return imag(z) ≥ -1e-12 * max(1.0, abs(z))
 end
 
+_is_reciprocal(::MieTransitionMatrix; tol = 1e-3) = true
+function _is_reciprocal(𝐓::AbstractTransitionMatrix{CT, N}; tol = 1e-3) where {CT, N}
+    diff2 = 0.0
+    norm2 = 0.0
+    for l in 1:N, m in (-l):l, l′ in 1:N, m′ in (-l′):l′, p in 1:2, p′ in 1:2
+        a = ComplexF64(𝐓[m, l, m′, l′, p, p′])
+        b = ComplexF64(𝐓[-m′, l′, -m, l, p′, p])
+        r = iseven(m + m′) ? b : -b
+        diff2 += abs2(a - r)
+        norm2 += abs2(a) + abs2(r)
+    end
+    return norm2 == 0.0 || (0.5 * diff2 / norm2) ≤ tol^2
+end
+
 function _default_keywords(𝐓_list::AbstractVector{<:AbstractTransitionMatrix}, shape,
         scatterer_ε, scatterer_μ = 1.0 + 0.0im,
         embedding_ε = 1.0 + 0.0im, embedding_μ = 1.0 + 0.0im)
-    kws = String["reciprocal"]
+    kws = String[]
+    if all(_is_reciprocal, 𝐓_list)
+        push!(kws, "reciprocal")
+    end
     if scatterer_ε !== nothing
         constitutive = (scatterer_ε, scatterer_μ, embedding_ε, embedding_μ)
         if all(x -> all(_is_lossless_val, _as_complex_iter(x)), constitutive)
@@ -383,6 +400,9 @@ T-matrix values map 1-to-1 with polarization mapping `"electric"` ↔ `p = 2` an
 - `shape = nothing`: scatterer geometry (`Spheroid`, `Cylinder`, `Prism`,
   `SuperEllipsoid`, `Chebyshev`, or `(; radius = r)` for a sphere). Used to
   populate `/scatterer/geometry`, `/scatterer/material`, and symmetry keywords.
+- `euler_angles = nothing`: optional 3-element Z-Y-Z Euler angles (or a
+  `Rotation{3}` such as `RotZYZ(α, β, γ)`) written to
+  `/scatterer/geometry/euler_angles` when exporting a rotated scatterer.
 - `solver = nothing`: solver object (`EBCM`, `IITM`, `ShMatrix`, `Iterative`)
   used to populate `/computation`.
 - `embedding_permittivity = 1.0 + 0.0im`: relative permittivity ``\varepsilon_{\text{emb}}``
@@ -605,6 +625,32 @@ end
         @test !occursin("czinfinity", meta_mixed.keywords)
         @test !occursin("mirrorxy", meta_mixed.keywords)
         @test !haskey(meta_mixed.computation, "analytical_zeros")
+        @test !haskey(get(meta_mixed.scatterer["geometry"], "@attrs", Dict()), "shape")
+
+        # Explicit euler_angles preserves primitive geometry with orientation metadata
+        p_rot_euler = joinpath(dir, "rot_euler.tmat.h5")
+        export_tmatrix(p_rot_euler, 𝐓_rot, λ_host;
+            shape = s, euler_angles = RotZYZ(0.3, 0.7, 0.5),
+            embedding_permittivity = ε_emb, length_unit = "nm")
+        _, meta_re = load_tmatrix(p_rot_euler)
+        @test meta_re.scatterer["geometry"]["@attrs"]["shape"] == "spheroid"
+        @test meta_re.scatterer["geometry"]["euler_angles"] ≈ [0.3, 0.7, 0.5]
+        p_rot_vec = joinpath(dir, "rot_vec.tmat.h5")
+        export_tmatrix(p_rot_vec, 𝐓_rot, λ_host; shape = s, euler_angles = [0.1, 0.2, 0.3])
+        _, meta_rv = load_tmatrix(p_rot_vec)
+        @test meta_rv.scatterer["geometry"]["euler_angles"] ≈ [0.1, 0.2, 0.3]
+        @test_throws ArgumentError export_tmatrix(joinpath(dir, "bad_euler.tmat.h5"),
+            𝐓_rot, λ_host; shape = s, euler_angles = [0.1, 0.2])
+
+        # Non-reciprocal matrix must NOT be labeled "reciprocal"
+        ls1, ms1, pols1 = _standard_modes(1)
+        M_nonrecip = zeros(ComplexF64, length(ls1), length(ls1))
+        M_nonrecip[1, 3] = 0.5 + 0.1im
+        T_nonrecip = TransitionMatrices._from_standard_matrix(M_nonrecip, ls1, ms1, pols1)
+        p_nonrecip = joinpath(dir, "nonrecip.tmat.h5")
+        export_tmatrix(p_nonrecip, T_nonrecip, 500.0)
+        _, meta_nr = load_tmatrix(p_nonrecip)
+        @test !occursin("reciprocal", meta_nr.keywords)
 
         # Rotated matrix with no shape/permittivity must not write lone permeability
         h5open(p_rot, "r") do f

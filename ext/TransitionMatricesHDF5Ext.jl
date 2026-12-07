@@ -4,6 +4,7 @@ using HDF5
 using TransitionMatrices
 using TransitionMatrices: AbstractTransitionMatrix, AxisymmetricTransitionMatrix,
                           MieTransitionMatrix, TransitionMatrix, AbstractShape,
+                          AbstractAxisymmetricShape, Rotation, RotZYZ,
                           has_symmetric_plane, order,
                           _TMAT_FORMAT_VERSION, _TMAT_LENGTH_UNITS,
                           _standard_modes, _to_standard_matrix, _from_standard_matrix,
@@ -73,11 +74,24 @@ function _resolve_scatterer_permittivity(scatterer_permittivity, shape, ε_emb, 
     return nothing
 end
 
+function _normalize_euler_angles(euler_angles)
+    euler_angles === nothing && return nothing
+    if euler_angles isa Rotation{3}
+        zyz = RotZYZ(euler_angles)
+        return Float64[zyz.theta1, zyz.theta2, zyz.theta3]
+    end
+    vals = Float64.(collect(euler_angles))
+    length(vals) == 3 ||
+        throw(ArgumentError("`euler_angles` must have length 3 (Z-Y-Z), got $(length(vals))."))
+    return vals
+end
+
 function _write_tmat_file(path::AbstractString,
         𝐓_list::AbstractVector{<:AbstractTransitionMatrix},
         λ_list::AbstractVector{<:Real},
         is_sweep::Bool;
         shape = nothing,
+        euler_angles = nothing,
         solver = nothing,
         embedding_permittivity = 1.0 + 0.0im,
         embedding_permeability = 1.0 + 0.0im,
@@ -136,7 +150,12 @@ function _write_tmat_file(path::AbstractString,
         comp_kw = isempty(comp_kw) ? "semi-analytical" : "semi-analytical, " * comp_kw
     end
 
-    geom_spec = _shape_geometry_spec(shape)
+    euler_vec = _normalize_euler_angles(euler_angles)
+    all_axi = all(𝐓 -> 𝐓 isa Union{MieTransitionMatrix, AxisymmetricTransitionMatrix}, 𝐓_list)
+    unoriented_rotated_axi = (shape isa AbstractAxisymmetricShape) && !all_axi &&
+                             euler_vec === nothing
+    geom_spec = unoriented_rotated_axi ? _shape_geometry_spec(nothing) :
+                _shape_geometry_spec(shape)
     comp_spec = _solver_computation_spec(solver, first(𝐓_list))
 
     h5open(path, "w") do f
@@ -200,6 +219,9 @@ function _write_tmat_file(path::AbstractString,
         end
         for (k, v) in geom_spec.params
             g_geom[k] = v
+        end
+        if euler_vec !== nothing
+            g_geom["euler_angles"] = euler_vec
         end
 
         # /computation
