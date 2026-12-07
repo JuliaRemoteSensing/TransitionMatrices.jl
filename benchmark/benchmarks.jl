@@ -37,7 +37,17 @@ const PRISM = Prism(6, 1.0, 2.0, complex(1.5, 0.02))
 # A reference T-matrix shared by the post-processing benchmarks. Built once at
 # suite-load time so its cost stays out of the per-sample timings.
 const T_REF = transition_matrix(SPHEROID, λ, 8, 32)
+const ROT_REF = RotZYZ(0.3, 0.7, 0.5)
+const T_GENERAL = rotate(T_REF, ROT_REF)
 const θs = collect(range(0, π; length = 181))
+
+# Compatibility shims so PR-vs-main benchmarks work across the Ricatti -> Riccati rename.
+const _EST_RICCATI_EXTRA = isdefined(TransitionMatrices, :estimate_riccatibesselj_extra_terms) ?
+                           TransitionMatrices.estimate_riccatibesselj_extra_terms :
+                           TransitionMatrices.estimate_ricattibesselj_extra_terms
+const _RICCATI_J = isdefined(TransitionMatrices, :riccatibesselj) ?
+                   TransitionMatrices.riccatibesselj :
+                   TransitionMatrices.ricattibesselj
 
 # --------------------------------------------------------------------------
 # Special functions — the innermost recursions, sized by truncation order.
@@ -45,8 +55,8 @@ const θs = collect(range(0, π; length = 181))
 let g = SUITE["special_functions"] = BenchmarkGroup(["math", "recurrence"])
     for nmax in (20, 50, 100)
         x = float(nmax)  # argument near the order: the demanding regime
-        nextra = TransitionMatrices.estimate_riccatibesselj_extra_terms(nmax, x)
-        g["riccatibesselj_n$nmax"] = @benchmarkable TransitionMatrices.riccatibesselj(
+        nextra = _EST_RICCATI_EXTRA(nmax, x)
+        g["riccatibesselj_n$nmax"] = @benchmarkable $_RICCATI_J(
             $nmax,
             $nextra,
             $x)
@@ -108,6 +118,10 @@ end
 let g = SUITE["iitm"] = BenchmarkGroup(["core", "linalg"])
     g["axisym_spheroid"] = @benchmarkable calc_T_iitm($SPHEROID, $λ, 6, 20, 24) seconds=60
     g["nfold_prism6"] = @benchmarkable calc_T_iitm($PRISM, $λ, 6, 10, 24, 24) seconds=60
+    g["conformal_spheroid"] = @benchmarkable transition_matrix($SPHEROID, $λ,
+        ConformalIITM(6, 8, 12)) seconds=60
+    g["conformal_prism6"] = @benchmarkable transition_matrix($PRISM, $λ,
+        ConformalIITM(4, 6, 8)) seconds=60
 end
 
 # --------------------------------------------------------------------------
@@ -118,7 +132,12 @@ end
 let g = SUITE["postprocessing"] = BenchmarkGroup(["farfield"])
     g["amplitude_matrix"] = @benchmarkable amplitude_matrix($T_REF, 0.0, 0.0, π / 4, 0.0;
         λ = $λ)
+    g["amplitude_matrix_general"] = @benchmarkable amplitude_matrix($T_GENERAL, 0.3, 0.2,
+        1.1, 0.8; λ = $λ)
+    g["rotate_n8"] = @benchmarkable rotate($T_REF, $ROT_REF)
     g["expansion_coefficients"] = @benchmarkable expansion_coefficients($T_REF, $λ)
+    g["expansion_coefficients_general"] = @benchmarkable expansion_coefficients($T_GENERAL,
+        $λ) seconds=30
     g["scattering_matrix"] = @benchmarkable scattering_matrix($T_REF, $λ, $θs)
     g["extinction_cross_section"] = @benchmarkable extinction_cross_section($T_REF, $λ)
     g["scattering_cross_section"] = @benchmarkable scattering_cross_section($T_REF, $λ)
