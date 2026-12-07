@@ -84,12 +84,9 @@ function transition_matrix_iitm(s::AbstractNFoldShape{N, T, CT}, λ, nₘₐₓ,
     a½ = [√(T(n * (n + 1))) for n in 1:nₘₐₓ]
     A = [√(T(2n + 1) / (2n * (n + 1))) for n in 1:nₘₐₓ]
 
-    𝐉s = [zeros(CT, 3 * length(it), 2 * length(it)) for it in its]
-    𝐇s = [zeros(CT, 3 * length(it), 2 * length(it)) for it in its]
-    𝐆s = [zeros(CT, 3 * length(it), 3 * length(it)) for it in its]
     𝐔s = [zeros(CT, 3 * length(it), 3 * length(it)) for it in its]
 
-    nₑₓₜᵣₐ = TransitionMatrices.estimate_ricattibesselj_extra_terms(nₘₐₓ, k * rₘₐₓ)
+    nₑₓₜᵣₐ = estimate_ricattibesselj_extra_terms(nₘₐₓ, k * rₘₐₓ)
     ψ = zeros(T, nₘₐₓ)
     z = zeros(T, nₘₐₓ + nₑₓₜᵣₐ)
     ψ′ = similar(ψ)
@@ -108,13 +105,12 @@ function transition_matrix_iitm(s::AbstractNFoldShape{N, T, CT}, λ, nₘₐₓ,
 
         # Calculate Ricatti-Bessel functions and derivatives
         kr = k * r
-        nₑₓₜᵣₐ = TransitionMatrices.estimate_ricattibesselj_extra_terms(nₘₐₓ, kr)
-        TransitionMatrices.ricattibesselj!(ψ, ψ′, z, nₘₐₓ, nₑₓₜᵣₐ, kr)
-        TransitionMatrices.ricattibessely!(χ, χ′, nₘₐₓ, kr)
+        nₑₓₜᵣₐ = estimate_ricattibesselj_extra_terms(nₘₐₓ, kr)
+        ricattibesselj!(ψ, ψ′, z, nₘₐₓ, nₑₓₜᵣₐ, kr)
+        ricattibessely!(χ, χ′, nₘₐₓ, kr)
 
         # Since we use Ricatti-Bessel instead of spherical Bessel functions,
         # we need to divide the values by an extra `kr`
-
         𝐉ᵈ = [@SMatrix [ψ[n]/kr 0
                         0 ψ′[n]/kr
                         0 a½[n] * ψ[n]/(kr)^2] for n in 1:nₘₐₓ]
@@ -122,25 +118,12 @@ function transition_matrix_iitm(s::AbstractNFoldShape{N, T, CT}, λ, nₘₐₓ,
                         0 χ′[n]/kr
                         0 a½[n] * χ[n]/(kr)^2] for n in 1:nₘₐₓ]
         𝐇ᵈ = @. 𝐉ᵈ + 1im * 𝐘ᵈ
+        𝐆ᵈ = _iitm_G_blocks(𝐉ᵈ, 𝐇ᵈ, k)
 
         for n in 1:nₘₐₓ
             sn = _iitm_order_scale(T, 𝐉ᵈ[n], 𝐇ᵈ[n])
             s_curr[n] = sn
             s_ratio[n] = s_prev[n] / sn
-        end
-
-        # Make diagonally balanced block diagonal matrices (𝐆 is invariant under S)
-        for (𝐉, 𝐇, 𝐆, it) in zip(𝐉s, 𝐇s, 𝐆s, its)
-            for (i, (n, _)) in it
-                sn = s_curr[n]
-                𝐉[(3i - 2):(3i), (2i - 1):(2i)] .= 𝐉ᵈ[n] ./ sn
-                𝐇[(3i - 2):(3i), (2i - 1):(2i)] .= 𝐇ᵈ[n] .* sn
-
-                # 𝐆 is averaged from both sides
-                𝐆[(3i - 2):(3i), (3i - 2):(3i)] .= (𝐇ᵈ[n] * transpose(𝐉ᵈ[n]) .+
-                                                    𝐉ᵈ[n] * transpose(𝐇ᵈ[n])) .*
-                                                   (im * k / 2)
-            end
         end
 
         # Calculate for each point whether it is within the scatterer
@@ -153,7 +136,7 @@ function transition_matrix_iitm(s::AbstractNFoldShape{N, T, CT}, λ, nₘₐₓ,
             fourier_modes) : nothing
 
         # Calculate for each rem
-        for (𝐓, 𝐉, 𝐇, 𝐆, 𝐔, it, degs) in zip(𝐓s, 𝐉s, 𝐇s, 𝐆s, 𝐔s, its, degrees_list)
+        for (𝐓, 𝐔, it, degs) in zip(𝐓s, 𝐔s, its, degrees_list)
             Threads.@threads for (q, (n′, m′)) in it
                 for (p, (n, m)) in it
                     sig = iseven(m + m′) ? 1 : -1
@@ -196,20 +179,7 @@ function transition_matrix_iitm(s::AbstractNFoldShape{N, T, CT}, λ, nₘₐₓ,
                 end
             end
 
-            𝐐 = wri * _iitm_ldiv(𝐈 - wri * 𝐔 * 𝐆, 𝐔)
-            𝐐ⱼⱼ = im * k * transpose(𝐉) * 𝐐 * 𝐉
-            𝐐ⱼₕ = im * k * transpose(𝐉) * 𝐐 * 𝐇
-            𝐐ₕⱼ = im * k * transpose(𝐇) * 𝐐 * 𝐉
-            𝐐ₕₕ = im * k * transpose(𝐇) * 𝐐 * 𝐇
-
-            _iitm_rescale_block!(𝐓, s_ratio, degs)
-
-            # Johnson (1988), Eq. (97). Note: 𝐐ⱼₕ'==𝐐ₕⱼ only holds for spheres
-            # Bi et al. (2013), Eq. (38)
-            # Doicu & Wriedt (2018), Eq. (2.40)
-            # Hu (2018), Eq. (5.71)
-            # Sun et al. (2019), Eq. (4.2.36). Note: incorrect multiplication order
-            𝐓 .= 𝐐ⱼⱼ + (𝐈 + 𝐐ⱼₕ) * _iitm_ldiv(𝐈 - 𝐓 * 𝐐ₕₕ, 𝐓) * (𝐈 + 𝐐ₕⱼ)
+            𝐓 .= _iitm_riccati_step(CT, 𝐓, 𝐔, 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ, s_curr, s_ratio, degs, wri, k)
         end
 
         copyto!(s_prev, s_curr)
@@ -219,21 +189,7 @@ function transition_matrix_iitm(s::AbstractNFoldShape{N, T, CT}, λ, nₘₐₓ,
         _iitm_rescale_block!(𝐓, s_prev, degs)
     end
 
-    𝐓′ = OffsetArray(zeros(CT, 2nₘₐₓ + 1, nₘₐₓ, 2nₘₐₓ + 1, nₘₐₓ, 2, 2), (-nₘₐₓ):nₘₐₓ,
-        1:nₘₐₓ, (-nₘₐₓ):nₘₐₓ, 1:nₘₐₓ, 1:2, 1:2)
-
-    for (𝐓, it) in zip(𝐓s, its)
-        Threads.@threads for (j, (n′, m′)) in it
-            for (i, (n, m)) in it
-                𝐓′[m, n, m′, n′, 1, 1] = 𝐓[2i - 1, 2j - 1]
-                𝐓′[m, n, m′, n′, 1, 2] = 𝐓[2i - 1, 2j]
-                𝐓′[m, n, m′, n′, 2, 1] = 𝐓[2i, 2j - 1]
-                𝐓′[m, n, m′, n′, 2, 2] = 𝐓[2i, 2j]
-            end
-        end
-    end
-
-    return TransitionMatrix{CT, nₘₐₓ, typeof(𝐓′)}(𝐓′)
+    return _iitm_gather_general(𝐓s, its, nₘₐₓ, CT)
 end
 
 @testitem "Generic FFT: Complex{Double64} Prism matches ComplexF64 reference" begin

@@ -95,6 +95,165 @@ function _iitm_rescale_block!(𝐓, ratio, degrees)
     return 𝐓
 end
 
+# ── Shared O(L²) block-diagonal IITM Riccati / Möbius kernels ────────────────
+#
+# Each mode's radial matrix 𝐉ᵈ[n] and 𝐇ᵈ[n] is a sparse 3×2 block
+#   [b₁  0;  0  b₂;  0  b₃],
+# and 𝐆ᵈ[n] = (ik/2)(𝐇ᵈ[n]·𝐉ᵈ[n]ᵀ + 𝐉ᵈ[n]·𝐇ᵈ[n]ᵀ) is a sparse 3×3 block with
+# zero (1,2),(1,3),(2,1),(3,1) entries. Exploiting this block-diagonal structure
+# reduces `𝐈 - wri·𝐔·𝐆`, `𝐉ᵀ·𝐐·𝐉/𝐇`, and the Möbius generator from dense O(L³)
+# matrix multiplications to O(L²) with zero dense 𝐉/𝐇/𝐆 allocations.
+
+function _iitm_G_blocks(𝐉ᵈ, 𝐇ᵈ, k)
+    ik2 = im * k / 2
+    return [(𝐇ᵈ[n] * transpose(𝐉ᵈ[n]) .+ 𝐉ᵈ[n] * transpose(𝐇ᵈ[n])) .* ik2
+            for n in eachindex(𝐉ᵈ)]
+end
+
+function _iitm_build_R(::Type{CT}, 𝐔, 𝐆ᵈ, degs, wri) where {CT}
+    L = length(degs)
+    m = 3L
+    𝐑 = Matrix{CT}(undef, m, m)
+    @inbounds for j in 1:L
+        g = 𝐆ᵈ[degs[j]]
+        g11 = g[1, 1]
+        g22 = g[2, 2]
+        g23 = g[2, 3]
+        g32 = g[3, 2]
+        g33 = g[3, 3]
+        c1, c2, c3 = 3j - 2, 3j - 1, 3j
+        for r in 1:m
+            u1, u2, u3 = 𝐔[r, c1], 𝐔[r, c2], 𝐔[r, c3]
+            𝐑[r, c1] = -wri * (u1 * g11)
+            𝐑[r, c2] = -wri * (u2 * g22 + u3 * g32)
+            𝐑[r, c3] = -wri * (u2 * g23 + u3 * g33)
+        end
+    end
+    @inbounds for r in 1:m
+        𝐑[r, r] += one(CT)
+    end
+    return 𝐑
+end
+
+function _iitm_project_Q(::Type{CT}, 𝐐, 𝐉ᵈ, 𝐇ᵈ, s_vec, degs, k) where {CT}
+    L = length(degs)
+    n2 = 2L
+    𝐐ⱼⱼ = Matrix{CT}(undef, n2, n2)
+    𝐐ⱼₕ = Matrix{CT}(undef, n2, n2)
+    𝐐ₕⱼ = Matrix{CT}(undef, n2, n2)
+    𝐐ₕₕ = Matrix{CT}(undef, n2, n2)
+    ik = im * k
+    @inbounds for j in 1:L
+        nj = degs[j]
+        sj = s_vec[nj]
+        Jj, Hj = 𝐉ᵈ[nj], 𝐇ᵈ[nj]
+        jj1, jj2, jj3 = Jj[1, 1] / sj, Jj[2, 2] / sj, Jj[3, 2] / sj
+        hj1, hj2, hj3 = Hj[1, 1] * sj, Hj[2, 2] * sj, Hj[3, 2] * sj
+        c1, c2, c3 = 3j - 2, 3j - 1, 3j
+        cj1, cj2 = 2j - 1, 2j
+        for i in 1:L
+            ni = degs[i]
+            si = s_vec[ni]
+            Ji, Hi = 𝐉ᵈ[ni], 𝐇ᵈ[ni]
+            ji1, ji2, ji3 = Ji[1, 1] / si, Ji[2, 2] / si, Ji[3, 2] / si
+            hi1, hi2, hi3 = Hi[1, 1] * si, Hi[2, 2] * si, Hi[3, 2] * si
+            r1, r2, r3 = 3i - 2, 3i - 1, 3i
+            ri1, ri2 = 2i - 1, 2i
+
+            q11, q12, q13 = 𝐐[r1, c1], 𝐐[r1, c2], 𝐐[r1, c3]
+            q21, q22, q23 = 𝐐[r2, c1], 𝐐[r2, c2], 𝐐[r2, c3]
+            q31, q32, q33 = 𝐐[r3, c1], 𝐐[r3, c2], 𝐐[r3, c3]
+
+            qj1_1, qj2_1 = q11 * jj1, q12 * jj2 + q13 * jj3
+            qj1_2, qj2_2 = q21 * jj1, q22 * jj2 + q23 * jj3
+            qj1_3, qj2_3 = q31 * jj1, q32 * jj2 + q33 * jj3
+
+            qh1_1, qh2_1 = q11 * hj1, q12 * hj2 + q13 * hj3
+            qh1_2, qh2_2 = q21 * hj1, q22 * hj2 + q23 * hj3
+            qh1_3, qh2_3 = q31 * hj1, q32 * hj2 + q33 * hj3
+
+            𝐐ⱼⱼ[ri1, cj1] = ik * (ji1 * qj1_1)
+            𝐐ⱼⱼ[ri1, cj2] = ik * (ji1 * qj2_1)
+            𝐐ⱼⱼ[ri2, cj1] = ik * (ji2 * qj1_2 + ji3 * qj1_3)
+            𝐐ⱼⱼ[ri2, cj2] = ik * (ji2 * qj2_2 + ji3 * qj2_3)
+
+            𝐐ⱼₕ[ri1, cj1] = ik * (ji1 * qh1_1)
+            𝐐ⱼₕ[ri1, cj2] = ik * (ji1 * qh2_1)
+            𝐐ⱼₕ[ri2, cj1] = ik * (ji2 * qh1_2 + ji3 * qh1_3)
+            𝐐ⱼₕ[ri2, cj2] = ik * (ji2 * qh2_2 + ji3 * qh2_3)
+
+            𝐐ₕⱼ[ri1, cj1] = ik * (hi1 * qj1_1)
+            𝐐ₕⱼ[ri1, cj2] = ik * (hi1 * qj2_1)
+            𝐐ₕⱼ[ri2, cj1] = ik * (hi2 * qj1_2 + hi3 * qj1_3)
+            𝐐ₕⱼ[ri2, cj2] = ik * (hi2 * qj2_2 + hi3 * qj2_3)
+
+            𝐐ₕₕ[ri1, cj1] = ik * (hi1 * qh1_1)
+            𝐐ₕₕ[ri1, cj2] = ik * (hi1 * qh2_1)
+            𝐐ₕₕ[ri2, cj1] = ik * (hi2 * qh1_2 + hi3 * qh1_3)
+            𝐐ₕₕ[ri2, cj2] = ik * (hi2 * qh2_2 + hi3 * qh2_3)
+        end
+    end
+    return 𝐐ⱼⱼ, 𝐐ⱼₕ, 𝐐ₕⱼ, 𝐐ₕₕ
+end
+
+function _iitm_mobius_Mblock(::Type{CT}, k, 𝐔, 𝐉ᵈ, 𝐇ᵈ, s_vec, degs, jac) where {CT}
+    L = length(degs)
+    n2 = 2L
+    𝐐ⱼⱼ, 𝐐ⱼₕ, 𝐐ₕⱼ, 𝐐ₕₕ = _iitm_project_Q(CT, 𝐔, 𝐉ᵈ, 𝐇ᵈ, s_vec, degs, jac * k)
+    M = Matrix{CT}(undef, 2n2, 2n2)
+    @inbounds begin
+        M[1:n2, 1:n2] .= .-𝐐ₕⱼ
+        M[1:n2, (n2 + 1):(2n2)] .= .-𝐐ₕₕ
+        M[(n2 + 1):(2n2), 1:n2] .= 𝐐ⱼⱼ
+        M[(n2 + 1):(2n2), (n2 + 1):(2n2)] .= 𝐐ⱼₕ
+    end
+    return M
+end
+
+# Invariant-imbedding Riccati update for one shell layer:
+#   Johnson (1988), Eq. (97); Bi et al. (2013), Eq. (38);
+#   Doicu & Wriedt (2018), Eq. (2.40); Hu (2018), Eq. (5.71).
+function _iitm_riccati_step(::Type{CT}, 𝐓, 𝐔, 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ, s_curr, s_ratio, degs, wri,
+        k) where {CT}
+    𝐑 = _iitm_build_R(CT, 𝐔, 𝐆ᵈ, degs, wri)
+    𝐐 = wri * _iitm_ldiv(𝐑, 𝐔)
+    𝐐ⱼⱼ, 𝐐ⱼₕ, 𝐐ₕⱼ, 𝐐ₕₕ = _iitm_project_Q(CT, 𝐐, 𝐉ᵈ, 𝐇ᵈ, s_curr, degs, k)
+    _iitm_rescale_block!(𝐓, s_ratio, degs)
+    return 𝐐ⱼⱼ + (𝐈 + 𝐐ⱼₕ) * _iitm_ldiv(𝐈 - 𝐓 * 𝐐ₕₕ, 𝐓) * (𝐈 + 𝐐ₕⱼ)
+end
+
+function _iitm_repack_axisym!(Ts, nₘₐₓ)
+    Threads.@threads for m in 0:nₘₐₓ
+        T′ = similar(Ts[m + 1])
+        nₘᵢₙ = max(1, m)
+        nn = nₘₐₓ - nₘᵢₙ + 1
+        @inbounds for n′ in 1:nn, n in 1:nn
+            T′[n, n′] = Ts[m + 1][2n - 1, 2n′ - 1]
+            T′[n, nn + n′] = Ts[m + 1][2n - 1, 2n′]
+            T′[nn + n, n′] = Ts[m + 1][2n, 2n′ - 1]
+            T′[nn + n, nn + n′] = Ts[m + 1][2n, 2n′]
+        end
+        Ts[m + 1] = T′
+    end
+    return Ts
+end
+
+function _iitm_gather_general(Ts, its, nₘₐₓ, ::Type{CT}) where {CT}
+    𝐓′ = OffsetArray(zeros(CT, 2nₘₐₓ + 1, nₘₐₓ, 2nₘₐₓ + 1, nₘₐₓ, 2, 2),
+        (-nₘₐₓ):nₘₐₓ, 1:nₘₐₓ, (-nₘₐₓ):nₘₐₓ, 1:nₘₐₓ, 1:2, 1:2)
+    for (𝐓, it) in zip(Ts, its)
+        Threads.@threads for (j, (n′, m′)) in it
+            @inbounds for (i, (n, m)) in it
+                𝐓′[m, n, m′, n′, 1, 1] = 𝐓[2i - 1, 2j - 1]
+                𝐓′[m, n, m′, n′, 1, 2] = 𝐓[2i - 1, 2j]
+                𝐓′[m, n, m′, n′, 2, 1] = 𝐓[2i, 2j - 1]
+                𝐓′[m, n, m′, n′, 2, 2] = 𝐓[2i, 2j]
+            end
+        end
+    end
+    return TransitionMatrix{CT, nₘₐₓ, typeof(𝐓′)}(𝐓′)
+end
+
 # Capability predicate: true when the FFT path is available for this complex type.
 # ComplexF64 → FFTW (hard dep); Acb → Arblib.dft! (hard dep). Other Complex{<:AbstractFloat}
 # (Double64/BigFloat) become capable only when GenericFFT is loaded — see

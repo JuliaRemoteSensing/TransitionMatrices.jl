@@ -110,9 +110,29 @@ function _F⁺_coeffs(n::Integer, k::Integer, s::Number; nterms::Integer = 48,
     coeffs = Vector{Complex{BigFloat}}(undef, nterms)
     setprecision(BigFloat, prec) do
         sb = Complex{BigFloat}(s)
-        γ = [BigFloat(_γ(n, a)) for a in 0:qmax]
-        β = [BigFloat(_β(k, b)) for b in 0:qmax]
-        spow = [sb^(k + 1 + 2j) for j in 0:qmax]   # s^{k+1+2(q-a)}, indexed by (q-a)
+        sb2 = sb * sb
+        # Build γ(n, 0:qmax), β(k, 0:qmax), and s^{k+1+2j} in O(qmax) via recurrence
+        γ = Vector{BigFloat}(undef, qmax + 1)
+        γ[1] = BigFloat(-_odd_dfact(2n - 1))
+        for a in 1:qmax
+            if a ≤ n
+                γ[a + 1] = γ[a] / (2a * (2n - 2a + 1))
+            elseif a == n + 1
+                γ[a + 1] = -γ[a] / (2a)
+            else
+                γ[a + 1] = -γ[a] / (2a * (2a - 2n - 1))
+            end
+        end
+        β = Vector{BigFloat}(undef, qmax + 1)
+        β[1] = inv(BigFloat(_odd_dfact(2k + 1)))
+        for b in 1:qmax
+            β[b + 1] = -β[b] / (2b * (2k + 2b + 1))
+        end
+        spow = Vector{Complex{BigFloat}}(undef, qmax + 1)
+        spow[1] = sb^(k + 1)
+        for j in 1:qmax
+            spow[j + 1] = spow[j] * sb2
+        end
         for (idx, q) in enumerate(qmin:qmax)
             acc = zero(Complex{BigFloat})
             for a in 0:q

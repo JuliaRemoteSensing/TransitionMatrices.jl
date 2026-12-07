@@ -56,21 +56,42 @@ function rotate(𝐓::AbstractTransitionMatrix{CT, N}, rot::Rotation{3}) where {
     coeff = OffsetArray([cis(-(m * α + m′ * γ)) for m in (-N):N, m′ in (-N):N], (-N):N,
         (-N):N)
 
-    # Calculate the rotated T-Matrix
+    # Build per-degree left/right Wigner-D rotation matrices and apply two-step
+    # contraction D_L[n] * T_block * D_R[n′] in O(N⁵) instead of O(N⁶).
+    D_L = [Matrix{CT}(undef, 2n + 1, 2n + 1) for n in 1:N]
+    D_R = [Matrix{CT}(undef, 2n + 1, 2n + 1) for n in 1:N]
+    @inbounds for n in 1:N
+        DL = D_L[n]
+        DR = D_R[n]
+        for m₁ in (-n):n, m in (-n):n
+            DL[m + n + 1, m₁ + n + 1] = coeff[m, m₁] * d[m, m₁, n]
+        end
+        for m′ in (-n):n, m₂ in (-n):n
+            sig = iseven(m′ + m₂) ? 1 : -1
+            DR[m₂ + n + 1, m′ + n + 1] = conj(coeff[m′, m₂]) * d[m₂, m′, n] * sig
+        end
+    end
+
     𝐓′ = similar(𝐓)
     fill!(𝐓′, 0)
 
-    # Enable multi-threading
-    Threads.@threads for (n′, m′) in OrderDegreeIterator(N)
-        for p in 1:2, p′ in 1:2
-
-            for (n, m) in OrderDegreeIterator(N)
-                for m₂ in (-n′):n′, m₁ in (-n):n
-
-                    sig = iseven(m′ + m₂) ? 1 : -1
-                    𝐓′[m, n, m′, n′, p, p′] += coeff[m, m₁] * d[m, m₁, n] *
-                                               conj(coeff[m′, m₂]) * d[m₂, m′, n′] * sig *
-                                               𝐓[m₁, n, m₂, n′, p, p′]
+    Threads.@threads for n′ in 1:N
+        DR = D_R[n′]
+        w′ = 2n′ + 1
+        for n in 1:N
+            DL = D_L[n]
+            w = 2n + 1
+            Tblk = Matrix{CT}(undef, w, w′)
+            tmp = Matrix{CT}(undef, w, w′)
+            out = Matrix{CT}(undef, w, w′)
+            for p′ in 1:2, p in 1:2
+                @inbounds for m₂ in (-n′):n′, m₁ in (-n):n
+                    Tblk[m₁ + n + 1, m₂ + n′ + 1] = 𝐓[m₁, n, m₂, n′, p, p′]
+                end
+                mul!(tmp, DL, Tblk)
+                mul!(out, tmp, DR)
+                @inbounds for m′ in (-n′):n′, m in (-n):n
+                    𝐓′[m, n, m′, n′, p, p′] = out[m + n + 1, m′ + n′ + 1]
                 end
             end
         end
@@ -171,14 +192,18 @@ function amplitude_matrix(𝐓::AbstractTransitionMatrix{CT, N}, ϑᵢ, φᵢ, �
         end
     end
 
+    eₛ = OffsetArray([cis(m * φₛ) for m in (-N):N], (-N):N)
+    eᵢ = OffsetArray([cis(-m′ * φᵢ) for m′ in (-N):N], (-N):N)
+
     for n′ in 1:N, n in 1:N
 
         αₙ = 1.0im^((n′ - n - 1) & 3) *
              √(T(2n + 1) * (2n′ + 1) / (n * (n + 1) * n′ * (n′ + 1)))
         for m′ in (-n′):n′
+            eᵢm′ = eᵢ[m′]
             for m in (-n):n
                 α = (-1.0)^((m + m′) & 1) * αₙ
-                expiφ = cis(m * φₛ - m′ * φᵢ)
+                expiφ = eₛ[m] * eᵢm′
                 𝐒₁₁ += α *
                        (𝐓[m, n, m′, n′, 1, 1] * πₛ[m, n] * πᵢ[m′, n′] +
                         𝐓[m, n, m′, n′, 1, 2] * πₛ[m, n] * τᵢ[m′, n′] +
@@ -493,7 +518,7 @@ function expansion_coefficients(𝐓::AbstractTransitionMatrix{CT, N}, λ;
                 a₃ = 0.0
                 a₄ = 0.0
 
-                for m₁ in max(-N - k, -N):min(N - k, N)
+                for m₁ in max(-n, -n′ - k):min(n, n′ - k)
                     cg = clebschgordan(n, m₁, n₁, k, n′)
                     a₁ += cg * T₁[m₁, n, m₁ + k, n′]
                     a₂ += cg * T₂[m₁, n, m₁ + k, n′]
@@ -507,7 +532,7 @@ function expansion_coefficients(𝐓::AbstractTransitionMatrix{CT, N}, λ;
                 A₄[n′, n₁] = a₄
             end
 
-            for m in (-N):N
+            for m in max(-n, 1 - n₁):min(n, 1 + n₁)
                 b₁ = 0.0
                 b₂ = 0.0
                 b₃ = 0.0
@@ -542,16 +567,22 @@ function expansion_coefficients(𝐓::AbstractTransitionMatrix{CT, N}, λ;
     Threads.@threads for n′ in 1:N
         for n in 1:N
             for m in (-min(n, n′)):min(n, n′)
-                d₀₀ = 0.0
-                d₀₋₀ = 0.0
-                d₋₀₋₀ = 0.0
-                for n₁ in abs(m - 1):(min(n, n′) + N)
-                    d₀₀ += (2n₁ + 1) * sum(B₃[k, m, n, n₁] * B₃[k, m, n′, n₁]'
-                    for k in max(-N, -n₁):min(N, n₁))
-                    d₀₋₀ += (2n₁ + 1) * sum(B₂[k, m, n, n₁] * B₂[k, m, n′, n₁]'
-                    for k in max(-N, -n₁):min(N, n₁))
-                    d₋₀₋₀ += (2n₁ + 1) * sum(B₁[k, m, n, n₁] * B₁[k, m, n′, n₁]'
-                    for k in max(-N, -n₁):min(N, n₁))
+                d₀₀ = zero(ComplexF64)
+                d₀₋₀ = zero(ComplexF64)
+                d₋₀₋₀ = zero(ComplexF64)
+                @inbounds for n₁ in abs(m - 1):(min(n, n′) + N)
+                    w₁ = 2n₁ + 1
+                    s₀₀ = zero(ComplexF64)
+                    s₀₋₀ = zero(ComplexF64)
+                    s₋₀₋₀ = zero(ComplexF64)
+                    for k in max(-N, -n₁):min(N, n₁)
+                        s₀₀ += B₃[k, m, n, n₁] * conj(B₃[k, m, n′, n₁])
+                        s₀₋₀ += B₂[k, m, n, n₁] * conj(B₂[k, m, n′, n₁])
+                        s₋₀₋₀ += B₁[k, m, n, n₁] * conj(B₁[k, m, n′, n₁])
+                    end
+                    d₀₀ += w₁ * s₀₀
+                    d₀₋₀ += w₁ * s₀₋₀
+                    d₋₀₋₀ += w₁ * s₋₀₋₀
                 end
                 D₀₀[m, n, n′] = d₀₀
                 D₀₋₀[m, n, n′] = d₀₋₀
@@ -559,23 +590,39 @@ function expansion_coefficients(𝐓::AbstractTransitionMatrix{CT, N}, λ;
             end
 
             for m in max(-n, -n′ + 2):min(n, n′ + 2)
-                d₂₂ = 0.0
-                d₂₋₂ = 0.0
-                d₋₂₋₂ = 0.0
-                d₀₂ = 0.0
-                d₋₀₂ = 0.0
-
-                for n₁ in abs(m - 1):(min(n, n′) + N)
-                    d₂₂ += (2n₁ + 1) * sum(B₁[k, m, n, n₁] * B₃[-k, 2 - m, n′, n₁]'
-                    for k in max(-N, -n₁):min(N, n₁))
-                    d₂₋₂ += (2n₁ + 1) * sum(B₄[k, m, n, n₁] * B₂[-k, 2 - m, n′, n₁]'
-                    for k in max(-N, -n₁):min(N, n₁))
-                    d₋₂₋₂ += (2n₁ + 1) * sum(B₃[k, m, n, n₁] * B₁[-k, 2 - m, n′, n₁]'
-                    for k in max(-N, -n₁):min(N, n₁))
-                    d₀₂ += (2n₁ + 1) * sum(B₂[k, m, n, n₁] * B₃[-k, 2 - m, n′, n₁]'
-                    for k in max(-N, -n₁):min(N, n₁))
-                    d₋₀₂ += (2n₁ + 1) * sum(B₁[k, m, n, n₁] * B₄[-k, 2 - m, n′, n₁]'
-                    for k in max(-N, -n₁):min(N, n₁))
+                d₂₂ = zero(ComplexF64)
+                d₂₋₂ = zero(ComplexF64)
+                d₋₂₋₂ = zero(ComplexF64)
+                d₀₂ = zero(ComplexF64)
+                d₋₀₂ = zero(ComplexF64)
+                m2 = 2 - m
+                @inbounds for n₁ in abs(m - 1):(min(n, n′) + N)
+                    w₁ = 2n₁ + 1
+                    s₂₂ = zero(ComplexF64)
+                    s₂₋₂ = zero(ComplexF64)
+                    s₋₂₋₂ = zero(ComplexF64)
+                    s₀₂ = zero(ComplexF64)
+                    s₋₀₂ = zero(ComplexF64)
+                    for k in max(-N, -n₁):min(N, n₁)
+                        b1n = B₁[k, m, n, n₁]
+                        b2n = B₂[k, m, n, n₁]
+                        b3n = B₃[k, m, n, n₁]
+                        b4n = B₄[k, m, n, n₁]
+                        b1c = conj(B₁[-k, m2, n′, n₁])
+                        b2c = conj(B₂[-k, m2, n′, n₁])
+                        b3c = conj(B₃[-k, m2, n′, n₁])
+                        b4c = conj(B₄[-k, m2, n′, n₁])
+                        s₂₂ += b1n * b3c
+                        s₂₋₂ += b4n * b2c
+                        s₋₂₋₂ += b3n * b1c
+                        s₀₂ += b2n * b3c
+                        s₋₀₂ += b1n * b4c
+                    end
+                    d₂₂ += w₁ * s₂₂
+                    d₂₋₂ += w₁ * s₂₋₂
+                    d₋₂₋₂ += w₁ * s₋₂₋₂
+                    d₀₂ += w₁ * s₀₂
+                    d₋₀₂ += w₁ * s₋₀₂
                 end
 
                 D₂₂[m, n, n′] = d₂₂
