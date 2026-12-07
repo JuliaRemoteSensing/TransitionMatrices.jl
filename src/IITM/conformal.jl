@@ -32,6 +32,23 @@ end
 
 # ── Per-shape conformal geometry queries ──────────────────────────────────────
 
+function _inside_arcs(s::Prism{4, T}, ρ, zc) where {T}
+    # Prism{4} in src/shapes/prism.jl is axis-aligned (|x| ≤ a/2, |y| ≤ a/2),
+    # with vertices at φ = π/4 + k·π/2 rather than φ = 0.
+    bₚ = s.a / 2
+    Rc = s.a / √T(2)
+    hh = s.h / 2
+    period = T(π) / 2
+    if abs(zc) > hh || ρ ≥ Rc
+        return NTuple{2, T}[]
+    elseif ρ ≤ bₚ
+        return [(zero(T), period)]
+    else
+        δ = acos(clamp(bₚ / ρ, -one(T), one(T)))
+        return [(δ, period - δ)]
+    end
+end
+
 function _inside_arcs(s::Prism{N, T}, ρ, zc) where {N, T}
     bₚ = s.a / (2 * tan(T(π) / N))
     Rc = s.a / (2 * sin(T(π) / N))
@@ -75,19 +92,20 @@ end
 
 function _theta_breakpoints(s::Bullet{N, T}, r) where {N, T}
     b, Rc, z_b, z_p, z_a, t = _bullet_dims(s)
-    ez = sqrt(eps(T))
+    ez_θ = sqrt(eps(T))
+    ez_r = ez_θ * r
     bks = T[]
     for zz in (z_b, z_p, z_a)
         abs(zz) ≥ r && continue
         ρ = sqrt(r^2 - zz^2)
         _, Rceff = _bullet_radii(s, zz)
-        Rceff > 0 && ρ < Rceff + ez && push!(bks, acos(zz / r))
+        Rceff > 0 && ρ < Rceff + ez_r && push!(bks, acos(zz / r))
     end
     for rad in (b, Rc)
         rad < r || continue
         for θ in (asin(rad / r), T(π) - asin(rad / r))
             z = r * cos(θ)
-            z_b - ez ≤ z ≤ z_p + ez && push!(bks, θ)
+            z_b - ez_r ≤ z ≤ z_p + ez_r && push!(bks, θ)
         end
     end
     if t > 0
@@ -99,11 +117,11 @@ function _theta_breakpoints(s::Bullet{N, T}, r) where {N, T}
             for θ in (asin(val) - ψ0, T(π) - asin(val) - ψ0)
                 (0 ≤ θ ≤ T(π)) || continue
                 z = r * cos(θ)
-                z_p - ez ≤ z ≤ z_a + ez && push!(bks, θ)
+                z_p - ez_r ≤ z ≤ z_a + ez_r && push!(bks, θ)
             end
         end
     end
-    interior = filter(θ -> ez < θ < T(π) - ez, bks)
+    interior = filter(θ -> ez_θ < θ < T(π) - ez_θ, bks)
     return _dedup_sorted(interior, T(1e-10))
 end
 
@@ -208,7 +226,7 @@ function _spheroid_theta_nodes(s::Spheroid{T}, r, nq) where {T}
     ϑ = T[]
     w = T[]
     if a == c
-        r > a + eps(T) && return ϑ, w
+        r > a + eps(T) * a && return ϑ, w
         lo, hi = zero(T), T(π) / 2
     else
         val = clamp((inv(r^2) - inv(c^2)) / (inv(a^2) - inv(c^2)), zero(T), one(T))
@@ -242,20 +260,27 @@ function _cylinder_theta_nodes(s::Cylinder{T}, r, nq) where {T}
     return ϑ, w
 end
 
+function _radial_scale_tols(::Type{T}, rₘᵢₙ, rₘₐₓ) where {T}
+    rscale = max(abs(rₘₐₓ), abs(rₘᵢₙ))
+    return eps(T) * rscale, sqrt(eps(T)) * rscale
+end
+
 function _critical_radii(s::Prism{N, T}, rₘᵢₙ, rₘₐₓ) where {N, T}
     bₚ = s.a / (2 * tan(T(π) / N))
     Rc = s.a / (2 * sin(T(π) / N))
     hh = s.h / 2
     cands = T[bₚ, Rc, hypot(bₚ, hh), hypot(Rc, hh), hh]
-    tol = sqrt(eps(T))
+    _, tol = _radial_scale_tols(T, rₘᵢₙ, rₘₐₓ)
     return _dedup_sorted(filter(x -> rₘᵢₙ + tol < x < rₘₐₓ - tol, cands), tol)
 end
 
 function _critical_radii(s::Bullet{N, T}, rₘᵢₙ, rₘₐₓ) where {N, T}
-    b, Rc, z_b, z_p, z_a, _ = _bullet_dims(s)
+    b, Rc, z_b, z_p, z_a, t = _bullet_dims(s)
     cands = T[b, Rc, abs(z_b), z_p, z_a,
-        hypot(b, z_b), hypot(Rc, z_b), hypot(b, z_p), hypot(Rc, z_p)]
-    tol = sqrt(eps(T))
+        hypot(b, z_b), hypot(Rc, z_b), hypot(b, z_p), hypot(Rc, z_p),
+        t > 0 ? b * z_a / hypot(t, b) : zero(T),
+        t > 0 ? Rc * z_a / hypot(t, Rc) : zero(T)]
+    _, tol = _radial_scale_tols(T, rₘᵢₙ, rₘₐₓ)
     return _dedup_sorted(filter(x -> rₘᵢₙ + tol < x < rₘₐₓ - tol, cands), tol)
 end
 
@@ -268,10 +293,10 @@ function _conformal_radial_nodes(s::Prism{N, T}, rₘᵢₙ, rₘₐₓ, Nr_pane
     xg, wg = gausslegendre(T, Nr_panel)
     rr = T[]
     ww = T[]
-    tol = sqrt(eps(T))
+    r_eps, tol = _radial_scale_tols(T, rₘᵢₙ, rₘₐₓ)
     for p in 1:(length(edges) - 1)
         lo, hi = edges[p], edges[p + 1]
-        hi - lo ≤ eps(T) && continue
+        hi - lo ≤ r_eps && continue
         if radial_sqrt && any(abs(lo - sr) ≤ tol for sr in sqrt_radii)
             Thi = sqrt(hi - lo)
             for j in 1:Nr_panel
@@ -296,12 +321,31 @@ function _conformal_radial_nodes(s::Bullet{N, T}, rₘᵢₙ, rₘₐₓ, Nr_pan
     xg, wg = gausslegendre(T, Nr_panel)
     rr = T[]
     ww = T[]
+    r_eps, _ = _radial_scale_tols(T, rₘᵢₙ, rₘₐₓ)
     for p in 1:(length(edges) - 1)
         lo, hi = edges[p], edges[p + 1]
-        hi - lo ≤ eps(T) && continue
-        for j in 1:Nr_panel
-            push!(rr, (hi - lo) * (xg[j] + 1) / 2 + lo)
-            push!(ww, (hi - lo) / 2 * wg[j])
+        hi - lo ≤ r_eps && continue
+        if radial_sqrt
+            mid = (lo + hi) / 2
+            Th1 = sqrt(mid - lo)
+            for j in 1:Nr_panel
+                tj = Th1 * (xg[j] + 1) / 2
+                ωj = Th1 / 2 * wg[j]
+                push!(rr, lo + tj^2)
+                push!(ww, ωj * 2 * tj)
+            end
+            Th2 = sqrt(hi - mid)
+            for j in 1:Nr_panel
+                tj = Th2 * (1 - xg[j]) / 2
+                ωj = Th2 / 2 * wg[j]
+                push!(rr, hi - tj^2)
+                push!(ww, ωj * 2 * tj)
+            end
+        else
+            for j in 1:Nr_panel
+                push!(rr, (hi - lo) * (xg[j] + 1) / 2 + lo)
+                push!(ww, (hi - lo) / 2 * wg[j])
+            end
         end
     end
     return rr, ww
@@ -450,22 +494,14 @@ function _conformal_Mblock(k, U, J, H)
     return (im * k) * (left * U * XL)
 end
 
-function _conformal_scale_JH_block(J_unscaled, H_unscaled, s_vec, degrees)
-    J = similar(J_unscaled)
-    H = similar(H_unscaled)
-    @inbounds for (i, n) in enumerate(degrees)
-        sn = s_vec[n]
-        J[:, (2i - 1):(2i)] .= @view(J_unscaled[:, (2i - 1):(2i)]) ./ sn
-        H[:, (2i - 1):(2i)] .= @view(H_unscaled[:, (2i - 1):(2i)]) .* sn
-    end
-    return J, H
-end
-
 function _conformal_mobius_step!(Ts, degrees_list, subpanels, shell, k, Nr_panel,
         nₘₐₓ, ::Type{T}, ::Type{CT}) where {T, CT}
     ST = _iitm_scale_type(T)
     s_prev = ones(ST, nₘₐₓ)
     s_ratio = similar(s_prev)
+
+    r_cached = T(NaN)
+    cached_shell = nothing
 
     for (τ0, τ1, rof, drof) in subpanels
         h = (τ1 - τ0) / Nr_panel
@@ -473,9 +509,11 @@ function _conformal_mobius_step!(Ts, degrees_list, subpanels, shell, k, Nr_panel
             τa = τ0 + stp * h
             ra, rm, rb = rof(τa), rof(τa + h / 2), rof(τa + h)
             Ja, Jm, Jb = drof(τa), drof(τa + h / 2), drof(τa + h)
-            Ua, Jda, Hda = shell(ra)
+            Ua, Jda, Hda = (cached_shell !== nothing && ra == r_cached) ? cached_shell : shell(ra)
             Um, Jdm, Hdm = shell(rm)
             Ub, Jdb, Hdb = shell(rb)
+            r_cached = rb
+            cached_shell = (Ub, Jdb, Hdb)
 
             # Use a constant midpoint order scale S across [ra, rb] so dS/dr ≡ 0
             # and the Möbius ODE holds identically in balanced coordinates.
@@ -509,7 +547,7 @@ function _conformal_mobius_step!(Ts, degrees_list, subpanels, shell, k, Nr_panel
                 Mm = Jm * _conformal_Mblock(k, Um[bi], J_m, H_m)
                 Mb = Jb * _conformal_Mblock(k, Ub[bi], J_b, H_b)
                 Idn = Matrix{CT}(𝐈, 4L, 4L)
-                K1 = Ma * Idn
+                K1 = Ma
                 K2 = Mm * (Idn + (h / 2) * K1)
                 K3 = Mm * (Idn + (h / 2) * K2)
                 K4 = Mb * (Idn + h * K3)
@@ -567,13 +605,67 @@ end
 
 # ── Conformal IITM entry points ───────────────────────────────────────────────
 
+function _axisym_radial_panels(s::Spheroid{T}, rₘᵢₙ, rₘₐₓ, radial_panels::Bool,
+        use_sqrt::Bool) where {T}
+    rmid = (rₘᵢₙ + rₘₐₓ) / 2
+    if !use_sqrt || !radial_panels || s.a == s.c
+        return Tuple{T, T, Function, Function}[(rₘᵢₙ, rₘₐₓ, identity, _ -> one(T))]
+    elseif s.a < s.c
+        return Tuple{T, T, Function, Function}[
+            (zero(T), sqrt(rmid - rₘᵢₙ), t -> rₘᵢₙ + t^2, t -> 2t),
+            (rmid, rₘₐₓ, identity, _ -> one(T))]
+    else
+        return Tuple{T, T, Function, Function}[
+            (rₘᵢₙ, rmid, identity, _ -> one(T)),
+            (sqrt(rₘₐₓ - rmid), zero(T), t -> rₘₐₓ - t^2, t -> -2t)]
+    end
+end
+
+function _axisym_radial_panels(s::Cylinder{T}, rₘᵢₙ, rₘₐₓ, radial_panels::Bool,
+        use_sqrt::Bool) where {T}
+    a, H = s.r, s.h / 2
+    r_eps, tol = _radial_scale_tols(T, rₘᵢₙ, rₘₐₓ)
+    crit = _dedup_sorted(filter(rc -> rₘᵢₙ + tol < rc < rₘₐₓ - tol, T[a, H]), tol)
+    edges = radial_panels ? vcat(rₘᵢₙ, crit, rₘₐₓ) : T[rₘᵢₙ, rₘₐₓ]
+    panels = Tuple{T, T, Function, Function}[]
+    for pp in 1:(length(edges) - 1)
+        lo, hi = edges[pp], edges[pp + 1]
+        hi - lo ≤ r_eps && continue
+        if use_sqrt && abs(lo - a) ≤ tol
+            push!(panels, (zero(T), sqrt(hi - lo), t -> lo + t^2, t -> 2t))
+        else
+            push!(panels, (lo, hi, identity, _ -> one(T)))
+        end
+    end
+    return panels
+end
+
+function _gauss_nodes_from_panels(::Type{T}, panels, Nr_panel) where {T}
+    xg, wg = gausslegendre(T, Nr_panel)
+    rr = T[]
+    ww = T[]
+    for (τ0, τ1, rof, drof) in panels
+        # Ensure ascending physical radii for the radial recursion
+        lo, hi = τ0 ≤ τ1 ? (τ0, τ1) : (τ1, τ0)
+        for j in 1:Nr_panel
+            τj = τ0 ≤ τ1 ? (hi - lo) * (xg[j] + 1) / 2 + lo :
+                 (hi - lo) * (1 - xg[j]) / 2 + lo
+            ωj = (hi - lo) / 2 * wg[j]
+            push!(rr, rof(τj))
+            push!(ww, ωj * abs(drof(τj)))
+        end
+    end
+    return rr, ww
+end
+
 function _transition_matrix_conformal_axisym(s::Union{Spheroid{T, CT}, Cylinder{T, CT}},
         λ, nₘₐₓ, Nr, Nϑ;
         rₘᵢₙ = rmin(s), radial::Symbol = :mobius, sqrt_sub::Bool = true,
-        radial_panels::Bool = true) where {T, CT}
+        radial_panels::Bool = true, radial_sqrt::Bool = false) where {T, CT}
     k = 2 * T(π) / λ
     rₘₐₓ = rmax(s)
     rₘᵢₙ = T(rₘᵢₙ)
+    r_eps, _ = _radial_scale_tols(T, rₘᵢₙ, rₘₐₓ)
 
     a_mie, b_mie = bhmie(T, k * rₘᵢₙ, s.m; nₘₐₓ = nₘₐₓ)
     Ts = Matrix{CT}[]
@@ -590,7 +682,7 @@ function _transition_matrix_conformal_axisym(s::Union{Spheroid{T, CT}, Cylinder{
         push!(degrees_list, collect(nₘᵢₙ:nₘₐₓ))
     end
 
-    if rₘₐₓ ≤ rₘᵢₙ + eps(T)
+    if rₘₐₓ ≤ rₘᵢₙ + r_eps
         _repack_axisym_blocks!(Ts, nₘₐₓ)
         return AxisymmetricTransitionMatrix{CT, nₘₐₓ, typeof(Ts), T}(Ts)
     end
@@ -614,41 +706,15 @@ function _transition_matrix_conformal_axisym(s::Union{Spheroid{T, CT}, Cylinder{
         return Uvec, 𝐉ᵈ, 𝐇ᵈ
     end
 
+    use_sqrt = sqrt_sub || radial_sqrt
+    subpanels = _axisym_radial_panels(s, rₘᵢₙ, rₘₐₓ, radial_panels, use_sqrt)
+
     if radial === :mobius
-        subpanels = Tuple{T, T, Function, Function}[]
-        if s isa Spheroid
-            rmid = (rₘᵢₙ + rₘₐₓ) / 2
-            if !sqrt_sub || s.a == s.c
-                push!(subpanels, (rₘᵢₙ, rₘₐₓ, identity, _ -> one(T)))
-            elseif s.a < s.c
-                # Prolate: √-branch at equatorial r = a = rₘᵢₙ
-                push!(subpanels, (zero(T), sqrt(rmid - rₘᵢₙ), t -> rₘᵢₙ + t^2, t -> 2t))
-                push!(subpanels, (rmid, rₘₐₓ, identity, _ -> one(T)))
-            else
-                # Oblate: √-branch at equatorial r = a = rₘₐₓ
-                push!(subpanels, (rₘᵢₙ, rmid, identity, _ -> one(T)))
-                push!(subpanels, (sqrt(rₘₐₓ - rmid), zero(T), t -> rₘₐₓ - t^2, t -> -2t))
-            end
-        else
-            a, H = s.r, s.h / 2
-            tol = T(1e-9) * max(one(T), rₘₐₓ)
-            crit = _dedup_sorted(filter(rc -> rₘᵢₙ + tol < rc < rₘₐₓ - tol, T[a, H]), tol)
-            edges = radial_panels ? vcat(rₘᵢₙ, crit, rₘₐₓ) : T[rₘᵢₙ, rₘₐₓ]
-            for pp in 1:(length(edges) - 1)
-                lo, hi = edges[pp], edges[pp + 1]
-                hi - lo ≤ eps(T) && continue
-                if sqrt_sub && abs(lo - a) ≤ tol
-                    push!(subpanels, (zero(T), sqrt(hi - lo), t -> a + t^2, t -> 2t))
-                else
-                    push!(subpanels, (lo, hi, identity, _ -> one(T)))
-                end
-            end
-        end
+        rₘᵢₙ > zero(T) ||
+            throw(ArgumentError("`rₘᵢₙ` must be strictly positive when `radial = :mobius`; use `radial = :riccati` for `rₘᵢₙ = 0`."))
         _conformal_mobius_step!(Ts, degrees_list, subpanels, shell, k, Nr, nₘₐₓ, T, CT)
     elseif radial === :riccati
-        xr, wr = gausslegendre(T, Nr)
-        @. xr = (rₘₐₓ - rₘᵢₙ) * (xr + 1) / 2 + rₘᵢₙ
-        @. wr = (rₘₐₓ - rₘᵢₙ) / 2 * wr
+        xr, wr = _gauss_nodes_from_panels(T, subpanels, Nr)
         ST = _iitm_scale_type(T)
         s_prev = ones(ST, nₘₐₓ)
         s_curr = similar(s_prev)
@@ -706,6 +772,7 @@ function _transition_matrix_conformal_nfold(s::Union{Prism{N, T, CT}, Bullet{N, 
     k = 2 * T(π) / λ
     rₘₐₓ = rmax(s)
     rₘᵢₙ = T(rₘᵢₙ)
+    r_eps, _ = _radial_scale_tols(T, rₘᵢₙ, rₘₐₓ)
 
     its = _conformal_block_iterators(N, nₘₐₓ)
     degrees_list = [[n for (_, (n, _)) in it] for it in its]
@@ -750,12 +817,14 @@ function _transition_matrix_conformal_nfold(s::Union{Prism{N, T, CT}, Bullet{N, 
     end
 
     if radial === :mobius
+        rₘᵢₙ > zero(T) ||
+            throw(ArgumentError("`rₘᵢₙ` must be strictly positive when `radial = :mobius`; use `radial = :riccati` for `rₘᵢₙ = 0`."))
         edges = radial_panels ? vcat(rₘᵢₙ, _critical_radii(s, rₘᵢₙ, rₘₐₓ), rₘₐₓ) :
                 T[rₘᵢₙ, rₘₐₓ]
         subpanels = Tuple{T, T, Function, Function}[]
         for pp in 1:(length(edges) - 1)
             lo, hi = edges[pp], edges[pp + 1]
-            hi - lo ≤ eps(T) && continue
+            hi - lo ≤ r_eps && continue
             if radial_sqrt
                 mid = (lo + hi) / 2
                 push!(subpanels, (zero(T), sqrt(mid - lo), τ -> lo + τ^2, τ -> 2τ))
@@ -864,4 +933,75 @@ end
     T_b_plain = transition_matrix(b, 2π, IITM(3, 30, 80, 120))
     @test isapprox(calc_Cext(T_b_conf), calc_Cext(T_b_plain); rtol = 1e-2)
     @test isapprox(calc_Csca(T_b_conf), calc_Csca(T_b_plain); rtol = 1e-2)
+end
+
+@testitem "ConformalIITM covers Prism{4} orientation, oblate/sphere/riccati paths, scale invariance, and extreme scaling" begin
+    using TransitionMatrices
+
+    # 1. Prism{4} orientation must match plain IITM (axis-aligned square, not rotated by π/4)
+    p4 = Prism(4, 1.0, 1.4, 1.35 + 0.01im)
+    T_p4_conf = transition_matrix(p4, 2π, ConformalIITM(4, 6, 8; radial = :mobius))
+    T_p4_plain = transition_matrix(p4, 2π, IITM(4, 24, 60, 120))
+    S_conf = amplitude_matrix(T_p4_conf, 0.7, 0.2, 1.3, 0.9; λ = 2π)
+    S_plain = amplitude_matrix(T_p4_plain, 0.7, 0.2, 1.3, 0.9; λ = 2π)
+    @test isapprox(S_conf, S_plain; rtol = 5e-2)
+    # Also exercise radial_sqrt = true and radial_panels = false on Prism
+    T_p4_rsqrt = transition_matrix(p4, 2π, ConformalIITM(3, 4, 6; radial = :mobius, radial_sqrt = true))
+    T_p4_ric_rsqrt = transition_matrix(p4, 2π, ConformalIITM(3, 8, 6; radial = :riccati, radial_sqrt = true))
+    T_p4_ric_nopanel = transition_matrix(p4, 2π, ConformalIITM(3, 12, 6; radial = :riccati, radial_panels = false))
+    @test isapprox(calc_Cext(T_p4_rsqrt), calc_Cext(T_p4_ric_rsqrt); rtol = 2e-2)
+    @test isapprox(calc_Cext(T_p4_ric_nopanel), calc_Cext(T_p4_ric_rsqrt); rtol = 2e-2)
+
+    # 2. Oblate spheroid, sphere shortcut, and axisymmetric :riccati
+    s_obl = Spheroid{Float64, ComplexF64}(1.5, 1.0, 1.311 + 0.01im)
+    T_obl_ebcm = transition_matrix(s_obl, 2π, EBCM(6, 60))
+    T_obl_mob = transition_matrix(s_obl, 2π, ConformalIITM(6, 8, 12))
+    T_obl_ric = transition_matrix(s_obl, 2π, ConformalIITM(6, 12, 12; radial = :riccati))
+    @test isapprox(calc_Cext(T_obl_mob), calc_Cext(T_obl_ebcm); rtol = 1e-2)
+    @test isapprox(calc_Cext(T_obl_ric), calc_Cext(T_obl_mob); rtol = 5e-3)
+
+    s_sphere = Spheroid{Float64, ComplexF64}(1.2, 1.2, 1.4 + 0.01im)
+    T_sp_shortcut = transition_matrix(s_sphere, 2π, ConformalIITM(4, 6, 8))
+    T_sp_marched = transition_matrix(s_sphere, 2π, ConformalIITM(4, 6, 8; rₘᵢₙ = 0.8))
+    @test isapprox(calc_Cext(T_sp_shortcut), calc_Cext(T_sp_marched); rtol = 1e-6)
+
+    # 3. Scale invariance at tiny lengths (1e-16) and thin cylinder (a = 1e-10, H = 2e-11)
+    scale = 1e-16
+    cyl_unit = Cylinder{Float64, ComplexF64}(1.0, 2.0, 1.31 + 0.01im)
+    cyl_tiny = Cylinder{Float64, ComplexF64}(1.0 * scale, 2.0 * scale, 1.31 + 0.01im)
+    T_cyl_u = transition_matrix(cyl_unit, 2π, ConformalIITM(4, 6, 8))
+    T_cyl_t = transition_matrix(cyl_tiny, 2π * scale, ConformalIITM(4, 6, 8))
+    @test isapprox(calc_Cext(T_cyl_u, 2π), calc_Cext(T_cyl_t, 2π * scale) / scale^2; rtol = 1e-10)
+
+    # Thin cylinder where H < a: both panels [H, a] and [a, rmax] must be integrated
+    cyl_thin = Cylinder{Float64, ComplexF64}(1e-10, 4e-11, 1.31 + 0.01im)
+    cyl_thin_unit = Cylinder{Float64, ComplexF64}(1.0, 0.4, 1.31 + 0.01im)
+    T_thin_mob = transition_matrix(cyl_thin, 2π * 1e-10, ConformalIITM(4, 6, 8))
+    T_thin_unit = transition_matrix(cyl_thin_unit, 2π, ConformalIITM(4, 6, 8))
+    T_thin_ric = transition_matrix(cyl_thin, 2π * 1e-10, ConformalIITM(4, 10, 8; radial = :riccati))
+    @test isapprox(calc_Cext(T_thin_mob, 2π * 1e-10) / 1e-20, calc_Cext(T_thin_unit, 2π); rtol = 1e-10)
+    @test isapprox(calc_Cext(T_thin_ric, 2π * 1e-10), calc_Cext(T_thin_mob, 2π * 1e-10); rtol = 5e-3)
+
+    # 4. Bullet :riccati (radial_sqrt false & true) and :mobius with radial_sqrt = true
+    b = Bullet(6, 1.0, 1.6, 0.8, 1.31 + 0.01im)
+    T_b_ric0 = transition_matrix(b, 2π, ConformalIITM(3, 6, 6; radial = :riccati, radial_sqrt = false))
+    T_b_ric = transition_matrix(b, 2π, ConformalIITM(3, 6, 6; radial = :riccati, radial_sqrt = true))
+    T_b_mob = transition_matrix(b, 2π, ConformalIITM(3, 4, 6; radial = :mobius, radial_sqrt = true))
+    @test isapprox(calc_Cext(T_b_ric0), calc_Cext(T_b_mob); rtol = 1e-2)
+    @test isapprox(calc_Cext(T_b_ric), calc_Cext(T_b_mob); rtol = 1e-2)
+
+    # 5. Error guards: rmin = 0 with :mobius, invalid radial symbol
+    @test_throws ArgumentError transition_matrix(s_obl, 2π, ConformalIITM(3, 4, 6; rₘᵢₙ = 0.0))
+    @test_throws ArgumentError transition_matrix(p4, 2π, ConformalIITM(3, 4, 6; rₘᵢₙ = 0.0))
+    @test_throws ArgumentError transition_matrix(s_obl, 2π, ConformalIITM(3, 4, 6; radial = :invalid))
+    @test_throws ArgumentError transition_matrix(p4, 2π, ConformalIITM(3, 4, 6; radial = :invalid))
+
+    # 6. Overflow-safe midpoint order scale when Hankel entries exceed 1e160 (a=0.01, c=1, nmax=45)
+    a½ = [√(Float64(n * (n + 1))) for n in 1:45]
+    Jd, Hd = TransitionMatrices._conformal_bessel_blocks(Float64, 45, 0.01086, a½)
+    s45 = TransitionMatrices._iitm_order_scale(Float64, Jd[45], Hd[45])
+    @test isfinite(s45) && s45 > 0 && s45 < 1e-100
+    @test all(isfinite, Jd[45] ./ s45)
+    @test all(isfinite, Hd[45] .* s45)
+    @test TransitionMatrices._iitm_order_scale(Float32, zeros(Float32, 3, 2), zeros(Float32, 3, 2)) == 1.0f0
 end

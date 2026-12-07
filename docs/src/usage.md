@@ -98,7 +98,8 @@ and the regime:
 | High-aspect-ratio or plasmonic **spheroid** | [`Iterative(EBCM; stable = true)`](@ref Iterative) (see the next section) |
 | Subwavelength metallic / plasmonic **cylinder** | [`EBCM`](@ref) (with `Double64` / `Arb` if aspect ratio is high) — standard IITM converges slowly for strongly negative permittivity |
 | Non-axisymmetric faceted shape (e.g. `Prism`, `Bullet`) | [`ConformalIITM`](@ref) (high-order boundary-conformal quadrature) or [`IITM`](@ref) |
-| Large dielectric axisymmetric particle where EBCM is ill-conditioned | [`ConformalIITM`](@ref) or [`IITM`](@ref) |
+| Large dielectric `Spheroid` or `Cylinder` where EBCM is ill-conditioned | [`ConformalIITM`](@ref) or [`IITM`](@ref) |
+| Other large dielectric axisymmetric shapes (`Chebyshev`, `SuperSpheroidRevolved`) | [`IITM`](@ref) |
 | Many wavelengths / refractive indices for **one** shape | [`ShMatrix`](@ref) / [`prepare_sh`](@ref) — prepare once, reuse |
 
 Two orthogonal knobs control accuracy in hard cases:

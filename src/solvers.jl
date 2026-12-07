@@ -137,7 +137,7 @@ function transition_matrix(s::Union{Spheroid, Cylinder}, λ, slv::ConformalIITM)
     rₘᵢₙ = slv.rₘᵢₙ === nothing ? rmin(s) : slv.rₘᵢₙ
     return _transition_matrix_conformal_axisym(s, λ, slv.nₘₐₓ, slv.Nr, slv.Nϑ;
         rₘᵢₙ, radial = slv.radial, sqrt_sub = slv.sqrt_sub,
-        radial_panels = slv.radial_panels)
+        radial_panels = slv.radial_panels, radial_sqrt = slv.radial_sqrt)
 end
 
 function transition_matrix(s::Union{Prism, Bullet}, λ, slv::ConformalIITM)

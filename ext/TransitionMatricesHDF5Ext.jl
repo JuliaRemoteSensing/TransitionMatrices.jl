@@ -116,7 +116,9 @@ function _write_tmat_file(path::AbstractString,
     end
 
     ε_scat = _resolve_scatterer_permittivity(scatterer_permittivity, shape, embedding_permittivity, nfreq)
-    kw_str = isempty(keywords) ? _default_keywords(first(𝐓_list), shape, ε_scat) : String(keywords)
+    kw_str = isempty(keywords) ?
+             _default_keywords(𝐓_list, shape, ε_scat, scatterer_permeability,
+                 embedding_permittivity, embedding_permeability) : String(keywords)
 
     # Ensure "semi-analytical" keyword is present on /computation for mesh-free solvers
     comp_kw = String(computation_keywords)
@@ -173,10 +175,10 @@ function _write_tmat_file(path::AbstractString,
         _write_attr_if_nonempty!(g_mat, "name", material_name)
         if ε_scat !== nothing
             g_mat["relative_permittivity"] = ε_scat
+            g_mat["relative_permeability"] = scatterer_permeability isa AbstractVector ?
+                                             ComplexF64.(scatterer_permeability) :
+                                             ComplexF64(scatterer_permeability)
         end
-        g_mat["relative_permeability"] = scatterer_permeability isa AbstractVector ?
-                                         ComplexF64.(scatterer_permeability) :
-                                         ComplexF64(scatterer_permeability)
 
         g_geom = create_group(g_scat, "geometry")
         _write_attr_if_nonempty!(g_geom, "name", geom_spec.name)
@@ -207,10 +209,18 @@ function _write_tmat_file(path::AbstractString,
 
         if include_analytical_zeros
             mirror_xy = shape isa AbstractShape ? has_symmetric_plane(shape) : false
-            mask = _analytical_zeros_mask(first(𝐓_list); mirror_xy)
-            if mask !== nothing
-                # Same C-order transpose as /tmatrix
-                g_comp["analytical_zeros"] = Matrix{Bool}(transpose(mask))
+            masks = [_analytical_zeros_mask(𝐓_k; mirror_xy) for 𝐓_k in 𝐓_list]
+            if all(!isnothing, masks)
+                # Same C-order transpose and dimensionality as /tmatrix
+                if is_sweep
+                    az3 = Array{Bool, 3}(undef, b, b, nfreq)
+                    for k in 1:nfreq
+                        az3[:, :, k] .= transpose(masks[k])
+                    end
+                    g_comp["analytical_zeros"] = az3
+                else
+                    g_comp["analytical_zeros"] = Matrix{Bool}(transpose(first(masks)))
+                end
             end
         end
     end
@@ -261,18 +271,23 @@ function TransitionMatrices._hdf5_load_tmatrix(path::AbstractString)
         haskey(f, "modes") || throw(ArgumentError("Missing required group `/modes` in $path"))
 
         g_modes = f["modes"]
-        if haskey(g_modes, "l_scattered") && haskey(g_modes, "l_incident")
+        split_modes = haskey(g_modes, "l_scattered") && haskey(g_modes, "l_incident")
+        if split_modes
             ls_s = read(g_modes["l_scattered"])
             ms_s = read(g_modes["m_scattered"])
             pols_s = read(g_modes["polarization_scattered"])
             ls_i = read(g_modes["l_incident"])
             ms_i = read(g_modes["m_incident"])
             pols_i = read(g_modes["polarization_incident"])
+            modes_meta = (; l_scattered = ls_s, m_scattered = ms_s,
+                polarization_scattered = pols_s, l_incident = ls_i, m_incident = ms_i,
+                polarization_incident = pols_i)
         else
             ls_s = read(g_modes["l"])
             ms_s = read(g_modes["m"])
             pols_s = read(g_modes["polarization"])
             ls_i, ms_i, pols_i = ls_s, ms_s, pols_s
+            modes_meta = (; l = ls_s, m = ms_s, polarization = pols_s)
         end
 
         raw_T = read(f["tmatrix"])
@@ -306,6 +321,7 @@ function TransitionMatrices._hdf5_load_tmatrix(path::AbstractString)
             name = get(root_attrs, "name", ""),
             description = get(root_attrs, "description", ""),
             keywords = get(root_attrs, "keywords", ""),
+            modes = modes_meta,
             spectral_quantity = spectral_key,
             spectral_value = spectral_val,
             spectral_unit = spectral_unit,

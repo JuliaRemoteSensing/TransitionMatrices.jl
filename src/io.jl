@@ -81,8 +81,9 @@ Construct an analytical-zeros boolean mask (`true` = analytically zero by
 symmetry) in standard `(b, b)` order (row = scattered, col = incident).
 Returns `nothing` for general `TransitionMatrix` where no structural zeros are assumed.
 """
-function _analytical_zeros_mask(𝐓::MieTransitionMatrix{CT, N}) where {CT, N}
-    ls, ms, pols = _standard_modes(N)
+function _analytical_zeros_mask(𝐓::MieTransitionMatrix{CT, N};
+        mirror_xy::Bool = false) where {CT, N}
+    ls, _, _ = _standard_modes(N)
     b = length(ls)
     mask = trues(b, b)
     @inbounds for i in 1:b
@@ -136,7 +137,15 @@ function _from_standard_matrix(M::AbstractMatrix, ls_s, ms_s, pols_s,
 
     ps_s = [_pol_to_index(String(p)) for p in pols_s]
     ps_i = [_pol_to_index(String(p)) for p in pols_i]
+    (isempty(ls_s) || isempty(ls_i)) &&
+        throw(ArgumentError("Mode arrays must be non-empty"))
     N = max(maximum(Int, ls_s), maximum(Int, ls_i))
+    N >= 1 || throw(ArgumentError("Maximum multipole degree N must be >= 1, got $N"))
+    for (l, m) in Iterators.flatten((zip(ls_s, ms_s), zip(ls_i, ms_i)))
+        li, mi = Int(l), Int(m)
+        (1 ≤ li ≤ N && -li ≤ mi ≤ li) ||
+            throw(ArgumentError("Mode (l=$li, m=$mi) is outside the valid multipole index range."))
+    end
 
     arr = OffsetArray(zeros(ComplexF64, 2N + 1, N, 2N + 1, N, 2, 2),
         (-N):N, 1:N, (-N):N, 1:N, 1:2, 1:2)
@@ -298,25 +307,45 @@ function _solver_computation_spec(::Nothing, 𝐓::AbstractTransitionMatrix)
         params = Pair{String, Any}["nmax" => Int64(order(𝐓))])
 end
 
-function _default_keywords(𝐓::AbstractTransitionMatrix, shape, scatterer_ε)
+_as_complex_iter(x::AbstractArray) = x
+_as_complex_iter(x) = (x,)
+
+function _is_lossless_val(z)
+    return abs(imag(z)) ≤ 1e-12 * max(1.0, abs(z)) && real(z) > 0
+end
+
+function _is_passive_val(z)
+    return imag(z) ≥ -1e-12 * max(1.0, abs(z))
+end
+
+function _default_keywords(𝐓_list::AbstractVector{<:AbstractTransitionMatrix}, shape,
+        scatterer_ε, scatterer_μ = 1.0 + 0.0im,
+        embedding_ε = 1.0 + 0.0im, embedding_μ = 1.0 + 0.0im)
     kws = String["reciprocal"]
     if scatterer_ε !== nothing
-        eps_vals = scatterer_ε isa AbstractArray ? scatterer_ε : (scatterer_ε,)
-        if all(z -> abs(imag(z)) ≤ 1e-12 * max(1.0, abs(z)) && real(z) > 0, eps_vals)
+        constitutive = (scatterer_ε, scatterer_μ, embedding_ε, embedding_μ)
+        if all(x -> all(_is_lossless_val, _as_complex_iter(x)), constitutive)
             push!(kws, "lossless")
-        elseif all(z -> imag(z) ≥ -1e-12 * max(1.0, abs(z)), eps_vals)
+        elseif all(x -> all(_is_passive_val, _as_complex_iter(x)), constitutive)
             push!(kws, "passive")
         end
     end
+    all_mie = all(𝐓 -> 𝐓 isa MieTransitionMatrix, 𝐓_list)
+    all_axi = all(𝐓 -> 𝐓 isa Union{MieTransitionMatrix, AxisymmetricTransitionMatrix}, 𝐓_list)
     spec = _shape_geometry_spec(shape)
     if shape === nothing
-        if 𝐓 isa MieTransitionMatrix
+        if all_mie
             append!(kws, ("czinfinity", "mirrorxy", "mirrorxz", "mirroryz"))
-        elseif 𝐓 isa AxisymmetricTransitionMatrix
+        elseif all_axi
             push!(kws, "czinfinity")
         end
     else
-        append!(kws, spec.sym_keywords)
+        for kw in spec.sym_keywords
+            if kw == "czinfinity" && !all_axi
+                continue
+            end
+            push!(kws, kw)
+        end
     end
     return join(unique(kws), ", ")
 end
@@ -530,8 +559,110 @@ end
         𝐓s_loaded, meta_sweep = load_tmatrix(p_sweep)
         @test length(𝐓s_loaded) == 3
         @test meta_sweep.spectral_value == λs
+        @test haskey(meta_sweep.modes, :l) && length(meta_sweep.modes.l) == 2 * 3 * (3 + 2)
         for k in 1:3
             @test all(isapprox.(𝐓s_loaded[k], 𝐓s[k]; atol = 1e-15))
         end
+        # Sweep analytical_zeros must be 3D matching /tmatrix
+        h5open(p_sweep, "r") do f
+            @test size(f["computation/analytical_zeros"]) == size(f["tmatrix"])
+        end
+
+        # 5. Mie analytical_zeros mask is actually written
+        h5open(p_mie, "r") do f
+            @test haskey(f, "computation/analytical_zeros")
+            T_c = transpose(read(f["tmatrix"]))
+            az = transpose(read(f["computation/analytical_zeros"]))
+            @test all(iszero, T_c[az])
+        end
+
+        # 6. Permeability included in losslessness/passivity; mixed sweep symmetry; incomplete material pair omitted
+        p_mag = joinpath(dir, "mag.tmat.h5")
+        export_tmatrix(p_mag, 𝐓_mie, 2π;
+            shape = Spheroid{Float64, ComplexF64}(1.2, 1.2, complex(1.5)),
+            scatterer_permittivity = 2.25 + 0.0im,
+            scatterer_permeability = 1.0 + 0.1im,
+            wavelength_is_vacuum = true,
+            computation_keywords = "custom",
+            computation_parameters = (; note = 42))
+        _, meta_mag = load_tmatrix(p_mag)
+        @test !occursin("lossless", meta_mag.keywords)
+        @test occursin("passive", meta_mag.keywords)
+        @test occursin("semi-analytical", meta_mag.computation["@attrs"]["keywords"])
+        @test meta_mag.computation["method_parameters"]["note"] == 42
+
+        # Mixed axisymmetric + rotated sweep must NOT emit czinfinity or analytical_zeros
+        p_mixed = joinpath(dir, "mixed.tmat.h5")
+        export_tmatrix(p_mixed, AbstractTransitionMatrix[𝐓_sph, 𝐓_rot], [500.0, 500.0];
+            shape = s, embedding_permittivity = [ε_emb, ε_emb],
+            embedding_permeability = [1.0 + 0im, 1.0 + 0im],
+            scatterer_permeability = [1.0 + 0im, 1.0 + 0im])
+        _, meta_mixed = load_tmatrix(p_mixed)
+        @test !occursin("czinfinity", meta_mixed.keywords)
+        @test !haskey(meta_mixed.computation, "analytical_zeros")
+
+        # Rotated matrix with no shape/permittivity must not write lone permeability
+        h5open(p_rot, "r") do f
+            @test !haskey(f["scatterer/material"], "relative_permeability")
+            @test !haskey(f["scatterer/material"], "relative_permittivity")
+        end
+
+        # 7. Additional shape & solver metadata coverage (SuperEllipsoid, Chebyshev, Bullet, NamedTuple, ConformalIITM, ShMatrix, Iterative)
+        se = SuperEllipsoid(1.0, 1.2, 1.5, 0.8, 1.1, 1.4 + 0.01im)
+        cheb_even = Chebyshev(1.0, 0.1, 4, 1.4 + 0.01im)
+        cheb_odd = Chebyshev(1.0, 0.1, 3, 1.4 + 0.01im)
+        bul = Bullet(6, 1.0, 1.5, 0.5, 1.4 + 0.01im)
+        @test TransitionMatrices._shape_geometry_spec(se).shape_attr == "superellipsoid"
+        @test "mirrorxy" in TransitionMatrices._shape_geometry_spec(cheb_even).sym_keywords
+        @test !("mirrorxy" in TransitionMatrices._shape_geometry_spec(cheb_odd).sym_keywords)
+        @test TransitionMatrices._shape_geometry_spec(bul).name == "Bullet"
+        @test TransitionMatrices._shape_geometry_spec((; a = 1.0, b = 2.0)).name == "custom"
+
+        @test occursin("ConformalIITM",
+            TransitionMatrices._solver_computation_spec(ConformalIITM(4, 6, 8), 𝐓_sph).method)
+        @test occursin("ShMatrix",
+            TransitionMatrices._solver_computation_spec(ShMatrix(4, 40; B = 20), 𝐓_sph).method)
+        @test occursin("Stabilized",
+            TransitionMatrices._solver_computation_spec(Iterative(EBCM; stable = true), 𝐓_sph).method)
+        @test occursin("EBCM",
+            TransitionMatrices._solver_computation_spec(nothing, 𝐓_sph).method)
+        @test occursin("czinfinity",
+            TransitionMatrices._default_keywords([𝐓_mie], nothing, 2.25 + 0im))
+        @test occursin("czinfinity",
+            TransitionMatrices._default_keywords([𝐓_sph], nothing, 2.25 + 0.01im))
+
+        # Export with custom NamedTuple shape (unit attr on non-primitive params) & ConformalIITM
+        p_conf = joinpath(dir, "conf.tmat.h5")
+        export_tmatrix(p_conf, 𝐓_sph, 500.0; shape = (; a = 20.0, c = 40.0),
+            solver = ConformalIITM(4, 6, 8), scatterer_permittivity = 2.25 + 0im)
+        _, meta_conf = load_tmatrix(p_conf)
+        @test meta_conf.scatterer["geometry"]["a"] == 20.0
+
+        # 8. Split incident/scattered modes reading & mode bounds validation
+        p_split = joinpath(dir, "split.tmat.h5")
+        ls1, ms1, pols1 = _standard_modes(1)
+        h5open(p_split, "w") do f
+            f["tmatrix"] = zeros(ComplexF64, length(ls1), length(ls1))
+            gm = create_group(f, "modes")
+            gm["l_scattered"] = ls1
+            gm["m_scattered"] = ms1
+            gm["polarization_scattered"] = pols1
+            gm["l_incident"] = ls1
+            gm["m_incident"] = ms1
+            gm["polarization_incident"] = pols1
+        end
+        T_split, meta_split = load_tmatrix(p_split)
+        @test T_split isa TransitionMatrix{ComplexF64, 1}
+        @test haskey(meta_split.modes, :l_scattered) && haskey(meta_split.modes, :l_incident)
+
+        # Bounds check rejects out-of-range (l, m) and unsupported polarization
+        @test_throws ArgumentError TransitionMatrices._from_standard_matrix(
+            zeros(ComplexF64, 1, 1), [1], [2], ["electric"])
+        @test_throws ArgumentError TransitionMatrices._from_standard_matrix(
+            zeros(ComplexF64, 1, 1), [0], [0], ["electric"])
+        @test_throws ArgumentError TransitionMatrices._from_standard_matrix(
+            zeros(ComplexF64, 1, 1), [1], [0], ["positive"])
+        @test_throws ArgumentError export_tmatrix(joinpath(dir, "bad.tmat.h5"), 𝐓_sph, 500.0;
+            length_unit = "parsec")
     end
 end

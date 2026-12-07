@@ -6,7 +6,9 @@ Bullet{N, T, CT}(a, Lc, t, m)
 Solid regular `N`-fold "bullet" scatterer: a regular `N`-gon column of base edge
 length `a` and column length `Lc` (``z \in [-L_c/2, L_c/2]``) capped by a
 pyramid of height `t` (apex at ``z = L_c/2 + t``), with relative complex
-refractive index `m`. Setting `t = 0` reduces identically to `Prism(N, a, Lc, m)`.
+refractive index `m`. One lateral edge lies at ``\varphi = 0`` for all `N`.
+Setting `t = 0` matches `Prism(N, a, Lc, m)` for `N ≠ 4` (for `N = 4`, `Prism{4}`
+uses an axis-aligned square rotated by ``\pi/4`` relative to `Bullet{4}`).
 
 Attributes:
 

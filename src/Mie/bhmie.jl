@@ -1,3 +1,9 @@
+_bhmie_abs_float(z) = Float64(abs(z))
+_bhmie_abs_float(z::ForwardDiff.Dual) = _bhmie_abs_float(ForwardDiff.value(z))
+function _bhmie_abs_float(z::Complex{<:ForwardDiff.Dual})
+    return hypot(_bhmie_abs_float(real(z)), _bhmie_abs_float(imag(z)))
+end
+
 @doc raw"""
 `bhmie([T=Float64,], x, m; nₘₐₓ)`
 
@@ -21,17 +27,11 @@ References:
 
 - C. F. Bohren & D. R. Huffman, *Absorption and Scattering of Light by Small Particles*, Wiley (1983).
 """
-_bhmie_abs_float(z) = Float64(abs(z))
-_bhmie_abs_float(z::ForwardDiff.Dual) = _bhmie_abs_float(ForwardDiff.value(z))
-function _bhmie_abs_float(z::Complex{<:ForwardDiff.Dual})
-    return hypot(_bhmie_abs_float(real(z)), _bhmie_abs_float(imag(z)))
-end
-
 function bhmie(T, x, m; nₘₐₓ = ceil(Int, Float64(max(x + 4 * ∛x + 2, x * abs(m)))))
     C = complex(T)
     x = T(x)
     m = C(m)
-    iszero(x) && return zeros(C, nₘₐₓ), zeros(C, nₘₐₓ)
+    (iszero(x) || iszero(nₘₐₓ)) && return zeros(C, nₘₐₓ), zeros(C, nₘₐₓ)
     y = m * x
     n_d = max(nₘₐₓ, ceil(Int, _bhmie_abs_float(y))) + 15 # Need extra terms to ensure accuracy
     d = zeros(C, n_d)
@@ -83,4 +83,14 @@ end
 
     a0, b0 = bhmie(Float64, 0.0, m; nₘₐₓ = 5)
     @test all(iszero, a0) && all(iszero, b0)
+
+    an0, bn0 = bhmie(Float64, 1.0, m; nₘₐₓ = 0)
+    @test isempty(an0) && isempty(bn0)
+
+    # Verify x = Float64(π/2) stays finite and matches BigFloat
+    a_pi2, b_pi2 = bhmie(Float64, Float64(π / 2), m; nₘₐₓ = 5)
+    a_pi2_bf, b_pi2_bf = bhmie(BigFloat, BigFloat(Float64(π / 2)), Complex{BigFloat}(m); nₘₐₓ = 5)
+    @test all(isfinite, a_pi2) && all(isfinite, b_pi2)
+    @test all(isapprox.(a_pi2, ComplexF64.(a_pi2_bf); rtol = 1e-13))
+    @test all(isapprox.(b_pi2, ComplexF64.(b_pi2_bf); rtol = 1e-13))
 end

@@ -34,8 +34,7 @@ function ricattibesselj!(ψ, ψ′, z, nₘₐₓ, nₑₓₜᵣₐ, x)
     for n in (nₜₒₜₐₗ - 1):-1:1
         z[n] = one(x) / ((2n + 1) * x⁻¹ - z[n + 1])
     end
-    z₀ = one(x) / (x⁻¹ - z[1])
-    y₀ = z₀ * cos(x)
+    y₀ = sin(x)
     ψ[1] = y₀ * z[1]
     ψ′[1] = y₀ - ψ[1] * x⁻¹
     for n in 2:nₘₐₓ
@@ -85,7 +84,8 @@ end
     using TransitionMatrices: ricattibesselj, estimate_ricattibesselj_extra_terms
     using GSL: sf_bessel_jl_array
 
-    @testset "x = $x, n ∈ [1, $n]" for x in (0.01, 0.1, 1.0, 10.0, 100.0, 1000.0),
+    @testset "x = $x, n ∈ [1, $n]" for x in (0.01, 0.1, 1.0, Float64(π / 2),
+        nextfloat(Float64(π / 2)), 10.0, 100.0, 1000.0),
         n in (40,)
 
         ψ, ψ′ = ricattibesselj(n, estimate_ricattibesselj_extra_terms(n, x), x)

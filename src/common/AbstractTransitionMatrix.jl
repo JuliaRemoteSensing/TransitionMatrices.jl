@@ -104,9 +104,10 @@ In particular:
   `ϑₛ = π - ϑᵢ`, `φₛ = mod(φᵢ + π, 2π)`.
 
 Because `amplitude_matrix` divides by ``k_1 = 2\pi / \lambda``, the returned matrix ``\mathbf{S}``
-has dimensions of **length** (in the same unit as `λ`), so the backscattering cross section is
-``\sigma_{\text{back}} = 4\pi |S|^2`` (with no extra ``1/k_1^2`` factor). With the default
-`λ = 2π` (``k_1 = 1``), the returned matrix is the dimensionless ``k_1 \mathbf{S}``.
+has dimensions of **length** (in the same unit as `λ`), so the polarized backscattering cross
+section for channel ``(p, q)`` (e.g. ``S_{11}`` for VV or ``S_{22}`` for HH) is
+``\sigma_{\text{back},pq} = 4\pi |S_{pq}|^2`` (with no extra ``1/k_1^2`` factor). With the
+default `λ = 2π` (``k_1 = 1``), the returned matrix is the dimensionless ``k_1 \mathbf{S}``.
 
 For a general T-Matrix, Mishchenko et al. (2002), Eqs. (5.11)–(5.17), is used as a fallback.
 

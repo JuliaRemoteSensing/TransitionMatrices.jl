@@ -24,29 +24,41 @@ _iitm_scale_type(::Type{T}) where {T} = typeof(_iitm_scale_scalar(one(T)))
 _iitm_exact_scale(s) = s
 _iitm_exact_scale(s::Arb) = Arblib.midpoint(Arb, s)
 
-_iitm_scale_min(::Type{Float64}) = 1e-140
-_iitm_scale_min(::Type{Float32}) = Float32(1e-16)
+_iitm_scale_min(::Type{Float64}) = 1e-290
+_iitm_scale_min(::Type{Float32}) = Float32(1e-34)
 _iitm_scale_min(::Type{T}) where {T} = zero(T)
+
+function _iitm_safe_frob_norm(::Type{ST}, A) where {ST}
+    # Compute Frobenius norm without squaring unscaled entries (avoids overflow/underflow
+    # when entries exceed sqrt(floatmax) ≈ 1.3e154 or fall below sqrt(floatmin) ≈ 1.5e-154).
+    m = zero(ST)
+    @inbounds for v in A
+        av = abs(_iitm_scale_scalar(v))
+        if av > m
+            m = av
+        end
+    end
+    (iszero(m) || !isfinite(m)) && return m
+    s2 = zero(ST)
+    @inbounds for v in A
+        s2 += abs2(_iitm_scale_scalar(v) / m)
+    end
+    return _iitm_exact_scale(m * sqrt(s2))
+end
 
 function _iitm_order_scale(::Type{T}, Jd, Hd) where {T}
     ST = _iitm_scale_type(T)
-    j2 = zero(ST)
-    h2 = zero(ST)
-    @inbounds for v in Jd
-        j2 += abs2(_iitm_scale_scalar(v))
-    end
-    @inbounds for v in Hd
-        h2 += abs2(_iitm_scale_scalar(v))
-    end
-    s = _iitm_exact_scale(sqrt(sqrt(j2 / h2)))
+    jn = _iitm_safe_frob_norm(ST, Jd)
+    hn = _iitm_safe_frob_norm(ST, Hd)
+    (isfinite(jn) && isfinite(hn) && jn > zero(ST) && hn > zero(ST)) || return one(ST)
+    # Use sqrt(jn) / sqrt(hn) instead of sqrt(jn / hn) so extreme ratios like 1e-160 / 1e162
+    # do not underflow to zero before taking the square root.
+    s = _iitm_exact_scale(sqrt(jn) / sqrt(hn))
     smin = _iitm_scale_min(ST)
     if isfinite(s) && s > smin
         return s
-    elseif isfinite(s) && s > zero(ST)
-        return smin
-    else
-        return one(ST)
     end
+    return iszero(smin) ? one(ST) : smin
 end
 
 function _iitm_rescale_axisym!(𝐓, ratio, nₘᵢₙ)

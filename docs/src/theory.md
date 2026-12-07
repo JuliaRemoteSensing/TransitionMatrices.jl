@@ -110,9 +110,10 @@ scattering propagation directions ``(\vartheta_i, \varphi_i)`` and
 backscattering** (``\hat{\mathbf{n}}^{\text{sca}} = -\hat{\mathbf{n}}^{\text{inc}}``)
 is ``(\vartheta_s, \varphi_s) = (\pi - \vartheta_i,\; \varphi_i + \pi \bmod 2\pi)``.
 When the physical wavelength `λ` is supplied, ``\mathbf{S}`` carries units of
-length (the same unit as `λ`), so the backscattering cross section is
-``\sigma_\text{back} = 4\pi |S|^2`` without an extra ``1/k^2`` factor; with the
-default `λ = 2π` (``k = 1``), [`amplitude_matrix`](@ref) returns the
+length (the same unit as `λ`), so the polarized backscattering cross section
+for channel ``(p, q)`` (e.g. ``S_{11}`` for VV or ``S_{22}`` for HH) is
+``\sigma_{\text{back},pq} = 4\pi |S_{pq}|^2`` without an extra ``1/k^2`` factor;
+with the default `λ = 2π` (``k = 1``), [`amplitude_matrix`](@ref) returns the
 dimensionless matrix ``k\,\mathbf{S}``.
 
 ### Phase (Mueller) matrix
