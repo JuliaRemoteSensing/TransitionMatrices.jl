@@ -356,6 +356,27 @@ angles (Z-Y-Z), without recomputing it from the shape (`RotZYZ` is re-exported):
 𝐒    = amplitude_matrix(𝐓rot, 0.0, 0.0, π / 2, 0.0)
 ```
 
+## Standard HDF5 T-matrix export and import (`.tmat.h5`)
+
+When `HDF5.jl` is loaded (weak dependency), transition matrices can be exported
+to and imported from the community-standard HDF5 format
+(Asadova et al., JQSRT 333, 109310 (2025); arXiv:2408.10727v3) for
+interoperability with superposition T-matrix codes such as TERMS and `treams`:
+
+```julia
+using HDF5, TransitionMatrices
+
+s = Spheroid{Float64, ComplexF64}(20.0, 40.0, 1.5 + 0.02im)
+slv = EBCM(8, 80; stable = true)
+𝐓 = transition_matrix(s, 500.0, slv)
+
+export_tmatrix("spheroid.tmat.h5", 𝐓, 500.0; shape = s, solver = slv, length_unit = "nm")
+𝐓_loaded, metadata = load_tmatrix("spheroid.tmat.h5")
+```
+
+Spectral sweeps (a vector of transition matrices with matching wavelengths) are
+supported with the same [`export_tmatrix`](@ref) / [`load_tmatrix`](@ref) API.
+
 ## Differentiation
 
 `TransitionMatrices.jl` supports numerical automatic differentiation using

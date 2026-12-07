@@ -40,14 +40,15 @@ Filter = t -> !startswith(string(Base.nameof(t)), "_")
 
 ## Transition matrices, observables & post-processing
 
-The transition-matrix types and the far-field quantities derived from them
-(cross sections, amplitude/phase/scattering matrices, orientation averaging).
+The transition-matrix types, standard HDF5 (`.tmat.h5`) I/O, and the far-field
+quantities derived from them (cross sections, amplitude/phase/scattering
+matrices, orientation averaging).
 
 ```@autodocs
 Modules = [TransitionMatrices]
 Pages = ["common/index.jl", "common/AbstractTransitionMatrix.jl",
     "common/AxisymmetricTransitionMatrix.jl",
-    "common/RandomOrientationTransitionMatrix.jl", "common/utils.jl"]
+    "common/RandomOrientationTransitionMatrix.jl", "common/utils.jl", "io.jl"]
 Filter = t -> !startswith(string(Base.nameof(t)), "_")
 ```
 
