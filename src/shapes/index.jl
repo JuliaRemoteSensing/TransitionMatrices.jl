@@ -22,5 +22,6 @@ include("superspheroidrevolved.jl")
 # NFold shapes
 
 include("prism.jl")
+include("bullet.jl")
 include("superspheroid.jl")
 include("superellipsoid.jl")

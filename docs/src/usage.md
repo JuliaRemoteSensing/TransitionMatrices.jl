@@ -79,10 +79,11 @@ explicit `Iterative`:
 For a fixed build, pass a fixed solver with its discretization:
 
 ```julia
-𝐓 = transition_matrix(spheroid, 2π, EBCM(10, 100))       # order 10, 100 quadrature points
-𝐓 = transition_matrix(cylinder, 2π, IITM(10, 20, 24))    # IITM: order, Nr, Nϑ
-𝐓 = transition_matrix(prism, 2π, IITM(10, 20, 24, 24))   # non-axisymmetric: add Nφ
-𝐓 = transition_matrix(spheroid, 2π, ShMatrix(10, 200))   # Sh-matrix moment separation
+𝐓 = transition_matrix(spheroid, 2π, EBCM(10, 100))            # order 10, 100 quadrature points
+𝐓 = transition_matrix(cylinder, 2π, IITM(10, 20, 24))         # IITM: order, Nr, Nϑ
+𝐓 = transition_matrix(prism, 2π, IITM(10, 20, 24, 24))        # non-axisymmetric: add Nφ
+𝐓 = transition_matrix(prism, 2π, ConformalIITM(10, 8, 12))    # boundary-conformal IITM (no Nφ needed)
+𝐓 = transition_matrix(spheroid, 2π, ShMatrix(10, 200))        # Sh-matrix moment separation
 ```
 
 ## Choosing a solver
@@ -96,8 +97,8 @@ and the regime:
 | Axisymmetric, moderate size and aspect ratio | bare `transition_matrix(s, λ)` (auto-converged classic EBCM) |
 | High-aspect-ratio or plasmonic **spheroid** | [`Iterative(EBCM; stable = true)`](@ref Iterative) (see the next section) |
 | Subwavelength metallic / plasmonic **cylinder** | [`EBCM`](@ref) (with `Double64` / `Arb` if aspect ratio is high) — standard IITM converges slowly for strongly negative permittivity |
-| Non-axisymmetric shape (e.g. a prism) | [`IITM`](@ref) — the only built-in route |
-| Large dielectric axisymmetric particle where EBCM is ill-conditioned | [`IITM`](@ref) |
+| Non-axisymmetric faceted shape (e.g. `Prism`, `Bullet`) | [`ConformalIITM`](@ref) (high-order boundary-conformal quadrature) or [`IITM`](@ref) |
+| Large dielectric axisymmetric particle where EBCM is ill-conditioned | [`ConformalIITM`](@ref) or [`IITM`](@ref) |
 | Many wavelengths / refractive indices for **one** shape | [`ShMatrix`](@ref) / [`prepare_sh`](@ref) — prepare once, reuse |
 
 Two orthogonal knobs control accuracy in hard cases:

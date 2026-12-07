@@ -17,7 +17,7 @@ Scatterer geometries and their common interface.
 ```@autodocs
 Modules = [TransitionMatrices]
 Pages = ["shapes/index.jl", "shapes/spheroid.jl", "shapes/cylinder.jl",
-    "shapes/chebyshev.jl", "shapes/prism.jl"]
+    "shapes/chebyshev.jl", "shapes/prism.jl", "shapes/bullet.jl"]
 Filter = t -> !startswith(string(Base.nameof(t)), "_")
 ```
 
@@ -33,7 +33,7 @@ Pages = ["solvers.jl",
     "EBCM/index.jl", "EBCM/axisymmetric.jl", "EBCM/routines.jl",
     "EBCM/shmatrix.jl", "EBCM/stabilization.jl",
     "IITM/index.jl", "IITM/axisymmetric.jl", "IITM/arbitrary.jl",
-    "IITM/nfold.jl", "IITM/fourier.jl",
+    "IITM/nfold.jl", "IITM/conformal.jl", "IITM/fourier.jl",
     "Mie/index.jl", "Mie/bhmie.jl", "Mie/bhcoat.jl", "Mie/MieTransitionMatrix.jl"]
 Filter = t -> !startswith(string(Base.nameof(t)), "_")
 ```
