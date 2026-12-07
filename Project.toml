@@ -20,11 +20,13 @@ Wigxjpf = "af901252-fd8a-4391-8647-10b4fde07a1e"
 [weakdeps]
 DoubleFloats = "497a8b3b-efae-58df-a0af-a86822472b78"
 GenericFFT = "a8297547-1b15-4a5a-a998-a2ac5f1cef28"
+HDF5 = "f67ccb44-e63f-5c2f-98bd-6dc0ccc4ba2f"
 Quadmath = "be4d8f0f-7fa4-5f49-b795-2f01399ab2dd"
 
 [extensions]
 TransitionMatricesDoubleFloatsExt = "DoubleFloats"
 TransitionMatricesGenericFFTExt = "GenericFFT"
+TransitionMatricesHDF5Ext = "HDF5"
 TransitionMatricesQuadmathExt = "Quadmath"
 
 [compat]
@@ -34,7 +36,8 @@ FFTW = "1"
 FastGaussQuadrature = "1"
 ForwardDiff = "1"
 GenericFFT = "0.1"
-GenericLinearAlgebra = "0.4"
+GenericLinearAlgebra = "0.4.2"
+HDF5 = "0.17"
 OffsetArrays = "1"
 Quadmath = "1"
 Rotations = "1"

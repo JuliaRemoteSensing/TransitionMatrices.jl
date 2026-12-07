@@ -5,6 +5,96 @@
 _iitm_ldiv(𝐌::AbstractMatrix{<:Union{Arb, Acb}}, 𝐗) = inv(𝐌) * 𝐗
 _iitm_ldiv(𝐌, 𝐗) = 𝐌 \ 𝐗
 
+# ── Diagonal order balancing for the IITM radial recursion ────────────────────
+# For subwavelength scatterers (kr ≪ n), j_n(kr) decays factorially while y_n(kr)
+# grows factorially, making the unscaled matrix `I - T * Q_hh` severely
+# ill-conditioned across multipole orders n. Balancing each order n by
+#   s_n = (‖J_n‖_F / ‖H_n‖_F)^(1/2)
+# keeps J̃ = J S⁻¹, H̃ = H S, and T̃ = S⁻¹ T S⁻¹ O(1) across all orders while
+# leaving G_n = (ik/2)(H_n J_nᵀ + J_n H_nᵀ) and Q invariant.
+# Scales are stripped of ForwardDiff.Dual partials and Arb ball radii because the
+# similarity transform is an exact algebraic identity for any positive diagonal S.
+_iitm_scale_scalar(x) = x
+_iitm_scale_scalar(x::ForwardDiff.Dual) = _iitm_scale_scalar(ForwardDiff.value(x))
+_iitm_scale_scalar(x::Arb) = Arblib.midpoint(Arb, x)
+_iitm_scale_scalar(x::Complex) = complex(_iitm_scale_scalar(real(x)), _iitm_scale_scalar(imag(x)))
+_iitm_scale_scalar(x::Acb) = Acb(Arblib.midpoint(Arb, real(x)), Arblib.midpoint(Arb, imag(x)))
+
+_iitm_scale_type(::Type{T}) where {T} = typeof(_iitm_scale_scalar(one(T)))
+_iitm_exact_scale(s) = s
+_iitm_exact_scale(s::Arb) = Arblib.midpoint(Arb, s)
+
+_iitm_scale_min(::Type{Float64}) = 1e-290
+_iitm_scale_min(::Type{Float32}) = Float32(1e-34)
+_iitm_scale_min(::Type{T}) where {T} = zero(T)
+
+function _iitm_safe_frob_norm(::Type{ST}, A) where {ST}
+    # Compute Frobenius norm without squaring unscaled entries (avoids overflow/underflow
+    # when entries exceed sqrt(floatmax) ≈ 1.3e154 or fall below sqrt(floatmin) ≈ 1.5e-154).
+    m = zero(ST)
+    @inbounds for v in A
+        av = abs(_iitm_scale_scalar(v))
+        if av > m
+            m = av
+        end
+    end
+    (iszero(m) || !isfinite(m)) && return m
+    s2 = zero(ST)
+    @inbounds for v in A
+        s2 += abs2(_iitm_scale_scalar(v) / m)
+    end
+    return _iitm_exact_scale(m * sqrt(s2))
+end
+
+function _iitm_order_scale(::Type{T}, Jd, Hd) where {T}
+    ST = _iitm_scale_type(T)
+    jn = _iitm_safe_frob_norm(ST, Jd)
+    hn = _iitm_safe_frob_norm(ST, Hd)
+    (isfinite(jn) && isfinite(hn) && jn > zero(ST) && hn > zero(ST)) || return one(ST)
+    # Use sqrt(jn) / sqrt(hn) instead of sqrt(jn / hn) so extreme ratios like 1e-160 / 1e162
+    # do not underflow to zero before taking the square root.
+    s = _iitm_exact_scale(sqrt(jn) / sqrt(hn))
+    smin = _iitm_scale_min(ST)
+    if isfinite(s) && s > smin
+        return s
+    end
+    return iszero(smin) ? one(ST) : smin
+end
+
+function _iitm_rescale_axisym!(𝐓, ratio, nₘᵢₙ)
+    nn = size(𝐓, 1) ÷ 2
+    @inbounds for j in 1:nn
+        rj = ratio[nₘᵢₙ + j - 1]
+        c1, c2 = 2j - 1, 2j
+        for i in 1:nn
+            ri = ratio[nₘᵢₙ + i - 1]
+            r1, r2 = 2i - 1, 2i
+            𝐓[r1, c1] = (𝐓[r1, c1] * ri) * rj
+            𝐓[r2, c1] = (𝐓[r2, c1] * ri) * rj
+            𝐓[r1, c2] = (𝐓[r1, c2] * ri) * rj
+            𝐓[r2, c2] = (𝐓[r2, c2] * ri) * rj
+        end
+    end
+    return 𝐓
+end
+
+function _iitm_rescale_block!(𝐓, ratio, degrees)
+    L = length(degrees)
+    @inbounds for j in 1:L
+        rj = ratio[degrees[j]]
+        c1, c2 = 2j - 1, 2j
+        for i in 1:L
+            ri = ratio[degrees[i]]
+            r1, r2 = 2i - 1, 2i
+            𝐓[r1, c1] = (𝐓[r1, c1] * ri) * rj
+            𝐓[r2, c1] = (𝐓[r2, c1] * ri) * rj
+            𝐓[r1, c2] = (𝐓[r1, c2] * ri) * rj
+            𝐓[r2, c2] = (𝐓[r2, c2] * ri) * rj
+        end
+    end
+    return 𝐓
+end
+
 # Capability predicate: true when the FFT path is available for this complex type.
 # ComplexF64 → FFTW (hard dep); Acb → Arblib.dft! (hard dep). Other Complex{<:AbstractFloat}
 # (Double64/BigFloat) become capable only when GenericFFT is loaded — see

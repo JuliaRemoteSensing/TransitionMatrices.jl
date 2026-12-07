@@ -34,9 +34,15 @@ function ricattibesselj!(ψ, ψ′, z, nₘₐₓ, nₑₓₜᵣₐ, x)
     for n in (nₜₒₜₐₗ - 1):-1:1
         z[n] = one(x) / ((2n + 1) * x⁻¹ - z[n + 1])
     end
-    z₀ = one(x) / (x⁻¹ - z[1])
-    y₀ = z₀ * cos(x)
-    ψ[1] = y₀ * z[1]
+    y₀ = sin(x)
+    # Near zeros of sin(x) for |x| >= 1 (multiples of π), z[1] = ψ₁/sin(x) has a pole
+    # while sin(x)/x - cos(x) is cancellation-free; elsewhere y₀ * z[1] avoids both the
+    # small-x cancellation and the cot(x) singularity at π/2.
+    if abs(x) >= 1 && abs(y₀) < abs(cos(x))
+        ψ[1] = y₀ * x⁻¹ - cos(x)
+    else
+        ψ[1] = y₀ * z[1]
+    end
     ψ′[1] = y₀ - ψ[1] * x⁻¹
     for n in 2:nₘₐₓ
         ψ[n] = ψ[n - 1] * z[n]
@@ -85,7 +91,9 @@ end
     using TransitionMatrices: ricattibesselj, estimate_ricattibesselj_extra_terms
     using GSL: sf_bessel_jl_array
 
-    @testset "x = $x, n ∈ [1, $n]" for x in (0.01, 0.1, 1.0, 10.0, 100.0, 1000.0),
+    @testset "x = $x, n ∈ [1, $n]" for x in (0.01, 0.1, 1.0, Float64(π / 2),
+        nextfloat(Float64(π / 2)), prevfloat(Float64(π)), Float64(π),
+        nextfloat(Float64(π)), 10.0, 100.0, 1000.0),
         n in (40,)
 
         ψ, ψ′ = ricattibesselj(n, estimate_ricattibesselj_extra_terms(n, x), x)

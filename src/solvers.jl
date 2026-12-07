@@ -69,6 +69,36 @@ function IITM(nₘₐₓ::Integer, Nr::Integer, Nϑ::Integer, Nφ::Integer; rₘ
 end
 
 """
+    ConformalIITM(nₘₐₓ, Nr, Nϑ; rₘᵢₙ = nothing, radial = :mobius,
+                  sqrt_sub = true, radial_panels = true, radial_sqrt = false)
+
+Boundary-conformal invariant-imbedding T-matrix solver (Wu & Xiong,
+arXiv:2606.21063): replaces global quadrature across discontinuous particle
+boundaries with analytic azimuthal arc integrals (for faceted `Prism` and
+`Bullet` shapes), tangency-split zenithal Gauss panels (`Nϑ` points per panel),
+and either 4th-order Möbius RK4 (`radial = :mobius`, default) or 1st-order
+Riccati (`radial = :riccati`) radial stepping (`Nr` steps/points per panel).
+
+Supported shapes: `Spheroid`, `Cylinder`, `Prism`, and `Bullet`.
+"""
+struct ConformalIITM{F} <: AbstractFixedSolver
+    nₘₐₓ::Int
+    Nr::Int
+    Nϑ::Int
+    rₘᵢₙ::F
+    radial::Symbol
+    sqrt_sub::Bool
+    radial_panels::Bool
+    radial_sqrt::Bool
+end
+function ConformalIITM(nₘₐₓ::Integer, Nr::Integer, Nϑ::Integer;
+        rₘᵢₙ = nothing, radial::Symbol = :mobius, sqrt_sub::Bool = true,
+        radial_panels::Bool = true, radial_sqrt::Bool = false)
+    ConformalIITM(Int(nₘₐₓ), Int(Nr), Int(Nϑ), rₘᵢₙ, radial, sqrt_sub,
+        radial_panels, radial_sqrt)
+end
+
+"""
     ShMatrix(nₘₐₓ, Ng; B = nothing, momtype = nothing, store = nothing)
 
 Fixed-discretization Sh-matrix (moment-separation) solver. `B` is the number of
@@ -101,6 +131,20 @@ function transition_matrix(s::AbstractShape, λ, slv::IITM)
     else
         return transition_matrix_iitm(s, λ, slv.nₘₐₓ, slv.Nr, slv.Nϑ, slv.Nφ; rₘᵢₙ)
     end
+end
+
+function transition_matrix(s::Union{Spheroid, Cylinder}, λ, slv::ConformalIITM)
+    rₘᵢₙ = slv.rₘᵢₙ === nothing ? rmin(s) : slv.rₘᵢₙ
+    return _transition_matrix_conformal_axisym(s, λ, slv.nₘₐₓ, slv.Nr, slv.Nϑ;
+        rₘᵢₙ, radial = slv.radial, sqrt_sub = slv.sqrt_sub,
+        radial_panels = slv.radial_panels, radial_sqrt = slv.radial_sqrt)
+end
+
+function transition_matrix(s::Union{Prism, Bullet}, λ, slv::ConformalIITM)
+    rₘᵢₙ = slv.rₘᵢₙ === nothing ? rmin(s) : slv.rₘᵢₙ
+    return _transition_matrix_conformal_nfold(s, λ, slv.nₘₐₓ, slv.Nr, slv.Nϑ;
+        rₘᵢₙ, radial = slv.radial, sqrt_sub = slv.sqrt_sub,
+        radial_panels = slv.radial_panels, radial_sqrt = slv.radial_sqrt)
 end
 
 function transition_matrix(s::AbstractAxisymmetricShape{T}, λ, slv::ShMatrix) where {T}

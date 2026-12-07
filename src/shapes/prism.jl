@@ -38,6 +38,12 @@ has_symmetric_plane(::Prism) = true
         @test volume_equivalent_radius(p) ≈ rᵥ
         @test has_symmetric_plane(p)
     end
+
+    # Prism{4} follows the uniform φ=0 vertex convention (matches generic Prism{N})
+    p4 = Prism(4, 1.0, 2.0, complex(1.31))
+    @test (0.6, 0.0, 0.0) ∈ p4
+    @test !((0.4, 0.4, 0.0) ∈ p4)
+    @test !((UInt8(128), UInt8(128), UInt8(0)) ∈ p4)
 end
 
 function rmax(p::Prism{N}) where {N}
@@ -51,7 +57,8 @@ function rmin(p::Prism{N}) where {N}
 end
 
 function Base.:∈(x, p::Prism{4})
-    return abs(x[1]) ≤ p.a / 2 && abs(x[2]) ≤ p.a / 2 && abs(x[3]) ≤ p.h / 2
+    b = p.a / √oftype(p.a, 2)
+    return abs(x[1]) ≤ b - abs(x[2]) && abs(x[3]) ≤ p.h / 2
 end
 
 function Base.:∈(x, p::Prism{N}) where {N}

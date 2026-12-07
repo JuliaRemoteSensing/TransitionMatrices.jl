@@ -27,6 +27,7 @@ include("Mie/index.jl")
 include("EBCM/index.jl")
 include("IITM/index.jl")
 include("solvers.jl")
+include("io.jl")
 
 # Various types of transition matrices
 export AbstractTransitionMatrix, TransitionMatrix, RandomOrientationTransitionMatrix,
@@ -51,8 +52,9 @@ export OrderDegreeIterator, rotate, amplitude_matrix, phase_matrix, scattering_m
        transition_matrix, transition_matrix_m, transition_matrix_m₀,
        transition_matrix_iitm, prepare_sh, transition_matrix_spectrum,
        ShPreparation,
-       AbstractSolver, AbstractFixedSolver, EBCM, IITM, ShMatrix,
-       Iterative, ConvergencePolicy
+       AbstractSolver, AbstractFixedSolver, EBCM, IITM, ConformalIITM, ShMatrix,
+       Iterative, ConvergencePolicy,
+       export_tmatrix, load_tmatrix
 
 # Utility functions (short names)
 const calc_T = transition_matrix
@@ -72,7 +74,7 @@ export calc_T, calc_T_iitm, calc_S, calc_Z, calc_F, calc_ω,
 # Shape related exports
 export AbstractShape, AbstractAxisymmetricShape, AbstractNFoldShape, volume,
        volume_equivalent_radius, has_symmetric_plane, refractive_index,
-       rmin, rmax, Spheroid, Cylinder, Chebyshev, Prism,
+       rmin, rmax, Spheroid, Cylinder, Chebyshev, Prism, Bullet,
        SuperSpheroid, SuperEllipsoid, SuperSpheroidRevolved
 
 # Re-exports. Double64 / Float128 / ComplexF128 are NOT re-exported — DoubleFloats and

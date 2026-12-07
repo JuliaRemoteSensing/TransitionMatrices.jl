@@ -96,6 +96,12 @@ function transition_matrix_iitm(s::AbstractNFoldShape{N, T, CT}, λ, nₘₐₓ,
     χ = similar(ψ)
     χ′ = similar(ψ)
 
+    ST = _iitm_scale_type(T)
+    s_prev = ones(ST, nₘₐₓ)
+    s_curr = similar(s_prev)
+    s_ratio = similar(s_prev)
+    degrees_list = [[n for (_, (n, _)) in it] for it in its]
+
     # Radial recursion
     for (r, wri) in zip(xr, wr)
         @debug "Calculating layer r = $r"
@@ -117,11 +123,18 @@ function transition_matrix_iitm(s::AbstractNFoldShape{N, T, CT}, λ, nₘₐₓ,
                         0 a½[n] * χ[n]/(kr)^2] for n in 1:nₘₐₓ]
         𝐇ᵈ = @. 𝐉ᵈ + 1im * 𝐘ᵈ
 
-        # Make block diagonal matrices
+        for n in 1:nₘₐₓ
+            sn = _iitm_order_scale(T, 𝐉ᵈ[n], 𝐇ᵈ[n])
+            s_curr[n] = sn
+            s_ratio[n] = s_prev[n] / sn
+        end
+
+        # Make diagonally balanced block diagonal matrices (𝐆 is invariant under S)
         for (𝐉, 𝐇, 𝐆, it) in zip(𝐉s, 𝐇s, 𝐆s, its)
             for (i, (n, _)) in it
-                𝐉[(3i - 2):(3i), (2i - 1):(2i)] .= 𝐉ᵈ[n]
-                𝐇[(3i - 2):(3i), (2i - 1):(2i)] .= 𝐇ᵈ[n]
+                sn = s_curr[n]
+                𝐉[(3i - 2):(3i), (2i - 1):(2i)] .= 𝐉ᵈ[n] ./ sn
+                𝐇[(3i - 2):(3i), (2i - 1):(2i)] .= 𝐇ᵈ[n] .* sn
 
                 # 𝐆 is averaged from both sides
                 𝐆[(3i - 2):(3i), (3i - 2):(3i)] .= (𝐇ᵈ[n] * transpose(𝐉ᵈ[n]) .+
@@ -140,7 +153,7 @@ function transition_matrix_iitm(s::AbstractNFoldShape{N, T, CT}, λ, nₘₐₓ,
             fourier_modes) : nothing
 
         # Calculate for each rem
-        for (𝐓, 𝐉, 𝐇, 𝐆, 𝐔, it) in zip(𝐓s, 𝐉s, 𝐇s, 𝐆s, 𝐔s, its)
+        for (𝐓, 𝐉, 𝐇, 𝐆, 𝐔, it, degs) in zip(𝐓s, 𝐉s, 𝐇s, 𝐆s, 𝐔s, its, degrees_list)
             Threads.@threads for (q, (n′, m′)) in it
                 for (p, (n, m)) in it
                     sig = iseven(m + m′) ? 1 : -1
@@ -189,6 +202,8 @@ function transition_matrix_iitm(s::AbstractNFoldShape{N, T, CT}, λ, nₘₐₓ,
             𝐐ₕⱼ = im * k * transpose(𝐇) * 𝐐 * 𝐉
             𝐐ₕₕ = im * k * transpose(𝐇) * 𝐐 * 𝐇
 
+            _iitm_rescale_block!(𝐓, s_ratio, degs)
+
             # Johnson (1988), Eq. (97). Note: 𝐐ⱼₕ'==𝐐ₕⱼ only holds for spheres
             # Bi et al. (2013), Eq. (38)
             # Doicu & Wriedt (2018), Eq. (2.40)
@@ -196,6 +211,12 @@ function transition_matrix_iitm(s::AbstractNFoldShape{N, T, CT}, λ, nₘₐₓ,
             # Sun et al. (2019), Eq. (4.2.36). Note: incorrect multiplication order
             𝐓 .= 𝐐ⱼⱼ + (𝐈 + 𝐐ⱼₕ) * _iitm_ldiv(𝐈 - 𝐓 * 𝐐ₕₕ, 𝐓) * (𝐈 + 𝐐ₕⱼ)
         end
+
+        copyto!(s_prev, s_curr)
+    end
+
+    for (𝐓, degs) in zip(𝐓s, degrees_list)
+        _iitm_rescale_block!(𝐓, s_prev, degs)
     end
 
     𝐓′ = OffsetArray(zeros(CT, 2nₘₐₓ + 1, nₘₐₓ, 2nₘₐₓ + 1, nₘₐₓ, 2, 2), (-nₘₐₓ):nₘₐₓ,

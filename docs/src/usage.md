@@ -79,10 +79,11 @@ explicit `Iterative`:
 For a fixed build, pass a fixed solver with its discretization:
 
 ```julia
-𝐓 = transition_matrix(spheroid, 2π, EBCM(10, 100))       # order 10, 100 quadrature points
-𝐓 = transition_matrix(cylinder, 2π, IITM(10, 20, 24))    # IITM: order, Nr, Nϑ
-𝐓 = transition_matrix(prism, 2π, IITM(10, 20, 24, 24))   # non-axisymmetric: add Nφ
-𝐓 = transition_matrix(spheroid, 2π, ShMatrix(10, 200))   # Sh-matrix moment separation
+𝐓 = transition_matrix(spheroid, 2π, EBCM(10, 100))            # order 10, 100 quadrature points
+𝐓 = transition_matrix(cylinder, 2π, IITM(10, 20, 24))         # IITM: order, Nr, Nϑ
+𝐓 = transition_matrix(prism, 2π, IITM(10, 20, 24, 24))        # non-axisymmetric: add Nφ
+𝐓 = transition_matrix(prism, 2π, ConformalIITM(10, 8, 12))    # boundary-conformal IITM (no Nφ needed)
+𝐓 = transition_matrix(spheroid, 2π, ShMatrix(10, 200))        # Sh-matrix moment separation
 ```
 
 ## Choosing a solver
@@ -94,9 +95,11 @@ and the regime:
 | --- | --- |
 | Sphere or coated sphere | Mie (`bhmie` / `bhcoat`) — analytic and exact |
 | Axisymmetric, moderate size and aspect ratio | bare `transition_matrix(s, λ)` (auto-converged classic EBCM) |
-| High-aspect-ratio **spheroid** | [`Iterative(EBCM; stable = true)`](@ref Iterative) (see the next section) |
-| Non-axisymmetric shape (e.g. a prism) | [`IITM`](@ref) — the only built-in route |
-| Axisymmetric but EBCM ill-conditioned | [`IITM`](@ref) |
+| High-aspect-ratio or plasmonic **spheroid** | [`Iterative(EBCM; stable = true)`](@ref Iterative) (see the next section) |
+| Subwavelength metallic / plasmonic **cylinder** | [`EBCM`](@ref) (with `Double64` / `Arb` if aspect ratio is high) — standard IITM converges slowly for strongly negative permittivity |
+| Non-axisymmetric faceted shape (e.g. `Prism`, `Bullet`) | [`ConformalIITM`](@ref) (high-order boundary-conformal quadrature) or [`IITM`](@ref) |
+| Large dielectric `Spheroid` or `Cylinder` where EBCM is ill-conditioned | [`ConformalIITM`](@ref) or [`IITM`](@ref) |
+| Other large dielectric axisymmetric shapes (`Chebyshev`, `SuperSpheroidRevolved`) | [`IITM`](@ref) |
 | Many wavelengths / refractive indices for **one** shape | [`ShMatrix`](@ref) / [`prepare_sh`](@ref) — prepare once, reuse |
 
 Two orthogonal knobs control accuracy in hard cases:
@@ -353,6 +356,27 @@ angles (Z-Y-Z), without recomputing it from the shape (`RotZYZ` is re-exported):
 𝐓rot = rotate(𝐓, RotZYZ(0.3, 0.5, 0.0))
 𝐒    = amplitude_matrix(𝐓rot, 0.0, 0.0, π / 2, 0.0)
 ```
+
+## Standard HDF5 T-matrix export and import (`.tmat.h5`)
+
+When `HDF5.jl` is loaded (weak dependency), transition matrices can be exported
+to and imported from the community-standard HDF5 format
+(Asadova et al., JQSRT 333, 109310 (2025); arXiv:2408.10727v3) for
+interoperability with superposition T-matrix codes such as TERMS and `treams`:
+
+```julia
+using HDF5, TransitionMatrices
+
+s = Spheroid{Float64, ComplexF64}(20.0, 40.0, 1.5 + 0.02im)
+slv = EBCM(8, 80; stable = true)
+𝐓 = transition_matrix(s, 500.0, slv)
+
+export_tmatrix("spheroid.tmat.h5", 𝐓, 500.0; shape = s, solver = slv, length_unit = "nm")
+𝐓_loaded, metadata = load_tmatrix("spheroid.tmat.h5")
+```
+
+Spectral sweeps (a vector of transition matrices with matching wavelengths) are
+supported with the same [`export_tmatrix`](@ref) / [`load_tmatrix`](@ref) API.
 
 ## Differentiation
 

@@ -81,6 +81,11 @@ function transition_matrix_iitm(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐ
     χ = similar(ψ)
     χ′ = similar(ψ)
 
+    ST = _iitm_scale_type(T)
+    s_prev = ones(ST, nₘₐₓ)
+    s_curr = similar(s_prev)
+    s_ratio = similar(s_prev)
+
     # Radial recursion
     for (r, wri) in zip(xr, wr)
         @debug "Calculating layer r = $r"
@@ -101,10 +106,13 @@ function transition_matrix_iitm(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐ
                         0 a½[n] * χ[n]/(kr)^2] for n in 1:nₘₐₓ]
         𝐇ᵈ = @. 𝐉ᵈ + 1im * 𝐘ᵈ
 
-        # Make block diagonal matrices
+        # Make diagonally balanced block diagonal matrices (𝐆 is invariant under S)
         for n in 1:nₘₐₓ
-            𝐉[(3n - 2):(3n), (2n - 1):(2n)] .= 𝐉ᵈ[n]
-            𝐇[(3n - 2):(3n), (2n - 1):(2n)] .= 𝐇ᵈ[n]
+            sn = _iitm_order_scale(T, 𝐉ᵈ[n], 𝐇ᵈ[n])
+            s_curr[n] = sn
+            s_ratio[n] = s_prev[n] / sn
+            𝐉[(3n - 2):(3n), (2n - 1):(2n)] .= 𝐉ᵈ[n] ./ sn
+            𝐇[(3n - 2):(3n), (2n - 1):(2n)] .= 𝐇ᵈ[n] .* sn
 
             # 𝐆 is averaged from both sides
             𝐆[(3n - 2):(3n), (3n - 2):(3n)] .= (𝐇ᵈ[n] * transpose(𝐉ᵈ[n]) .+
@@ -157,6 +165,8 @@ function transition_matrix_iitm(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐ
             𝐐ₕⱼ = im * k * transpose(𝐇ᵥ) * 𝐐 * 𝐉ᵥ
             𝐐ₕₕ = im * k * transpose(𝐇ᵥ) * 𝐐 * 𝐇ᵥ
 
+            _iitm_rescale_axisym!(Ts[m + 1], s_ratio, nₘᵢₙ)
+
             # Johnson (1988), Eq. (97). Note: 𝐐ⱼₕ'==𝐐ₕⱼ only holds for spheres
             # Bi et al. (2013), Eq. (38)
             # Doicu & Wriedt (2018), Eq. (2.40)
@@ -166,11 +176,14 @@ function transition_matrix_iitm(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐ
                         (𝐈 + 𝐐ⱼₕ) * _iitm_ldiv(𝐈 - Ts[m + 1] * 𝐐ₕₕ, Ts[m + 1]) *
                         (𝐈 + 𝐐ₕⱼ)
         end
+
+        copyto!(s_prev, s_curr)
     end
 
     Threads.@threads for m in 0:nₘₐₓ
-        T′ = similar(Ts[m + 1])
         nₘᵢₙ = max(1, m)
+        _iitm_rescale_axisym!(Ts[m + 1], s_prev, nₘᵢₙ)
+        T′ = similar(Ts[m + 1])
         nn = nₘₐₓ - nₘᵢₙ + 1
 
         for n in 1:nn
@@ -236,4 +249,32 @@ end
 
     @test abs(Cˢᶜᵃₑ - Cˢᶜᵃᵢ) < 1e-2
     @test abs(Cᵉˣᵗₑ - Cᵉˣᵗᵢ) < 1e-2
+end
+
+@testitem "IITM stays stable in Float64 at small kr and high nmax" begin
+    using TransitionMatrices: Spheroid, EBCM, transition_matrix, transition_matrix_iitm,
+                              calc_Cext, calc_Csca
+    using DoubleFloats: Double64
+
+    # Subwavelength high-index spheroid (kr ∈ [0.25, 0.50]): without diagonal order
+    # balancing, `I - T * Q_hh` hits cond > 1e50 and Float64 diverges around nmax = 30.
+    λ = 500.0
+    s_f64 = Spheroid{Float64, ComplexF64}(20.0, 40.0, 3.1 + 0.05im)
+    T_ref = transition_matrix(s_f64, λ, EBCM(16, 160; stable = true))
+    Cext_ref = calc_Cext(T_ref, λ)
+
+    T_f64 = transition_matrix_iitm(s_f64, λ, 30, 60, 200)
+    Cext_f64 = calc_Cext(T_f64, λ)
+    Csca_f64 = calc_Csca(T_f64, λ)
+
+    @test isfinite(Cext_f64) && isfinite(Csca_f64)
+    @test abs(Cext_f64 - Cext_ref) / Cext_ref < 0.02
+
+    # Float64 must also match Double64 tightly at the same discretization (nmax = 16).
+    s_d64 = Spheroid{Double64, Complex{Double64}}(Double64(20), Double64(40),
+        Complex{Double64}(Double64(31) / 10, Double64(5) / 100))
+    T_f16 = transition_matrix_iitm(s_f64, λ, 16, 40, 120)
+    T_d16 = transition_matrix_iitm(s_d64, Double64(500), 16, 40, 120)
+    @test isapprox(calc_Cext(T_f16, λ), Float64(calc_Cext(T_d16, Double64(500))); rtol = 1e-11)
+    @test isapprox(calc_Csca(T_f16, λ), Float64(calc_Csca(T_d16, Double64(500))); rtol = 1e-11)
 end
