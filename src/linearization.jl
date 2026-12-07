@@ -21,8 +21,8 @@ end
     MieLinearization()
 
 Backend marker for analytical forward-tangent derivatives of Mie transition
-matrices and observables with respect to sphere radius, wavelength, and
-refractive index.
+matrices and observables with respect to size parameter `x`, wavelength `λ`,
+and real/imaginary refractive index (`mᵣ`, `mᵢ`).
 """
 struct MieLinearization <: AbstractLinearizationBackend end
 
@@ -40,8 +40,8 @@ struct EBCMLinearization <: AbstractLinearizationBackend end
     IITMLinearization([variant])
 
 Backend marker for analytical forward-tangent derivatives of fixed-geometry
-IITM transition matrices and observables. `variant` distinguishes
-`:axisymmetric`, `:nfold`, `:arbitrary`, or `:auto`.
+IITM transition matrices. `variant` distinguishes `:axisymmetric`, `:nfold`,
+`:arbitrary`, or `:auto`.
 """
 struct IITMLinearization <: AbstractLinearizationBackend
     variant::Symbol

@@ -1,8 +1,8 @@
 # ── Analytical forward-tangent linearization for Lorenz–Mie spheres ──────────
 #
 # Differentiates Mie coefficients (aₙ, bₙ), MieTransitionMatrix, and far-field
-# observables with respect to sphere radius, wavelength, and real/imaginary
-# refractive index via analytical tangent propagation.
+# observables with respect to size parameter `x`, wavelength `λ`, and
+# real/imaginary refractive index via analytical tangent propagation.
 
 const _MIE_LINEARIZATION_SUPPORTED_OUTPUTS = (
     :transition_matrix,
