@@ -100,12 +100,19 @@ function _bhmie_linearized(::Type{T}, x, m, nₘₐₓ::Integer, ẋ, ṁ) where
     ẋ = T.(ẋ)
     ṁ = C.(ṁ)
 
+    a = zeros(C, nₘₐₓ)
+    b = zeros(C, nₘₐₓ)
+    ȧ = zeros(C, nₘₐₓ, p)
+    ḃ = zeros(C, nₘₐₓ, p)
+    (iszero(x) || iszero(nₘₐₓ)) && return a, b, ȧ, ḃ
+
     y = m * x
     ẏ = @. ṁ * x + m * ẋ
-    d = zeros(C, nₘₐₓ + 15)
-    ḋ = zeros(C, nₘₐₓ + 15, p)
+    n_d = max(nₘₐₓ, ceil(Int, _bhmie_abs_float(y))) + 15
+    d = zeros(C, n_d)
+    ḋ = zeros(C, n_d, p)
 
-    for n in (nₘₐₓ + 14):-1:1
+    for n in (n_d - 1):-1:1
         c = T(n + 1)
         u = c / y
         v = d[n + 1] + u
@@ -118,53 +125,51 @@ function _bhmie_linearized(::Type{T}, x, m, nₘₐₓ::Integer, ẋ, ṁ) where
         end
     end
 
-    ψ₀ = cos(x)
-    ψ₁ = sin(x)
-    χ₀ = -sin(x)
-    χ₁ = cos(x)
-    ξ₁ = complex(ψ₁, -χ₁)
+    # Use downward-recursion Riccati–Bessel functions (matching `bhmie`) so
+    # high orders with n ≫ x remain accurate; ψ′ and χ′ directly supply d/dx.
+    nₑₓₜᵣₐ = estimate_ricattibesselj_extra_terms(nₘₐₓ, x)
+    ψ = Vector{T}(undef, nₘₐₓ)
+    ψ′ = Vector{T}(undef, nₘₐₓ)
+    z = Vector{T}(undef, nₘₐₓ + nₑₓₜᵣₐ)
+    χ = Vector{T}(undef, nₘₐₓ)
+    χ′ = Vector{T}(undef, nₘₐₓ)
+    ricattibesselj!(ψ, ψ′, z, nₘₐₓ, nₑₓₜᵣₐ, x)
+    ricattibessely!(χ, χ′, nₘₐₓ, x)
 
-    ψ̇₀ = @. -sin(x) * ẋ
-    ψ̇₁ = @. cos(x) * ẋ
-    χ̇₀ = @. -cos(x) * ẋ
-    χ̇₁ = @. -sin(x) * ẋ
-    ξ̇₁ = C[complex(ψ̇₁[j], -χ̇₁[j]) for j in 1:p]
-    ψ̇_next = similar(ψ̇₁)
-    χ̇_next = similar(χ̇₁)
-
-    a = zeros(C, nₘₐₓ)
-    b = zeros(C, nₘₐₓ)
-    ȧ = zeros(C, nₘₐₓ, p)
-    ḃ = zeros(C, nₘₐₓ, p)
+    sinx, cosx = sincos(x)
+    ψ_prev = sinx
+    ψ′_prev = cosx
+    ξ_prev = complex(sinx, -cosx)
+    ξ′_prev = complex(cosx, sinx)
 
     for n in 1:nₘₐₓ
-        c = T(2n - 1)
-        ψ = c * ψ₁ / x - ψ₀
-        χ = c * χ₁ / x - χ₀
-        ξ = complex(ψ, -χ)
+        ψₙ = ψ[n]
+        ψ′ₙ = ψ′[n]
+        ξₙ = complex(ψₙ, χ[n])
+        ξ′ₙ = complex(ψ′ₙ, χ′[n])
         A = d[n] / m + n / x
         B = d[n] * m + n / x
-        numerator_a = A * ψ - ψ₁
-        denominator_a = A * ξ - ξ₁
-        numerator_b = B * ψ - ψ₁
-        denominator_b = B * ξ - ξ₁
+        numerator_a = A * ψₙ - ψ_prev
+        denominator_a = A * ξₙ - ξ_prev
+        numerator_b = B * ψₙ - ψ_prev
+        denominator_b = B * ξₙ - ξ_prev
 
         for j in 1:p
-            ψ̇ = c * (ψ̇₁[j] * x - ψ₁ * ẋ[j]) / x^2 - ψ̇₀[j]
-            χ̇ = c * (χ̇₁[j] * x - χ₁ * ẋ[j]) / x^2 - χ̇₀[j]
-            ξ̇ = complex(ψ̇, -χ̇)
-            ψ̇_next[j] = ψ̇
-            χ̇_next[j] = χ̇
+            ẋⱼ = ẋ[j]
+            ψ̇ₙ = ψ′ₙ * ẋⱼ
+            ψ̇_prev = ψ′_prev * ẋⱼ
+            ξ̇ₙ = ξ′ₙ * ẋⱼ
+            ξ̇_prev = ξ′_prev * ẋⱼ
 
-            Ȧ = ḋ[n, j] / m - d[n] * ṁ[j] / m^2 - n * ẋ[j] / x^2
-            numerator_dot = Ȧ * ψ + A * ψ̇ - ψ̇₁[j]
-            denominator_dot = Ȧ * ξ + A * ξ̇ - ξ̇₁[j]
+            Ȧ = ḋ[n, j] / m - d[n] * ṁ[j] / m^2 - n * ẋⱼ / x^2
+            numerator_dot = Ȧ * ψₙ + A * ψ̇ₙ - ψ̇_prev
+            denominator_dot = Ȧ * ξₙ + A * ξ̇ₙ - ξ̇_prev
             ȧ[n, j] = (numerator_dot * denominator_a -
                         numerator_a * denominator_dot) / denominator_a^2
 
-            Ḃ = ḋ[n, j] * m + d[n] * ṁ[j] - n * ẋ[j] / x^2
-            numerator_dot = Ḃ * ψ + B * ψ̇ - ψ̇₁[j]
-            denominator_dot = Ḃ * ξ + B * ξ̇ - ξ̇₁[j]
+            Ḃ = ḋ[n, j] * m + d[n] * ṁ[j] - n * ẋⱼ / x^2
+            numerator_dot = Ḃ * ψₙ + B * ψ̇ₙ - ψ̇_prev
+            denominator_dot = Ḃ * ξₙ + B * ξ̇ₙ - ξ̇_prev
             ḃ[n, j] = (numerator_dot * denominator_b -
                         numerator_b * denominator_dot) / denominator_b^2
         end
@@ -172,14 +177,10 @@ function _bhmie_linearized(::Type{T}, x, m, nₘₐₓ::Integer, ẋ, ṁ) where
         a[n] = numerator_a / denominator_a
         b[n] = numerator_b / denominator_b
 
-        ψ₀, ψ₁ = ψ₁, ψ
-        χ₀, χ₁ = χ₁, χ
-        ξ₁ = complex(ψ₁, -χ₁)
-        for j in 1:p
-            ψ̇₀[j], ψ̇₁[j] = ψ̇₁[j], ψ̇_next[j]
-            χ̇₀[j], χ̇₁[j] = χ̇₁[j], χ̇_next[j]
-            ξ̇₁[j] = complex(ψ̇₁[j], -χ̇₁[j])
-        end
+        ψ_prev = ψₙ
+        ψ′_prev = ψ′ₙ
+        ξ_prev = ξₙ
+        ξ′_prev = ξ′ₙ
     end
 
     return a, b, ȧ, ḃ

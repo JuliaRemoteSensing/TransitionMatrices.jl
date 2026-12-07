@@ -329,7 +329,7 @@ function _ebcm_wigner_tables(::Type{T}, m::Integer, nₘₐₓ::Integer, Ng::Int
 end
 
 function _ebcm_directional_data(input, cache, variable::Symbol)
-    x, w, r, r′, ϑ, a, A, ψ, ψ′, χ, χ′, ψₛ, ψₛ′, _, _ = cache
+    x, w, r, r′, ϑ, a, A, ψ, ψ′, χ, χ′, ψₛ, ψₛ′, _ = cache
     s = input.shape
     nₘₐₓ = input.nₘₐₓ
     ng = size(ψ, 1)

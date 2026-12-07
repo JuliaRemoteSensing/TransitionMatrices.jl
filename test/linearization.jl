@@ -664,3 +664,39 @@ end
         @test transition_vector_from_matrix(derivative(result, var))≈∂ref atol=2e-5 rtol=2e-5
     end
 end
+
+@testitem "Subwavelength high-order MieLinearization and IITMLinearization stay finite and accurate" begin
+    using TransitionMatrices
+
+    # MieLinearization at x = 0.25, nₘₐₓ = 16 (previously broke under upward ψ recursion)
+    prob_mie = LinearizationProblem([0.25, 1.5, 0.01, 500.0];
+        variables = (:x, :mᵣ, :mᵢ, :λ)) do x
+        (; x = x[1], m = complex(x[2], x[3]), λ = x[4], nₘₐₓ = 16)
+    end
+    res_mie = linearize_transition_matrix(prob_mie, MieLinearization())
+    @test all(isfinite, res_mie.value)
+    @test all(dT -> all(isfinite, dT), res_mie.jacobian)
+
+    # IITMLinearization at kr ≈ 0.25, nₘₐₓ = 16 (previously broke without diagonal balancing)
+    prob_iitm = LinearizationProblem([1.5, 0.01, 500.0];
+        variables = (:mᵣ, :mᵢ, :λ)) do x
+        (; shape = Spheroid{Float64, ComplexF64}(20.0, 40.0, complex(x[1], x[2])),
+           λ = x[3], nₘₐₓ = 16, Nr = 8, Nϑ = 24)
+    end
+    res_iitm = linearize_transition_matrix(prob_iitm, IITMLinearization(:axisymmetric))
+    @test all(isfinite, res_iitm.value)
+    @test all(dT -> all(isfinite, dT), res_iitm.jacobian)
+    # Spot-check finite-difference derivative of m = 0 T-matrix block
+    δ = 1e-5
+    x₀ = [1.5, 0.01, 500.0]
+    for (j, var) in enumerate((:mᵣ, :mᵢ, :λ))
+        xp, xm = copy(x₀), copy(x₀)
+        xp[j] += δ; xm[j] -= δ
+        Tp = transition_matrix_iitm(Spheroid{Float64, ComplexF64}(20.0, 40.0, complex(xp[1], xp[2])),
+            xp[3], 16, 8, 24)
+        Tm = transition_matrix_iitm(Spheroid{Float64, ComplexF64}(20.0, 40.0, complex(xm[1], xm[2])),
+            xm[3], 16, 8, 24)
+        fd = (Tp.𝐓[1] .- Tm.𝐓[1]) ./ (2δ)
+        @test isapprox(derivative(res_iitm, var).𝐓[1], fd; rtol = 1e-6, atol = 1e-12)
+    end
+end

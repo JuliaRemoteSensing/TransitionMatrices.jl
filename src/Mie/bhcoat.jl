@@ -37,12 +37,14 @@ function bhcoat(T, xᵢₙ,
     y = T(xₒᵤₜ)
     m₁ = C(mᵢₙ)
     m₂ = C(mₒᵤₜ)
+    a = zeros(C, nₘₐₓ)
+    b = zeros(C, nₘₐₓ)
+    (iszero(y) || iszero(nₘₐₓ)) && return a, b
+
     x₁ = m₁ * x
     x₂ = m₂ * x
     y₂ = m₂ * y
     m = m₂ / m₁
-    a = zeros(C, nₘₐₓ)
-    b = zeros(C, nₘₐₓ)
     d0x1 = cot(x₁)
     d0x2 = cot(x₂)
     d0y2 = cot(y₂)
@@ -50,12 +52,20 @@ function bhcoat(T, xᵢₙ,
     d1x2 = zero(T)
     brack = zero(T)
     crack = zero(T)
-    psi0y = cos(y)
+
+    # Use downward-recursion Riccati–Bessel functions for the outer sphere size
+    # parameter y (matching `bhmie`) so high orders n ≫ y stay accurate.
+    nₑₓₜᵣₐ = estimate_ricattibesselj_extra_terms(nₘₐₓ, y)
+    ψy = Vector{T}(undef, nₘₐₓ)
+    ψ′y = Vector{T}(undef, nₘₐₓ)
+    zy = Vector{T}(undef, nₘₐₓ + nₑₓₜᵣₐ)
+    χy = Vector{T}(undef, nₘₐₓ)
+    χ′y = Vector{T}(undef, nₘₐₓ)
+    ricattibesselj!(ψy, ψ′y, zy, nₘₐₓ, nₑₓₜᵣₐ, y)
+    ricattibessely!(χy, χ′y, nₘₐₓ, y)
     psi1y = sin(y)
-    chi0y = -sin(y)
-    chi1y = cos(y)
-    xi0y = psi0y - 1.0im * chi0y
-    xi1y = psi1y - 1.0im * chi1y
+    xi1y = complex(sin(y), -cos(y))
+
     chi0y2 = -sin(y₂)
     chi1y2 = cos(y₂)
     chipy2 = zero(T)
@@ -71,9 +81,8 @@ function bhcoat(T, xᵢₙ,
     iflag = false
     for n in 1:nₘₐₓ
         rn = T(n)
-        psiy = (2rn - 1) * psi1y / y - psi0y
-        chiy = (2rn - 1) * chi1y / y - chi0y
-        xiy = psiy - 1.0im * chiy
+        psiy = ψy[n]
+        xiy = complex(psiy, χy[n])
         d1y2 = 1 / (rn / y₂ - d0y2) - rn / y₂
         if !iflag
             d1x1 = 1 / (rn / x₁ - d0x1) - rn / x₁
@@ -109,11 +118,8 @@ function bhcoat(T, xᵢₙ,
         gnbar = gnbar / (1.0 - crack * chiy2)
         a[n] = ((dnbar / m₂ + rn / y) * psiy - psi1y) / ((dnbar / m₂ + rn / y) * xiy - xi1y)
         b[n] = ((m₂ * gnbar + rn / y) * psiy - psi1y) / ((m₂ * gnbar + rn / y) * xiy - xi1y)
-        psi0y = psi1y
         psi1y = psiy
-        chi0y = chi1y
-        chi1y = chiy
-        xi1y = psi1y - 1.0im * chi1y
+        xi1y = xiy
         chi0x2 = chi1x2
         chi1x2 = chix2
         chi0y2 = chi1y2
@@ -146,4 +152,10 @@ end
         @test all(isapprox.(am, ac; atol = 1e-12))
         @test all(isapprox.(bm, bc; atol = 1e-12))
     end
+
+    # Subwavelength high-order stability (y = 0.25, nₘₐₓ = 16)
+    am_hi, bm_hi = bhmie(0.25, 1.5 + 0.01im; nₘₐₓ = 16)
+    ac_hi, bc_hi = bhcoat(0.25, 0.25, 1.5 + 0.01im, 1.5 + 0.01im; nₘₐₓ = 16)
+    @test all(isapprox.(am_hi, ac_hi; rtol = 1e-10, atol = 1e-14))
+    @test all(isapprox.(bm_hi, bc_hi; rtol = 1e-10, atol = 1e-14))
 end
