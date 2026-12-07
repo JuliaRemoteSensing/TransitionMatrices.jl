@@ -25,6 +25,7 @@ on:
       - main
     paths:
       - "src/**"
+      - "ext/**"
       - "benchmark/**"
       - "Project.toml"
       - ".github/workflows/Benchmark.yml"

@@ -8,10 +8,11 @@ package maintenance.
 `CI.yml` runs on pushes to `main`, tags, pull requests, and manual dispatches.
 It is split into:
 
-- `detect-changes`: classifies PR changes so docs-only work can skip the test
-  matrix.
-- `test`: runs the main package test suite on Julia 1.10, current stable Julia,
-  nightly, macOS, and Windows. Each matrix entry uploads coverage to Codecov.
+- `detect-changes`: classifies PR changes (`src/**`, `ext/**`, `Project.toml`,
+  `test/**`, `docs/**`) so docs-only work can skip the test matrix.
+- `test`: runs the main package test suite on Julia 1.10 (LTS), 1.12, current
+  stable Julia (`1`, i.e. 1.13), nightly, macOS, and Windows. Each matrix entry
+  uploads coverage to Codecov.
   The nightly entry disables compiled modules during the test step to keep
   runtime compatibility coverage while upstream precompilation issues settle.
 - `docs`: runs doctests, builds Documenter HTML output, and uploads
