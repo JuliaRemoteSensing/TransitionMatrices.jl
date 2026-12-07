@@ -32,23 +32,6 @@ end
 
 # ── Per-shape conformal geometry queries ──────────────────────────────────────
 
-function _inside_arcs(s::Prism{4, T}, ρ, zc) where {T}
-    # Prism{4} in src/shapes/prism.jl is axis-aligned (|x| ≤ a/2, |y| ≤ a/2),
-    # with vertices at φ = π/4 + k·π/2 rather than φ = 0.
-    bₚ = s.a / 2
-    Rc = s.a / √T(2)
-    hh = s.h / 2
-    period = T(π) / 2
-    if abs(zc) > hh || ρ ≥ Rc
-        return NTuple{2, T}[]
-    elseif ρ ≤ bₚ
-        return [(zero(T), period)]
-    else
-        δ = acos(clamp(bₚ / ρ, -one(T), one(T)))
-        return [(δ, period - δ)]
-    end
-end
-
 function _inside_arcs(s::Prism{N, T}, ρ, zc) where {N, T}
     bₚ = s.a / (2 * tan(T(π) / N))
     Rc = s.a / (2 * sin(T(π) / N))
@@ -938,13 +921,17 @@ end
 @testitem "ConformalIITM covers Prism{4} orientation, oblate/sphere/riccati paths, scale invariance, and extreme scaling" begin
     using TransitionMatrices
 
-    # 1. Prism{4} orientation must match plain IITM (axis-aligned square, not rotated by π/4)
+    # 1. Prism{4} orientation must match plain IITM and Bullet{4}(t = 0) (vertex at φ = 0)
     p4 = Prism(4, 1.0, 1.4, 1.35 + 0.01im)
+    b4_0 = Bullet(4, 1.0, 1.4, 0.0, 1.35 + 0.01im)
     T_p4_conf = transition_matrix(p4, 2π, ConformalIITM(4, 6, 8; radial = :mobius))
+    T_b4_conf = transition_matrix(b4_0, 2π, ConformalIITM(4, 6, 8; radial = :mobius))
     T_p4_plain = transition_matrix(p4, 2π, IITM(4, 24, 60, 120))
     S_conf = amplitude_matrix(T_p4_conf, 0.7, 0.2, 1.3, 0.9; λ = 2π)
+    S_b4 = amplitude_matrix(T_b4_conf, 0.7, 0.2, 1.3, 0.9; λ = 2π)
     S_plain = amplitude_matrix(T_p4_plain, 0.7, 0.2, 1.3, 0.9; λ = 2π)
     @test isapprox(S_conf, S_plain; rtol = 5e-2)
+    @test isapprox(S_conf, S_b4; rtol = 1e-4)
     # Also exercise radial_sqrt = true and radial_panels = false on Prism
     T_p4_rsqrt = transition_matrix(p4, 2π, ConformalIITM(3, 4, 6; radial = :mobius, radial_sqrt = true))
     T_p4_ric_rsqrt = transition_matrix(p4, 2π, ConformalIITM(3, 8, 6; radial = :riccati, radial_sqrt = true))
