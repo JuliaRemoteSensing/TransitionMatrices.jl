@@ -87,3 +87,8 @@ include("prism.jl")
 include("bullet.jl")
 include("superspheroid.jl")
 include("superellipsoid.jl")
+
+# Irregular & composite shapes
+
+include("gaussian_sphere.jl")
+include("coreshell.jl")

@@ -75,7 +75,9 @@ export calc_T, calc_T_iitm, calc_S, calc_Z, calc_F, calc_g, calc_ω,
 export AbstractShape, AbstractAxisymmetricShape, AbstractNFoldShape, volume,
        volume_equivalent_radius, has_symmetric_plane, refractive_index,
        rmin, rmax, Spheroid, Cylinder, Chebyshev, Prism, Bullet,
-       SuperSpheroid, SuperEllipsoid, SuperSpheroidRevolved
+       SuperSpheroid, SuperEllipsoid, SuperSpheroidRevolved,
+       GaussianRandomSphere, CoreShellShape,
+       radial_value, radial_value_and_gradient
 
 # Re-exports. Double64 / Float128 / ComplexF128 are NOT re-exported — DoubleFloats and
 # Quadmath are weak dependencies; `using DoubleFloats` / `using Quadmath` to access them.
