@@ -1,3 +1,12 @@
+# High-order normalized Müller Surface Integral Equation (SIE) T-matrix module.
+#
+# Portions of the cubed-sphere discretization, Duffy singular quadrature,
+# cancellation-free Müller kernels, two-interface coupling, and adaptive modal
+# extension are adapted from:
+#   Guanglang Xu (2026), "Adaptive surface-integral T-matrix programs for
+#   irregular and internally inhomogeneous dielectric particles",
+#   Zenodo, doi:10.5281/zenodo.24000896 (MIT License, Copyright (c) 2026 Guanglang Xu).
+
 include("mesh.jl")
 include("kernels.jl")
 include("assembly.jl")
