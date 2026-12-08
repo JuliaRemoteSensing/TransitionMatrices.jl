@@ -268,9 +268,9 @@ function _sie_build_and_factor(s::AbstractShape, λ::Real;
         cross_order::Int = 10, near_factor::Float64 = 1.6,
         linear_solver::Symbol = :lu, mlfma_depth::Int = 3, mlfma_digits::Int = 6,
         backend::AbstractComputeBackend = CPUBackend())
-    if backend isa KABackend && linear_solver !== :gmres
+    if backend isa KABackend && linear_solver !== :gmres && linear_solver !== :mlfma
         throw(ArgumentError(
-            "KABackend currently supports `linear_solver = :gmres` only (got `:$linear_solver`); pass `linear_solver = :gmres` or `backend = CPUBackend()`"))
+            "KABackend currently supports `linear_solver = :gmres` or `:mlfma` (got `:$linear_solver`); pass `linear_solver = :gmres`/`:mlfma` or `backend = CPUBackend()`"))
     end
     k = 2π / Float64(λ)
     if s isa CoreShellShape
@@ -340,9 +340,16 @@ function _sie_build_and_factor(s::AbstractShape, λ::Real;
                 return mesh, m_in, cpu_op, d0, d0, k
             end
         else
-            op = _sie_build_mlfma(mesh, k, one(ComplexF64), m_in;
+            cpu_op = _sie_build_mlfma(mesh, k, one(ComplexF64), m_in;
                 public_order, near_order, near_factor, mlfma_depth, mlfma_digits)
-            return mesh, m_in, op, d0, d0, k
+            if backend isa KABackend
+                op = cpu_op isa _SIEMLFMAAction ?
+                     _ka_build_mlfma_action(backend, cpu_op) :
+                     _ka_build_sie_action(backend, cpu_op)
+                return mesh, m_in, op, d0, d0, k
+            else
+                return mesh, m_in, cpu_op, d0, d0, k
+            end
         end
     end
 end
@@ -350,28 +357,30 @@ end
 function _sie_validate_gmres_opts(linear_solver::Symbol,
         gmres_tol::Union{Nothing, Float64},
         gmres_restart::Int, gmres_maxiter::Int, block_size::Int,
-        mlfma_depth::Int, mlfma_digits::Int,
+        mlfma_depth::Int, mlfma_digits::Union{Nothing, Int},
         backend::AbstractComputeBackend = CPUBackend())
     (linear_solver === :lu || linear_solver === :mixed_lu ||
      linear_solver === :gmres || linear_solver === :mlfma) ||
         throw(ArgumentError(
             "linear_solver must be :lu, :mixed_lu, :gmres, or :mlfma, got :$linear_solver"))
-    if backend isa KABackend && linear_solver !== :gmres
+    if backend isa KABackend && linear_solver !== :gmres && linear_solver !== :mlfma
         throw(ArgumentError(
-            "KABackend currently supports `linear_solver = :gmres` only (got `:$linear_solver`); pass `linear_solver = :gmres` or `backend = CPUBackend()`"))
+            "KABackend currently supports `linear_solver = :gmres` or `:mlfma` (got `:$linear_solver`); pass `linear_solver = :gmres`/`:mlfma` or `backend = CPUBackend()`"))
     end
     is_fp32 = backend_precision(backend) === Float32
+    fp32_floor = linear_solver === :mlfma ? 5e-4 : 1e-5
     eff_tol = if gmres_tol === nothing
-        linear_solver === :mixed_lu ? 1e-12 : (is_fp32 ? 1e-5 : 1e-8)
+        linear_solver === :mixed_lu ? 1e-12 : (is_fp32 ? fp32_floor : 1e-8)
     else
         gmres_tol
     end
+    eff_digits = mlfma_digits === nothing ? (is_fp32 ? 4 : 6) : mlfma_digits
     if linear_solver === :mixed_lu || linear_solver === :gmres || linear_solver === :mlfma
         (isfinite(eff_tol) && 0.0 < eff_tol < 1.0) ||
             throw(ArgumentError("gmres_tol must satisfy 0 < gmres_tol < 1"))
-        if is_fp32 && gmres_tol !== nothing && eff_tol < 1e-5
+        if is_fp32 && gmres_tol !== nothing && eff_tol < fp32_floor
             throw(ArgumentError(
-                "gmres_tol = $eff_tol is tighter than the 1e-5 precision floor of Float32 backends (e.g. Metal); omit `gmres_tol` for automatic selection, pass `gmres_tol ≥ 1e-5`, or use a Float64 backend"))
+                "gmres_tol = $eff_tol is tighter than the $fp32_floor precision floor of Float32 backends for :$linear_solver; omit `gmres_tol` for automatic selection, pass `gmres_tol ≥ $fp32_floor`, or use a Float64 backend"))
         end
     end
     if linear_solver === :gmres || linear_solver === :mlfma
@@ -381,9 +390,13 @@ function _sie_validate_gmres_opts(linear_solver::Symbol,
     end
     if linear_solver === :mlfma
         (2 ≤ mlfma_depth ≤ 8) || throw(ArgumentError("mlfma_depth must be between 2 and 8"))
-        (3 ≤ mlfma_digits ≤ 10) || throw(ArgumentError("mlfma_digits must be between 3 and 10"))
+        (3 ≤ eff_digits ≤ 10) || throw(ArgumentError("mlfma_digits must be between 3 and 10"))
+        if is_fp32 && mlfma_digits !== nothing && eff_digits > 4
+            throw(ArgumentError(
+                "mlfma_digits = $eff_digits exceeds the stable Rokhlin Hankel truncation limit (≤ 4) on Float32 backends (e.g. Metal); omit `mlfma_digits` for automatic selection, pass `mlfma_digits ≤ 4`, or use a Float64 backend"))
+        end
     end
-    return eff_tol
+    return eff_tol, eff_digits
 end
 
 function _sie_solve_from_prep(prep::SIEPreparation, nₘₐₓ::Int;
@@ -435,15 +448,16 @@ function transition_matrix_sie(s::AbstractShape, λ::Real, nₘₐₓ::Int;
         near_factor::Float64 = 1.6, linear_solver::Symbol = :lu,
         gmres_tol::Union{Nothing, Float64} = nothing, gmres_restart::Int = 40,
         gmres_maxiter::Int = 200, block_size::Int = 16,
-        mlfma_depth::Int = 3, mlfma_digits::Int = 6,
+        mlfma_depth::Int = 3, mlfma_digits::Union{Nothing, Int} = nothing,
         backend::AbstractComputeBackend = CPUBackend(),
         dist::AbstractDistribution = SerialDistribution())
     nₘₐₓ ≥ 1 || throw(ArgumentError("nₘₐₓ must be ≥ 1"))
-    eff_tol = _sie_validate_gmres_opts(linear_solver, gmres_tol, gmres_restart,
+    eff_tol, eff_digits = _sie_validate_gmres_opts(linear_solver, gmres_tol, gmres_restart,
         gmres_maxiter, block_size, mlfma_depth, mlfma_digits, backend)
     outer_mesh, m_shell, solver_op, d_out, d_tot, k = _sie_build_and_factor(s, λ;
         subdivisions, inner_subdivisions, node_order, public_order, near_order,
-        cross_order, near_factor, linear_solver, mlfma_depth, mlfma_digits, backend)
+        cross_order, near_factor, linear_solver, mlfma_depth,
+        mlfma_digits = eff_digits, backend)
     prep = SIEPreparation(s, Float64(λ), k, outer_mesh, m_shell, solver_op, d_out, d_tot,
         radiation_order, linear_solver, eff_tol, gmres_restart, gmres_maxiter,
         block_size, backend)
@@ -464,7 +478,7 @@ function transition_matrix_sie_adaptive(s::AbstractShape, λ::Real;
         atol_g::Float64 = 1e-4, strict::Bool = false,
         linear_solver::Symbol = :lu, gmres_tol::Union{Nothing, Float64} = nothing,
         gmres_restart::Int = 40, gmres_maxiter::Int = 200, block_size::Int = 16,
-        mlfma_depth::Int = 3, mlfma_digits::Int = 6,
+        mlfma_depth::Int = 3, mlfma_digits::Union{Nothing, Int} = nothing,
         backend::AbstractComputeBackend = CPUBackend(),
         dist::AbstractDistribution = SerialDistribution())
     step ≥ 1 || throw(ArgumentError("Adaptive modal step must be ≥ 1"))
@@ -473,7 +487,7 @@ function transition_matrix_sie_adaptive(s::AbstractShape, λ::Real;
     if nₛₜₐᵣₜ > 0 && nₘₐₓ > 0 && nₛₜₐᵣₜ > nₘₐₓ
         throw(ArgumentError("nₛₜₐᵣₜ ($nₛₜₐᵣₜ) must not exceed nₘₐₓ ($nₘₐₓ)"))
     end
-    eff_tol = _sie_validate_gmres_opts(linear_solver, gmres_tol, gmres_restart,
+    eff_tol, eff_digits = _sie_validate_gmres_opts(linear_solver, gmres_tol, gmres_restart,
         gmres_maxiter, block_size, mlfma_depth, mlfma_digits, backend)
 
     k = 2π / Float64(λ)
@@ -490,7 +504,8 @@ function transition_matrix_sie_adaptive(s::AbstractShape, λ::Real;
 
     outer_mesh, m_shell, solver_op, d_out, d_tot, k = _sie_build_and_factor(s, λ;
         subdivisions, inner_subdivisions, node_order, public_order, near_order,
-        cross_order, near_factor, linear_solver, mlfma_depth, mlfma_digits, backend)
+        cross_order, near_factor, linear_solver, mlfma_depth,
+        mlfma_digits = eff_digits, backend)
 
     modes_all = Tuple{Int, Int}[]
     # Each stage stores `(sol_out_local, col_counts)` so every rank holds only 1/P of columns
