@@ -76,5 +76,10 @@ function _ka_iitm_prepare_state(backend::KABackend, T0, P_tab, T_tab, D_tab,
 end
 
 function _ka_iitm_assemble_U! end
+function _ka_iitm_set_U! end
 function _ka_iitm_riccati_step! end
 function _ka_iitm_download_T end
+
+function _ka_mobius_prepare_state end
+function _ka_mobius_step! end
+function _ka_mobius_download_T end

@@ -386,25 +386,34 @@ function transition_matrix(s::AbstractShape, λ, slv::IITM;
     rₘᵢₙ = slv.rₘᵢₙ === nothing ? rmin(s) : slv.rₘᵢₙ
     if slv.Nφ === nothing
         return transition_matrix_iitm(s, λ, slv.nₘₐₓ, slv.Nr, slv.Nϑ; rₘᵢₙ, backend, dist)
+    elseif s isa AbstractNFoldShape
+        return transition_matrix_iitm(s, λ, slv.nₘₐₓ, slv.Nr, slv.Nϑ, slv.Nφ;
+            rₘᵢₙ, backend, dist)
     else
         dist_size(dist) == 1 || throw(ArgumentError(
-            "Distributed execution (`dist_size(dist) > 1`) for IITM currently supports axisymmetric shapes only; pass `SerialDistribution()` for nfold/arbitrary IITM"))
+            "Distributed execution (`dist_size(dist) > 1`) for IITM supports axisymmetric and N-fold shapes; pass `SerialDistribution()` for general arbitrary shapes"))
         return transition_matrix_iitm(s, λ, slv.nₘₐₓ, slv.Nr, slv.Nϑ, slv.Nφ; rₘᵢₙ, backend)
     end
 end
 
-function transition_matrix(s::Union{Spheroid, Cylinder}, λ, slv::ConformalIITM)
+function transition_matrix(s::Union{Spheroid, Cylinder}, λ, slv::ConformalIITM;
+        backend::AbstractComputeBackend = CPUBackend(),
+        dist::AbstractDistribution = SerialDistribution())
     rₘᵢₙ = slv.rₘᵢₙ === nothing ? rmin(s) : slv.rₘᵢₙ
     return _transition_matrix_conformal_axisym(s, λ, slv.nₘₐₓ, slv.Nr, slv.Nϑ;
         rₘᵢₙ, radial = slv.radial, sqrt_sub = slv.sqrt_sub,
-        radial_panels = slv.radial_panels, radial_sqrt = slv.radial_sqrt)
+        radial_panels = slv.radial_panels, radial_sqrt = slv.radial_sqrt,
+        backend, dist)
 end
 
-function transition_matrix(s::Union{Prism, Bullet}, λ, slv::ConformalIITM)
+function transition_matrix(s::Union{Prism, Bullet}, λ, slv::ConformalIITM;
+        backend::AbstractComputeBackend = CPUBackend(),
+        dist::AbstractDistribution = SerialDistribution())
     rₘᵢₙ = slv.rₘᵢₙ === nothing ? rmin(s) : slv.rₘᵢₙ
     return _transition_matrix_conformal_nfold(s, λ, slv.nₘₐₓ, slv.Nr, slv.Nϑ;
         rₘᵢₙ, radial = slv.radial, sqrt_sub = slv.sqrt_sub,
-        radial_panels = slv.radial_panels, radial_sqrt = slv.radial_sqrt)
+        radial_panels = slv.radial_panels, radial_sqrt = slv.radial_sqrt,
+        backend, dist)
 end
 
 function transition_matrix(s::AbstractAxisymmetricShape{T}, λ, slv::ShMatrix) where {T}

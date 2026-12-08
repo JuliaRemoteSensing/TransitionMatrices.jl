@@ -468,24 +468,39 @@ function _conformal_assemble_U_axisym(::Type{CT}, m, nₘₐₓ, d, πₘₙ, τ
 end
 
 function _conformal_mobius_step!(Ts, degrees_list, subpanels, shell, k, Nr_panel,
-        nₘₐₓ, ::Type{T}, ::Type{CT}) where {T, CT}
+        nₘₐₓ, ::Type{T}, ::Type{CT};
+        backend::AbstractComputeBackend = CPUBackend(),
+        my_blks::Vector{Int} = collect(eachindex(Ts))) where {T, CT}
     ST = _iitm_scale_type(T)
     s_prev = ones(ST, nₘₐₓ)
     s_ratio = similar(s_prev)
 
-    # Preallocate per-block RK4 scratch buffers once across all radial steps.
-    rk_ws = [begin
-                 L = length(degs)
-                 n4 = 4L
-                 n2 = 2L
-                 (; tmp = Matrix{CT}(undef, n4, n4),
-                    K2 = Matrix{CT}(undef, n4, n4),
-                    K3 = Matrix{CT}(undef, n4, n4),
-                    K4 = Matrix{CT}(undef, n4, n4),
-                    Φ = Matrix{CT}(undef, n4, n4),
-                    num = Matrix{CT}(undef, n2, n2),
-                    den = Matrix{CT}(undef, n2, n2))
-             end for degs in degrees_list]
+    ka_states = if backend isa KABackend
+        [bi in my_blks && !isempty(degrees_list[bi]) ?
+         _ka_mobius_prepare_state(backend, Ts[bi], degrees_list[bi]) : nothing
+         for bi in eachindex(Ts)]
+    else
+        nothing
+    end
+
+    # Preallocate per-block RK4 scratch buffers once across all radial steps (owned blocks only).
+    rk_ws = if ka_states === nothing
+        [bi in my_blks && !isempty(degrees_list[bi]) ? begin
+             degs = degrees_list[bi]
+             L = length(degs)
+             n4 = 4L
+             n2 = 2L
+             (; tmp = Matrix{CT}(undef, n4, n4),
+                K2 = Matrix{CT}(undef, n4, n4),
+                K3 = Matrix{CT}(undef, n4, n4),
+                K4 = Matrix{CT}(undef, n4, n4),
+                Φ = Matrix{CT}(undef, n4, n4),
+                num = Matrix{CT}(undef, n2, n2),
+                den = Matrix{CT}(undef, n2, n2))
+         end : nothing for bi in eachindex(degrees_list)]
+    else
+        nothing
+    end
 
     r_cached = T(NaN)
     cached_shell = nothing
@@ -511,7 +526,21 @@ function _conformal_mobius_step!(Ts, degrees_list, subpanels, shell, k, Nr_panel
                 s_ratio[n] = s_prev[n] / s_mid[n]
             end
 
-            Threads.@threads for bi in eachindex(Ts)
+            if ka_states !== nothing
+                for bi in my_blks
+                    st = ka_states[bi]
+                    st === nothing && continue
+                    degs = degrees_list[bi]
+                    Ma = _iitm_mobius_Mblock(CT, k, Ua[bi], Jda, Hda, s_mid, degs, Ja)
+                    Mm = _iitm_mobius_Mblock(CT, k, Um[bi], Jdm, Hdm, s_mid, degs, Jm)
+                    Mb = _iitm_mobius_Mblock(CT, k, Ub[bi], Jdb, Hdb, s_mid, degs, Jb)
+                    _ka_mobius_step!(st, Ma, Mm, Mb, s_ratio, h)
+                end
+                copyto!(s_prev, s_mid)
+                continue
+            end
+
+            Threads.@threads for bi in my_blks
                 degs = degrees_list[bi]
                 L = length(degs)
                 L == 0 && continue
@@ -567,9 +596,18 @@ function _conformal_mobius_step!(Ts, degrees_list, subpanels, shell, k, Nr_panel
         end
     end
 
-    for (𝐓, degs) in zip(Ts, degrees_list)
+    if ka_states !== nothing
+        for bi in my_blks
+            st = ka_states[bi]
+            st === nothing && continue
+            Ts[bi] = _ka_mobius_download_T(st, CT)
+        end
+    end
+
+    for bi in my_blks
+        degs = degrees_list[bi]
         isempty(degs) && continue
-        _iitm_rescale_block!(𝐓, s_prev, degs)
+        _iitm_rescale_block!(Ts[bi], s_prev, degs)
     end
     return Ts
 end
@@ -632,7 +670,13 @@ end
 function _transition_matrix_conformal_axisym(s::Union{Spheroid{T, CT}, Cylinder{T, CT}},
         λ, nₘₐₓ, Nr, Nϑ;
         rₘᵢₙ = rmin(s), radial::Symbol = :mobius, sqrt_sub::Bool = true,
-        radial_panels::Bool = true, radial_sqrt::Bool = false) where {T, CT}
+        radial_panels::Bool = true, radial_sqrt::Bool = false,
+        backend::AbstractComputeBackend = CPUBackend(),
+        dist::AbstractDistribution = SerialDistribution()) where {T, CT}
+    _check_dist_eltype(CT, dist)
+    if backend isa KABackend && !(T === Float64 || T === Float32)
+        throw(ArgumentError("KABackend ConformalIITM requires Float32 or Float64 geometry precision, got $T"))
+    end
     k = 2 * T(π) / λ
     rₘₐₓ = rmax(s)
     rₘᵢₙ = T(rₘᵢₙ)
@@ -663,6 +707,9 @@ function _transition_matrix_conformal_axisym(s::Union{Spheroid{T, CT}, Cylinder{
     m² = s.m^2
     sympl = has_symmetric_plane(s)
 
+    my_blks = dist_cyclic_indices(1:(nₘₐₓ + 1), dist)
+    my_blk_set = dist_size(dist) > 1 ? Set(my_blks) : nothing
+
     function shell(r)
         kr = k * r
         𝐉ᵈ, 𝐇ᵈ = _conformal_bessel_blocks(T, nₘₐₓ, kr, a½)
@@ -670,8 +717,9 @@ function _transition_matrix_conformal_axisym(s::Union{Spheroid{T, CT}, Cylinder{
                _cylinder_theta_nodes(s, r, Nϑ)
         d, πₘₙ, τ = _conformal_angular_tables_nonneg(T, nₘₐₓ, ϑ)
         Uvec = Vector{Matrix{CT}}(undef, nₘₐₓ + 1)
-        Threads.@threads for m in 0:nₘₐₓ
-            Uvec[m + 1] = _conformal_assemble_U_axisym(CT, m, nₘₐₓ, d, πₘₙ, τ, w,
+        Threads.@threads for bi in my_blks
+            m = bi - 1
+            Uvec[bi] = _conformal_assemble_U_axisym(CT, m, nₘₐₓ, d, πₘₙ, τ, w,
                 length(ϑ), m², kr, a½, A, sympl)
         end
         return Uvec, 𝐉ᵈ, 𝐇ᵈ
@@ -683,13 +731,24 @@ function _transition_matrix_conformal_axisym(s::Union{Spheroid{T, CT}, Cylinder{
     if radial === :mobius
         rₘᵢₙ > zero(T) ||
             throw(ArgumentError("`rₘᵢₙ` must be strictly positive when `radial = :mobius`; use `radial = :riccati` for `rₘᵢₙ = 0`."))
-        _conformal_mobius_step!(Ts, degrees_list, subpanels, shell, k, Nr, nₘₐₓ, T, CT)
+        _conformal_mobius_step!(Ts, degrees_list, subpanels, shell, k, Nr, nₘₐₓ, T, CT;
+            backend, my_blks)
     elseif radial === :riccati
         xr, wr = _gauss_nodes_from_panels(T, subpanels, Nr)
         ST = _iitm_scale_type(T)
         s_prev = ones(ST, nₘₐₓ)
         s_curr = similar(s_prev)
         s_ratio = similar(s_prev)
+        ka_states = if backend isa KABackend
+            [bi in my_blks ? begin
+                 degs = degrees_list[bi]
+                 L = length(degs)
+                 _ka_iitm_prepare_state(backend, Ts[bi], zeros(T, 1, L), zeros(T, 1, L),
+                     zeros(T, 1, L), degs, fill(bi - 1, L), sympl, nₘₐₓ)
+             end : nothing for bi in 1:(nₘₐₓ + 1)]
+        else
+            nothing
+        end
         for (r, wri) in zip(xr, wr)
             Uvec, 𝐉ᵈ, 𝐇ᵈ = shell(r)
             𝐆ᵈ = _iitm_G_blocks(𝐉ᵈ, 𝐇ᵈ, k)
@@ -698,17 +757,35 @@ function _transition_matrix_conformal_axisym(s::Union{Spheroid{T, CT}, Cylinder{
                 s_curr[n] = sn
                 s_ratio[n] = s_prev[n] / sn
             end
-            Threads.@threads for m in 0:nₘₐₓ
-                Ts[m + 1] = _iitm_riccati_step(CT, Ts[m + 1], Uvec[m + 1], 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ,
-                    s_curr, s_ratio, degrees_list[m + 1], wri, k)
+            if ka_states !== nothing
+                for bi in my_blks
+                    st = ka_states[bi]
+                    _ka_iitm_set_U!(st, Uvec[bi])
+                    _ka_iitm_riccati_step!(st, 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ, s_curr, s_ratio, wri, k)
+                end
+                copyto!(s_prev, s_curr)
+                continue
+            end
+            Threads.@threads for bi in my_blks
+                Ts[bi] = _iitm_riccati_step(CT, Ts[bi], Uvec[bi], 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ,
+                    s_curr, s_ratio, degrees_list[bi], wri, k)
             end
             copyto!(s_prev, s_curr)
         end
-        for m in 0:nₘₐₓ
-            _iitm_rescale_axisym!(Ts[m + 1], s_prev, max(1, m))
+        if ka_states !== nothing
+            for bi in my_blks
+                Ts[bi] = _ka_iitm_download_T(ka_states[bi], CT)
+            end
+        end
+        for bi in my_blks
+            _iitm_rescale_axisym!(Ts[bi], s_prev, max(1, bi - 1))
         end
     else
         throw(ArgumentError("`radial` must be :mobius or :riccati, got :$radial"))
+    end
+
+    if my_blk_set !== nothing
+        dist_allreduce_blocks!(Ts, my_blk_set, collect(1:(nₘₐₓ + 1)), dist)
     end
 
     _iitm_repack_axisym!(Ts, nₘₐₓ)
@@ -718,7 +795,13 @@ end
 function _transition_matrix_conformal_nfold(s::Union{Prism{N, T, CT}, Bullet{N, T, CT}},
         λ, nₘₐₓ, Nr, Nϑ;
         rₘᵢₙ = rmin(s), radial::Symbol = :mobius, sqrt_sub::Bool = true,
-        radial_panels::Bool = true, radial_sqrt::Bool = false) where {N, T, CT}
+        radial_panels::Bool = true, radial_sqrt::Bool = false,
+        backend::AbstractComputeBackend = CPUBackend(),
+        dist::AbstractDistribution = SerialDistribution()) where {N, T, CT}
+    _check_dist_eltype(CT, dist)
+    if backend isa KABackend && !(T === Float64 || T === Float32)
+        throw(ArgumentError("KABackend ConformalIITM requires Float32 or Float64 geometry precision, got $T"))
+    end
     k = 2 * T(π) / λ
     rₘₐₓ = rmax(s)
     rₘᵢₙ = T(rₘᵢₙ)
@@ -742,6 +825,8 @@ function _transition_matrix_conformal_nfold(s::Union{Prism{N, T, CT}, Bullet{N, 
     A = [√(T(2n + 1) / (2n * (n + 1))) for n in 1:nₘₐₓ]
     m² = s.m^2
     sympl = has_symmetric_plane(s)
+    my_blks = dist_cyclic_indices(1:length(its), dist)
+    my_blk_set = dist_size(dist) > 1 ? Set(my_blks) : nothing
 
     function shell(r)
         kr = k * r
@@ -756,7 +841,8 @@ function _transition_matrix_conformal_nfold(s::Union{Prism{N, T, CT}, Bullet{N, 
             _arc_coeffs!(coeff_ε, coeff_εinv, s, m², nₘₐₓ, i, r * sin(ϑ[i]), r * x[i])
         end
         Uvec = Vector{Matrix{CT}}(undef, length(its))
-        for (bi, it) in enumerate(its)
+        for bi in my_blks
+            it = its[bi]
             L = length(it)
             𝐔 = zeros(CT, 3L, 3L)
             _conformal_assemble_U_nfold!(𝐔, it, d, πₘₙ, τ, w, nϑ, coeff_ε, coeff_εinv,
@@ -783,7 +869,8 @@ function _transition_matrix_conformal_nfold(s::Union{Prism{N, T, CT}, Bullet{N, 
                 push!(subpanels, (lo, hi, identity, _ -> one(T)))
             end
         end
-        _conformal_mobius_step!(Ts, degrees_list, subpanels, shell, k, Nr, nₘₐₓ, T, CT)
+        _conformal_mobius_step!(Ts, degrees_list, subpanels, shell, k, Nr, nₘₐₓ, T, CT;
+            backend, my_blks)
     elseif radial === :riccati
         if radial_panels
             xr, wr = _conformal_radial_nodes(s, rₘᵢₙ, rₘₐₓ, Nr; radial_sqrt = radial_sqrt)
@@ -796,6 +883,17 @@ function _transition_matrix_conformal_nfold(s::Union{Prism{N, T, CT}, Bullet{N, 
         s_prev = ones(ST, nₘₐₓ)
         s_curr = similar(s_prev)
         s_ratio = similar(s_prev)
+        ka_states = if backend isa KABackend
+            [bi in my_blks && !isempty(degrees_list[bi]) ? begin
+                 degs = degrees_list[bi]
+                 ords = [m for (_, (_, m)) in its[bi]]
+                 L = length(degs)
+                 _ka_iitm_prepare_state(backend, Ts[bi], zeros(T, 1, L), zeros(T, 1, L),
+                     zeros(T, 1, L), degs, ords, sympl, nₘₐₓ)
+             end : nothing for bi in eachindex(Ts)]
+        else
+            nothing
+        end
         for (r, wri) in zip(xr, wr)
             Uvec, 𝐉ᵈ, 𝐇ᵈ = shell(r)
             𝐆ᵈ = _iitm_G_blocks(𝐉ᵈ, 𝐇ᵈ, k)
@@ -804,19 +902,42 @@ function _transition_matrix_conformal_nfold(s::Union{Prism{N, T, CT}, Bullet{N, 
                 s_curr[n] = sn
                 s_ratio[n] = s_prev[n] / sn
             end
-            for (bi, (𝐓, degs)) in enumerate(zip(Ts, degrees_list))
+            if ka_states !== nothing
+                for bi in my_blks
+                    st = ka_states[bi]
+                    st === nothing && continue
+                    _ka_iitm_set_U!(st, Uvec[bi])
+                    _ka_iitm_riccati_step!(st, 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ, s_curr, s_ratio, wri, k)
+                end
+                copyto!(s_prev, s_curr)
+                continue
+            end
+            for bi in my_blks
+                degs = degrees_list[bi]
                 isempty(degs) && continue
-                𝐓 .= _iitm_riccati_step(CT, 𝐓, Uvec[bi], 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ,
+                Ts[bi] .= _iitm_riccati_step(CT, Ts[bi], Uvec[bi], 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ,
                     s_curr, s_ratio, degs, wri, k)
             end
             copyto!(s_prev, s_curr)
         end
-        for (𝐓, degs) in zip(Ts, degrees_list)
+        if ka_states !== nothing
+            for bi in my_blks
+                st = ka_states[bi]
+                st === nothing && continue
+                Ts[bi] = _ka_iitm_download_T(st, CT)
+            end
+        end
+        for bi in my_blks
+            degs = degrees_list[bi]
             isempty(degs) && continue
-            _iitm_rescale_block!(𝐓, s_prev, degs)
+            _iitm_rescale_block!(Ts[bi], s_prev, degs)
         end
     else
         throw(ArgumentError("`radial` must be :mobius or :riccati, got :$radial"))
+    end
+
+    if my_blk_set !== nothing
+        dist_allreduce_blocks!(Ts, my_blk_set, collect(eachindex(Ts)), dist)
     end
 
     return _iitm_gather_general(Ts, its, nₘₐₓ, CT)
@@ -940,4 +1061,48 @@ end
     @test all(isfinite, Jd[45] ./ s45)
     @test all(isfinite, Hd[45] .* s45)
     @test TransitionMatrices._iitm_order_scale(Float32, zeros(Float32, 3, 2), zeros(Float32, 3, 2)) == 1.0f0
+end
+
+@testitem "ConformalIITM KernelAbstractions backend (:mobius & :riccati, Float64 & Float32)" begin
+    using KernelAbstractions
+    using DoubleFloats: Double64
+    using TransitionMatrices: Spheroid, Prism, ConformalIITM, gpu_backend, transition_matrix
+
+    λ = 2π
+    bk64 = gpu_backend(KernelAbstractions.CPU())
+    bk32 = gpu_backend(KernelAbstractions.CPU(); precision = Float32)
+
+    sph = Spheroid(1.0, 1.5, 1.311 + 0.01im)
+    pr = Prism(6, 1.0, 1.5, 1.4 + 0.01im)
+
+    for radial in (:mobius, :riccati)
+        slv = ConformalIITM(4, 6, 12; radial)
+        T_s_cpu = transition_matrix(sph, λ, slv)
+        T_s_64 = transition_matrix(sph, λ, slv; backend = bk64)
+        T_s_32 = transition_matrix(sph, λ, slv; backend = bk32)
+        @test maximum(maximum(abs, a .- b) for (a, b) in zip(T_s_64.𝐓, T_s_cpu.𝐓)) < 1e-13
+        @test maximum(maximum(abs, a .- b) for (a, b) in zip(T_s_32.𝐓, T_s_cpu.𝐓)) /
+              maximum(maximum(abs, b) for b in T_s_cpu.𝐓) < 2e-5
+
+        slv_p = ConformalIITM(4, 4, 10; radial)
+        T_p_cpu = transition_matrix(pr, λ, slv_p)
+        T_p_64 = transition_matrix(pr, λ, slv_p; backend = bk64)
+        T_p_32 = transition_matrix(pr, λ, slv_p; backend = bk32)
+        @test maximum(abs, T_p_64.container .- T_p_cpu.container) /
+              maximum(abs, T_p_cpu.container) < 1e-13
+        @test maximum(abs, T_p_32.container .- T_p_cpu.container) /
+              maximum(abs, T_p_cpu.container) < 2e-5
+    end
+
+    # Sequential rescaling prevents si*sj overflow -> 0*Inf = NaN in Float32
+    sph_small = Spheroid(0.1, 0.15, 1.31 + 0.01im)
+    T_sm_32 = transition_matrix(sph_small, λ, ConformalIITM(12, 12, 8); backend = bk32)
+    @test all(B -> all(isfinite, B), T_sm_32.𝐓)
+
+    sph_d64 = Spheroid(Double64(1.0), Double64(1.5), complex(Double64(1.311)))
+    pr_d64 = Prism(6, Double64(1.0), Double64(1.5), complex(Double64(1.4)))
+    @test_throws ArgumentError transition_matrix(sph_d64, Double64(λ), ConformalIITM(3, 4, 8);
+        backend = bk64)
+    @test_throws ArgumentError transition_matrix(pr_d64, Double64(λ), ConformalIITM(3, 4, 8);
+        backend = bk64)
 end
