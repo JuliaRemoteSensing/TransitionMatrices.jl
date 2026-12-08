@@ -280,6 +280,31 @@ function _solver_computation_spec(slv::ShMatrix, ::AbstractTransitionMatrix)
     return (; method = "ShMatrix, Sh-Matrix Extended Boundary Condition Method", params)
 end
 
+function _solver_computation_spec(slv::SurfaceIntegral, ::AbstractTransitionMatrix)
+    params = Pair{String, Any}[
+        "nmax" => Int64(slv.nₘₐₓ),
+        "subdivisions" => Int64(slv.subdivisions),
+        "node_order" => Int64(slv.node_order),
+        "public_order" => Int64(slv.public_order),
+        "near_order" => Int64(slv.near_order),
+        "radiation_order" => Int64(slv.radiation_order)
+    ]
+    return (; method = "SIE, Normalized Müller Surface Integral Equation", params)
+end
+
+function _solver_computation_spec(slv::AdaptiveSurfaceIntegral, 𝐓::AbstractTransitionMatrix)
+    params = Pair{String, Any}[
+        "nmax" => Int64(order(𝐓)),
+        "subdivisions" => Int64(slv.subdivisions),
+        "node_order" => Int64(slv.node_order),
+        "public_order" => Int64(slv.public_order),
+        "near_order" => Int64(slv.near_order),
+        "radiation_order" => Int64(slv.radiation_order)
+    ]
+    slv.nₘₐₓ > 0 && push!(params, "requested_nmax" => Int64(slv.nₘₐₓ))
+    return (; method = "SIE, Adaptive Normalized Müller Surface Integral Equation", params)
+end
+
 function _solver_computation_spec(slv::Iterative{EBCM}, 𝐓::AbstractTransitionMatrix)
     return (;
         method = slv.opts.stable ?

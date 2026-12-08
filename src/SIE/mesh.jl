@@ -8,13 +8,14 @@
 # (GaussianRandomSphere already defines radial_value_and_gradient in shapes/gaussian_sphere.jl).
 
 function radial_value_and_gradient(s::Spheroid{T}, û) where {T}
-    u = SVector{3, T}(û[1], û[2], û[3])
+    TF = float(promote_type(T, eltype(û)))
+    u = SVector{3, TF}(TF(û[1]), TF(û[2]), TF(û[3]))
     un = hypot(u[1], u[2], u[3])
-    un > zero(T) || throw(ArgumentError("Direction vector must be non-zero"))
+    un > zero(TF) || throw(ArgumentError("Direction vector must be non-zero"))
     u = u / un
-    ia2 = inv(s.a^2)
-    ic2 = inv(s.c^2)
-    w = SVector{3, T}(u[1] * ia2, u[2] * ia2, u[3] * ic2)
+    ia2 = inv(TF(s.a)^2)
+    ic2 = inv(TF(s.c)^2)
+    w = SVector{3, TF}(u[1] * ia2, u[2] * ia2, u[3] * ic2)
     inv_r2 = u[1] * w[1] + u[2] * w[2] + u[3] * w[3]
     r = inv(sqrt(inv_r2))
     r3 = r^3
@@ -25,24 +26,27 @@ end
 radial_value(s::Spheroid, û) = first(radial_value_and_gradient(s, û))
 
 function radial_value_and_gradient(s::Chebyshev{T}, û) where {T}
-    u = SVector{3, T}(û[1], û[2], û[3])
+    TF = float(promote_type(T, eltype(û)))
+    u = SVector{3, TF}(TF(û[1]), TF(û[2]), TF(û[3]))
     un = hypot(u[1], u[2], u[3])
-    un > zero(T) || throw(ArgumentError("Direction vector must be non-zero"))
+    un > zero(TF) || throw(ArgumentError("Direction vector must be non-zero"))
     u = u / un
     # r(ϑ) = r₀ (1 + ε cos(n ϑ)) = r₀ (1 + ε Tₙ(u_z))
-    ϑ = acos(clamp(u[3], -one(T), one(T)))
+    ϑ = acos(clamp(u[3], -one(TF), one(TF)))
     n = s.n
-    r = s.r₀ * (one(T) + s.ε * cos(n * ϑ))
+    r₀ = TF(s.r₀)
+    ε = TF(s.ε)
+    r = r₀ * (one(TF) + ε * cos(n * ϑ))
     # dr/d(cos ϑ) = r₀ ε * n sin(n ϑ) / sin(ϑ)
     sϑ = sin(ϑ)
-    dT = if sϑ < sqrt(eps(T))
-        u[3] ≥ zero(T) ? T(n * n) : (isodd(n) ? T(n * n) : -T(n * n))
+    dT = if sϑ < sqrt(eps(TF))
+        u[3] ≥ zero(TF) ? TF(n * n) : (isodd(n) ? TF(n * n) : -TF(n * n))
     else
         n * sin(n * ϑ) / sϑ
     end
-    dr_duz = s.r₀ * s.ε * dT
+    dr_duz = r₀ * ε * dT
     # Tangential gradient of u_z on the unit sphere is e_z - u_z û
-    g = dr_duz * SVector{3, T}(-u[3] * u[1], -u[3] * u[2], one(T) - u[3] * u[3])
+    g = dr_duz * SVector{3, TF}(-u[3] * u[1], -u[3] * u[2], one(TF) - u[3] * u[3])
     return r, g
 end
 

@@ -212,6 +212,26 @@ function _sie_pack_tmatrix(T_dense::Matrix{ComplexF64}, modes::Vector{Tuple{Int,
     return TransitionMatrix{ComplexF64, nₘₐₓ, typeof(𝐓′)}(𝐓′)
 end
 
+# Verify that every sample point on the inner surface lies strictly inside the
+# outer surface so the two-interface normalized Müller formulation is valid.
+function _sie_check_strict_nesting(outer::AbstractShape, inner_mesh::_SIEMesh,
+        cross_order::Int)
+    outer_scale = Float64(rmax(outer))
+    tol = 1e-6 * outer_scale
+    inner_pub = _sie_public_rule(inner_mesh, cross_order)
+    for pts in (inner_mesh.positions, inner_pub.positions)
+        for pt in pts
+            r_pt = _sie_norm3(pt)
+            r_pt == 0.0 && continue
+            r_out = Float64(radial_value(outer, pt / r_pt))
+            if r_pt ≥ r_out - tol
+                throw(ArgumentError(
+                    "CoreShellShape interfaces must be strictly nested (non-touching) for two-interface SurfaceIntegral"))
+            end
+        end
+    end
+end
+
 # Assemble and factorize the normalized Müller system once for either a
 # single-interface smooth shape or a two-interface CoreShellShape.
 function _sie_build_and_factor(s::AbstractShape, λ::Real;
@@ -225,6 +245,7 @@ function _sie_build_and_factor(s::AbstractShape, λ::Real;
             Float64(s.center[3]))
         inner_mesh = _sie_build_mesh(s.inner, inner_subdivisions, node_order;
             center_offset = c_off)
+        _sie_check_strict_nesting(s.outer, inner_mesh, cross_order)
         m_shell = ComplexF64(s.outer.m)
         m_core = ComplexF64(s.inner.m)
         A_out = _sie_assemble_self_block(outer_mesh, k, one(ComplexF64), m_shell;
@@ -258,6 +279,7 @@ function transition_matrix_sie(s::AbstractShape, λ::Real, nₘₐₓ::Int;
         node_order::Int = 5, public_order::Int = 8, near_order::Int = 10,
         cross_order::Int = 10, radiation_order::Int = max(public_order, 10),
         near_factor::Float64 = 1.6)
+    nₘₐₓ ≥ 1 || throw(ArgumentError("nₘₐₓ must be ≥ 1"))
     outer_mesh, m_shell, F_lu, d_out, d_tot, k = _sie_build_and_factor(s, λ;
         subdivisions, inner_subdivisions, node_order, public_order, near_order,
         cross_order, near_factor)
@@ -280,13 +302,29 @@ function transition_matrix_sie_adaptive(s::AbstractShape, λ::Real;
         cross_order::Int = 10, radiation_order::Int = max(public_order, 10),
         near_factor::Float64 = 1.6,
         rtol_Csca::Float64 = 1e-4, rtol_Cext::Float64 = 1e-4,
-        atol_g::Float64 = 1e-4)
+        atol_g::Float64 = 1e-4, strict::Bool = false)
+    step ≥ 1 || throw(ArgumentError("Adaptive modal step must be ≥ 1"))
+    nₛₜₐᵣₜ ≥ 0 || throw(ArgumentError("nₛₜₐᵣₜ must be ≥ 0 (0 = auto)"))
+    nₘₐₓ ≥ 0 || throw(ArgumentError("nₘₐₓ must be ≥ 0 (0 = auto)"))
+    if nₛₜₐᵣₜ > 0 && nₘₐₓ > 0 && nₛₜₐᵣₜ > nₘₐₓ
+        throw(ArgumentError("nₛₜₐᵣₜ ($nₛₜₐᵣₜ) must not exceed nₘₐₓ ($nₘₐₓ)"))
+    end
+
+    k = 2π / Float64(λ)
+    kr = k * Float64(rmax(s))
+    n_lo_auto = max(4, ceil(Int, kr + 2.0 * cbrt(kr) + 1))
+    n_lo = if nₛₜₐᵣₜ > 0
+        nₛₜₐᵣₜ
+    elseif nₘₐₓ > 0
+        min(n_lo_auto, nₘₐₓ)
+    else
+        n_lo_auto
+    end
+    n_hi = nₘₐₓ > 0 ? nₘₐₓ : max(n_lo + 4 * step, ceil(Int, kr + 4.5 * cbrt(kr) + 4))
+
     outer_mesh, m_shell, F_lu, d_out, d_tot, k = _sie_build_and_factor(s, λ;
         subdivisions, inner_subdivisions, node_order, public_order, near_order,
         cross_order, near_factor)
-    kr = k * Float64(rmax(s))
-    n_lo = nₛₜₐᵣₜ > 0 ? nₛₜₐᵣₜ : max(4, ceil(Int, kr + 2.0 * cbrt(kr) + 1))
-    n_hi = nₘₐₓ > 0 ? max(n_lo, nₘₐₓ) : max(n_lo + 4 * step, ceil(Int, kr + 4.5 * cbrt(kr) + 4))
 
     modes_all = Tuple{Int, Int}[]
     sol_chunks = Matrix{ComplexF64}[]
@@ -296,6 +334,7 @@ function transition_matrix_sie_adaptive(s::AbstractShape, λ::Real;
     prev_g = NaN
     cur_n = 0
     𝐓_cur = nothing
+    converged = false
 
     order_seq = collect(n_lo:step:n_hi)
     last(order_seq) == n_hi || push!(order_seq, n_hi)
@@ -344,10 +383,16 @@ function transition_matrix_sie_adaptive(s::AbstractShape, λ::Real;
             dCext = abs(Cext - prev_Cext) / max(abs(Cext), eps(Float64))
             dg = abs(g_val - prev_g)
             if dCsca ≤ rtol_Csca && dCext ≤ rtol_Cext && dg ≤ atol_g
+                converged = true
                 break
             end
         end
         prev_Csca, prev_Cext, prev_g = Csca, Cext, g_val
+    end
+
+    if !converged
+        msg = "AdaptiveSurfaceIntegral reached nₘₐₓ = $cur_n without verifying convergence tolerances"
+        strict ? error(msg) : @warn msg
     end
 
     return 𝐓_cur

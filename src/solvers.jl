@@ -145,13 +145,19 @@ end
                             node_order = 5, public_order = 8, near_order = 10,
                             cross_order = 10, radiation_order = max(public_order, 10),
                             near_factor = 1.6,
-                            rtol_Csca = 1e-4, rtol_Cext = 1e-4, atol_g = 1e-4)
+                            rtol_Csca = 1e-4, rtol_Cext = 1e-4, atol_g = 1e-4,
+                            strict = false)
 
 Adaptive modal-order high-order normalized Müller SIE T-matrix solver.
 Factorizes the surface operator once and incrementally extends the modal order
 `nₛₜₐᵣₜ, nₛₜₐᵣₜ + step, …, nₘₐₓ`, reusing all previously solved surface response
 columns and lower-order `𝐓` blocks until `Csca`, `Cext`, and `g` converge
 within `(rtol_Csca, rtol_Cext, atol_g)`.
+
+If the modal order budget `nₘₐₓ` is exhausted without verifying convergence
+(including single-stage `nₛₜₐᵣₜ == nₘₐₓ`), emits a warning and returns the
+highest-order T-matrix when `strict = false`, or throws an error when
+`strict = true`.
 """
 struct AdaptiveSurfaceIntegral <: AbstractSolver
     nₛₜₐᵣₜ::Int
@@ -168,6 +174,7 @@ struct AdaptiveSurfaceIntegral <: AbstractSolver
     rtol_Csca::Float64
     rtol_Cext::Float64
     atol_g::Float64
+    strict::Bool
 end
 
 function AdaptiveSurfaceIntegral(;
@@ -184,12 +191,13 @@ function AdaptiveSurfaceIntegral(;
         near_factor::Real = 1.6,
         rtol_Csca::Real = 1e-4,
         rtol_Cext::Real = 1e-4,
-        atol_g::Real = 1e-4)
+        atol_g::Real = 1e-4,
+        strict::Bool = false)
     return AdaptiveSurfaceIntegral(Int(nₛₜₐᵣₜ), Int(nₘₐₓ), Int(step),
         Int(subdivisions), Int(inner_subdivisions), Int(node_order),
         Int(public_order), Int(near_order), Int(cross_order),
         Int(radiation_order), Float64(near_factor), Float64(rtol_Csca),
-        Float64(rtol_Cext), Float64(atol_g))
+        Float64(rtol_Cext), Float64(atol_g), strict)
 end
 
 """
@@ -241,7 +249,8 @@ function transition_matrix(s::AbstractShape, λ, slv::AdaptiveSurfaceIntegral)
         near_factor = slv.near_factor,
         rtol_Csca = slv.rtol_Csca,
         rtol_Cext = slv.rtol_Cext,
-        atol_g = slv.atol_g)
+        atol_g = slv.atol_g,
+        strict = slv.strict)
 end
 
 function transition_matrix(s::AbstractAxisymmetricShape, λ, slv::EBCM)

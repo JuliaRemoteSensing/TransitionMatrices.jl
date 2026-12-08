@@ -495,12 +495,14 @@ function expansion_coefficients(𝐓::AbstractTransitionMatrix{CT, N}, λ;
 
     tid_offset = VERSION >= v"1.11" ? Threads.nthreads(:interactive) : 0
     nthreads = Threads.nthreads()
-    wig_table_init(4N, 3)
-    @sync for i in 1:nthreads
-        StableTasks.@spawnat i + tid_offset wig_thread_temp_init(4N)
-    end
 
-    try
+    return lock(_WIGXJPF_LOCK) do
+        wig_table_init(4N, 3)
+        @sync for i in 1:nthreads
+            StableTasks.@spawnat i + tid_offset wig_thread_temp_init(4N)
+        end
+
+        try
         @debug "Calculating B and D (streaming)..."
         worker_bytes = sizeof(ComplexF64) *
                        ((4N + 1) * N * (2N + 1) * 4 + N * N * (2N + 1) * 8 +
@@ -697,11 +699,12 @@ function expansion_coefficients(𝐓::AbstractTransitionMatrix{CT, N}, λ;
         else
             return α₁, α₂, α₃, α₄, β₁, β₂
         end
-    finally
-        @sync for i in 1:nthreads
-            StableTasks.@spawnat i + tid_offset wig_temp_free()
+        finally
+            @sync for i in 1:nthreads
+                StableTasks.@spawnat i + tid_offset wig_temp_free()
+            end
+            wig_table_free()
         end
-        wig_table_free()
     end
 end
 

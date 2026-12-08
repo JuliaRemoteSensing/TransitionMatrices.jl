@@ -41,6 +41,7 @@ end
 
 # Dual-medium normalized Müller radial factors for an interface separating
 # `m_out` (outside) and `m_in` (inside) at distance `r > 0` and vacuum wavenumber `k`.
+# Written directly in terms of Δm = other - anchor so zero-index media remain finite.
 @inline function _sie_regional_radial_factors(r::Float64, k::Float64,
         m_out::ComplexF64, m_in::ComplexF64)
     if imag(m_out) ≤ imag(m_in)
@@ -48,23 +49,23 @@ end
     else
         anchor, other, sgn = m_in, m_out, -1.0
     end
-    contrast = (other - anchor) / anchor
+    Δm = other - anchor
     phase = k * anchor * r
-    arg = im * contrast * phase
+    arg = im * (k * Δm * r)
     m0, m1, m2 = _sie_exp_moments(arg)
     e_phase = exp(im * phase)
-    first_scaled = -sgn * contrast * (m0 + contrast * m1)
-    second_scaled = sgn * contrast * (m0 + contrast * m1 -
-                    im * phase * (m0 + 2.0 * contrast * m1 + contrast^2 * m2))
+    a_first = Δm * (anchor * m0 + Δm * m1)
+    first_term = -sgn * a_first
+    second_term = sgn * (a_first - im * k * r * Δm *
+                  (anchor * anchor * m0 + 2.0 * anchor * Δm * m1 + Δm * Δm * m2))
     ε_delta = (m_in - m_out) * (m_in + m_out)
     inv_4π = inv(4.0 * π)
-    ka = k * anchor
-    grad_diff = e_phase * first_scaled * (ka * ka * inv_4π)
+    grad_diff = e_phase * first_term * (k * k * inv_4π)
     grad_weighted = ε_delta * e_phase * (im * phase - 1.0) * (inv_4π / (r * r)) +
                     other * other * grad_diff
     q_id = e_phase * (ε_delta + other * other * sgn * _sie_complex_expm1(arg) +
-                      anchor * anchor * first_scaled) * (inv_4π / r)
-    q_rad = e_phase * (anchor * anchor * second_scaled) * (inv_4π / r)
+                      first_term) * (inv_4π / r)
+    q_rad = e_phase * second_term * (inv_4π / r)
     return grad_weighted, grad_diff, q_id, q_rad
 end
 

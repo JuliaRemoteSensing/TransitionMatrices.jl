@@ -7,6 +7,8 @@
 function _sie_assemble_self_block(mesh::_SIEMesh, k::Float64,
         m_out::ComplexF64, m_in::ComplexF64;
         public_order::Int = 8, near_order::Int = 10, near_factor::Float64 = 1.6)
+    near_order ≥ 1 || throw(ArgumentError("near_order must be ≥ 1"))
+    near_factor ≥ 1.0 || throw(ArgumentError("near_factor must be ≥ 1.0"))
     n_nodes = length(mesh.positions)
     n_patches = length(mesh.patches)
     p = mesh.order

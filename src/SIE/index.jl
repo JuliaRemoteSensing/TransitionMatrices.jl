@@ -91,3 +91,74 @@ include("modal.jl")
     @test isapprox(extinction_cross_section(𝐓_csgrs_sie, λ),
         extinction_cross_section(𝐓_csgrs_iitm, λ); rtol = 2e-2)
 end
+
+@testitem "SIE input validation, edge cases, and HDF5 solver metadata" begin
+    using HDF5
+    using TransitionMatrices: Spheroid, CoreShellShape, SurfaceIntegral,
+                              AdaptiveSurfaceIntegral, transition_matrix,
+                              export_tmatrix, load_tmatrix, order,
+                              _sie_regional_radial_factors
+
+    λ = 2π
+    sph = Spheroid(1.0, 1.0, 1.5 + 0.02im)
+
+    # 1. Integer-axis Spheroid works without InexactError
+    sph_int = Spheroid(1, 1, 1.5 + 0.02im)
+    𝐓_int = transition_matrix(sph_int, λ, SurfaceIntegral(2; subdivisions = 1,
+        node_order = 3, public_order = 4, near_order = 4, radiation_order = 4))
+    @test order(𝐓_int) == 2
+
+    # 2. Zero-index anchor in regional Müller kernel stays finite
+    gw, gd, qid, qrad = _sie_regional_radial_factors(0.5, 1.0, 1.311 + 0.02im, 0.0 + 0.0im)
+    @test all(isfinite, (gw, gd, qid, qrad))
+
+    # 3. Invalid orders, steps, near_order, and intersecting CoreShellShape throw ArgumentError
+    @test_throws ArgumentError transition_matrix(sph, λ, SurfaceIntegral(0))
+    @test_throws ArgumentError transition_matrix(sph, λ, SurfaceIntegral(2; near_order = 0))
+    @test_throws ArgumentError transition_matrix(sph, λ,
+        AdaptiveSurfaceIntegral(; nₛₜₐᵣₜ = 6, nₘₐₓ = 4))
+    @test_throws ArgumentError transition_matrix(sph, λ,
+        AdaptiveSurfaceIntegral(; nₛₜₐᵣₜ = 2, nₘₐₓ = 4, step = 0))
+    @test_throws ArgumentError transition_matrix(sph, λ,
+        AdaptiveSurfaceIntegral(; nₛₜₐᵣₜ = 2, nₘₐₓ = 4, step = -1))
+    cs_bad = CoreShellShape(Spheroid(0.8, 1.2, 1.311 + 0.0im), 0.9, 1.6 + 0.02im)
+    @test_throws ArgumentError transition_matrix(cs_bad, λ,
+        SurfaceIntegral(2; subdivisions = 1, node_order = 3, public_order = 4,
+            near_order = 4, cross_order = 4, radiation_order = 4))
+
+    # 4. Adaptive explicit cap honored & strict = true throws when budget exhausted
+    @test_throws ErrorException transition_matrix(sph, λ,
+        AdaptiveSurfaceIntegral(; nₛₜₐᵣₜ = 2, nₘₐₓ = 2, subdivisions = 1, node_order = 3,
+            public_order = 4, near_order = 4, radiation_order = 4, strict = true))
+    𝐓_cap = @test_logs (:warn, r"without verifying convergence") transition_matrix(sph, λ,
+        AdaptiveSurfaceIntegral(; nₘₐₓ = 2, subdivisions = 1, node_order = 3,
+            public_order = 4, near_order = 4, radiation_order = 4))
+    @test order(𝐓_cap) == 2
+
+    # 5. Concurrent adaptive solves do not race on Wigxjpf global tables
+    slv_a = AdaptiveSurfaceIntegral(; nₛₜₐᵣₜ = 2, nₘₐₓ = 4, step = 2, subdivisions = 1,
+        node_order = 3, public_order = 4, near_order = 4, radiation_order = 4,
+        rtol_Csca = 0.5, rtol_Cext = 0.5, atol_g = 0.5)
+    t1 = Threads.@spawn transition_matrix(sph, λ, slv_a)
+    t2 = Threads.@spawn transition_matrix(sph, λ, slv_a)
+    𝐓1, 𝐓2 = fetch(t1), fetch(t2)
+    @test order(𝐓1) == order(𝐓2)
+
+    # 6. .tmat.h5 export retains SIE & AdaptiveSurfaceIntegral solver metadata
+    mktempdir() do dir
+        p1 = joinpath(dir, "sie.tmat.h5")
+        slv1 = SurfaceIntegral(2; subdivisions = 1, node_order = 3, public_order = 4,
+            near_order = 4, radiation_order = 4)
+        export_tmatrix(p1, 𝐓_int, λ; shape = sph, solver = slv1)
+        _, meta1 = load_tmatrix(p1)
+        @test meta1.computation["@attrs"]["method"] ==
+              "SIE, Normalized Müller Surface Integral Equation"
+
+        p2 = joinpath(dir, "asie.tmat.h5")
+        export_tmatrix(p2, 𝐓1, λ; shape = sph, solver = slv_a)
+        _, meta2 = load_tmatrix(p2)
+        @test meta2.computation["@attrs"]["method"] ==
+              "SIE, Adaptive Normalized Müller Surface Integral Equation"
+        @test meta2.computation["method_parameters"]["requested_nmax"] == 4
+    end
+end
