@@ -292,4 +292,21 @@ end
         SurfaceIntegral(2; linear_solver = :mlfma, mlfma_depth = 1))
     @test_throws ArgumentError transition_matrix(sph, λ,
         SurfaceIntegral(2; linear_solver = :mlfma, mlfma_digits = 11))
+
+    # 5. Low-frequency (k = 0.001), tiny-index (m = 1e-160), and matched-index (m = 1) safety
+    mesh_lf = _sie_build_mesh(Spheroid(1.0, 1.0, 1.311 + 0.0im), 1, 2)
+    A_lf = _sie_assemble_self_block(mesh_lf, 1e-3, 1.0 + 0.0im, 1.311 + 0.0im;
+        public_order = 2, near_order = 4)
+    op_lf = _sie_build_mlfma(mesh_lf, 1e-3, 1.0 + 0.0im, 1.311 + 0.0im;
+        public_order = 2, near_order = 4, mlfma_depth = 2, mlfma_digits = 6)
+    X_lf = [ComplexF64(sin(i), cos(i)) for i in 1:size(A_lf, 1), j in 1:2]
+    @test LinearAlgebra.norm(op_lf(X_lf) - A_lf * X_lf) / LinearAlgebra.norm(A_lf * X_lf) < 1e-13
+
+    op_tiny = _sie_build_mlfma(mesh_lf, 1.0, 1.0 + 0.0im, 1e-160 + 0.0im;
+        public_order = 2, near_order = 4, mlfma_depth = 2, mlfma_digits = 6)
+    @test all(isfinite, op_tiny(X_lf))
+
+    op_matched = _sie_build_mlfma(mesh_lf, 1000.0, 1.0 + 0.0im, 1.0 + 0.0im;
+        public_order = 2, near_order = 4, mlfma_depth = 3, mlfma_digits = 6)
+    @test op_matched(X_lf) == X_lf
 end

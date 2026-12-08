@@ -120,8 +120,10 @@ projects surface traces onto Mishchenko VSWFs to return a `TransitionMatrix`.
 - `:gmres`: matrix-free direct far-field action + Patch-Jacobi right
   preconditioner + rank-deflated Block-GMRES;
 - `:mlfma`: octree Multilevel Fast Multipole Algorithm (`O(N log N)` far-field
-  action, lossless real-index single-interface scatterers) + Patch-Jacobi +
-  Block-GMRES.
+  action) + Patch-Jacobi + Block-GMRES. Requires a single-interface scatterer
+  with strictly positive real refractive index (`real(m) > 0, imag(m) == 0`),
+  `2 ≤ mlfma_depth ≤ 8`, and `3 ≤ mlfma_digits ≤ 10` (automatically falls back
+  to the exact direct regional action in the subwavelength low-frequency regime).
 """
 struct SurfaceIntegral <: AbstractFixedSolver
     nₘₐₓ::Int
@@ -179,7 +181,9 @@ end
 
 Adaptive modal-order high-order normalized Müller SIE T-matrix solver.
 Prepares the surface operator once (dense LU with `linear_solver = :lu`,
-matrix-free direct with `:gmres`, or octree MLFMA with `:mlfma`) and
+matrix-free direct with `:gmres`, or octree MLFMA with `:mlfma`, which requires
+a single-interface scatterer with strictly positive real refractive index,
+`2 ≤ mlfma_depth ≤ 8`, and `3 ≤ mlfma_digits ≤ 10`) and
 incrementally extends the modal order `nₛₜₐᵣₜ, nₛₜₐᵣₜ + step, …, nₘₐₓ`, reusing
 all previously solved surface response columns and lower-order `𝐓` blocks until
 `Csca`, `Cext`, and `g` converge within `(rtol_Csca, rtol_Cext, atol_g)`.

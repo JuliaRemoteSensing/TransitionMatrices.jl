@@ -557,11 +557,34 @@ function _sie_build_mlfma(mesh::_SIEMesh, k::Float64,
         mlfma_depth::Int = 3, mlfma_digits::Int = 6)
     (imag(m_out) == 0.0 && imag(m_in) == 0.0 && real(m_out) > 0.0 && real(m_in) > 0.0) ||
         throw(ArgumentError(
-            "linear_solver = :mlfma currently requires positive real (lossless) refractive indices; use :gmres or :lu for absorbing media"))
+            "linear_solver = :mlfma currently requires strictly positive real (lossless) refractive indices; use :gmres or :lu for absorbing media"))
+    (2 ≤ mlfma_depth ≤ 8) || throw(ArgumentError("mlfma_depth must be between 2 and 8"))
+    (3 ≤ mlfma_digits ≤ 10) || throw(ArgumentError("mlfma_digits must be between 3 and 10"))
+
     base = _sie_build_matrix_free(mesh, k, m_out, m_in; public_order, near_order, near_factor)
+    # Matched media yield the identity operator; skip octree & spectrum construction.
+    m_out == m_in && return base
+
     tree = _mlfma_build_tree(base.pub.positions, mesh.positions, mlfma_depth)
+    leaf_side = tree.side / (1 << mlfma_depth)
+    min_elec = k * min(real(m_out), real(m_in)) * leaf_side
+    # Diagonal plane-wave MLFMA suffers low-frequency breakdown (and tiny-argument
+    # Hankel overflow) when leaf boxes are deeply subwavelength; fall back cleanly
+    # to the exact direct matrix-free regional operator in that regime.
+    if !isfinite(min_elec) || min_elec < 0.5
+        @debug "MLFMA leaf electrical size $min_elec < 0.5; falling back to exact direct regional action"
+        return base
+    end
+
     out_plan = _mlfma_build_spectrum_plan(tree, k * real(m_out); digits = mlfma_digits)
     in_plan = _mlfma_build_spectrum_plan(tree, k * real(m_in); digits = mlfma_digits)
+    for plan in (out_plan, in_plan)
+        for grid in values(plan.levels)
+            for row in grid.transfers
+                all(isfinite, row) || return base
+            end
+        end
+    end
     return _SIEMLFMAAction(mesh, base.pub, k, m_out, m_in, tree, out_plan, in_plan,
         base.near_corrs, base.precond)
 end

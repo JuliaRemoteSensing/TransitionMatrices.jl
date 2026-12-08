@@ -369,15 +369,35 @@ function _sie_near_patch_lists(mesh::_SIEMesh, near_factor::Float64)
     n_t = length(mesh.positions)
     n_p = length(mesh.patches)
     near_lists = [Int[] for _ in 1:n_t]
+    n_p == 0 && return near_lists
+
+    max_r = maximum(p.bound_radius for p in mesh.patches)
+    cell_width = near_factor * max_r
+    inv_cw = inv(cell_width)
+    bins = Dict{NTuple{3, Int}, Vector{Int}}()
+    for pi in 1:n_p
+        c = mesh.patches[pi].patch_center
+        key = (floor(Int, c[1] * inv_cw), floor(Int, c[2] * inv_cw), floor(Int, c[3] * inv_cw))
+        push!(get!(bins, key, Int[]), pi)
+    end
+
     for ti in 1:n_t
         pt = mesh.positions[ti]
+        gx = floor(Int, pt[1] * inv_cw)
+        gy = floor(Int, pt[2] * inv_cw)
+        gz = floor(Int, pt[3] * inv_cw)
         lst = near_lists[ti]
-        for pi in 1:n_p
-            patch = mesh.patches[pi]
-            if _sie_norm3(patch.patch_center - pt) ≤ near_factor * patch.bound_radius
-                push!(lst, pi)
+        for dz in -1:1, dy in -1:1, dx in -1:1
+            cands = get(bins, (gx + dx, gy + dy, gz + dz), nothing)
+            cands === nothing && continue
+            for pi in cands
+                patch = mesh.patches[pi]
+                if _sie_norm3(patch.patch_center - pt) ≤ near_factor * patch.bound_radius
+                    push!(lst, pi)
+                end
             end
         end
+        sort!(lst)
     end
     return near_lists
 end
