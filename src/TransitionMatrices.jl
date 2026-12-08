@@ -38,6 +38,7 @@ export AbstractTransitionMatrix, TransitionMatrix, RandomOrientationTransitionMa
 
 # Linearization framework
 export AbstractLinearizationBackend, MieLinearization, EBCMLinearization, IITMLinearization,
+       SIELinearization,
        LinearizationProblem, LinearizationResult, LinearizationSupport,
        UnsupportedLinearization, variables, rebuild, derivative, supports_linearization,
        linearize_transition_matrix, linearize_observable

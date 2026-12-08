@@ -13,6 +13,7 @@ include("assembly.jl")
 include("iterative.jl")
 include("mlfma.jl")
 include("modal.jl")
+include("linearization.jl")
 
 @testitem "SurfaceIntegral matches bhmie, bhcoat, EBCM spheroid, and GaussianRandomSphere IITM" begin
     using TransitionMatrices: Spheroid, Chebyshev, GaussianRandomSphere, CoreShellShape,
@@ -485,4 +486,112 @@ end
         public_order = 4, near_order = 4, radiation_order = 4, linear_solver = :mlfma,
         mlfma_depth = 2); backend = bk64)
     @test occursin("_KASingleInterfaceAction", string(typeof(prep_lf.solver_op)))
+end
+
+@testitem "SIELinearization implicit adjoint derivatives (Spheroid, GaussianRandomSphere, CoreShellShape)" begin
+    using FiniteDifferences: central_fdm
+    using TransitionMatrices: Spheroid, Chebyshev, GaussianRandomSphere, CoreShellShape,
+                              Prism, SurfaceIntegral, SIELinearization, MieLinearization,
+                              LinearizationProblem, supports_linearization,
+                              UnsupportedLinearization, linearize_transition_matrix,
+                              linearize_observable, derivative, transition_matrix,
+                              scattering_cross_section, extinction_cross_section,
+                              absorption_cross_section, albedo, asymmetry_parameter
+
+    fdm = central_fdm(5, 1)
+    sie_cfg = SurfaceIntegral(3; subdivisions = 1, node_order = 3, public_order = 6,
+        near_order = 8, radiation_order = 6)
+
+    # 1. Spheroid: (a, c, mᵣ, mᵢ, λ) T-matrix + all 5 observables vs central finite differences
+    x_sph = [1.0, 1.4, 1.35, 0.03, 2π]
+    prob_sph = LinearizationProblem(x_sph; variables = (:a, :c, :mᵣ, :mᵢ, :λ)) do p
+        (; shape = Spheroid(p[1], p[2], complex(p[3], p[4])), λ = p[5], solver = sie_cfg)
+    end
+    @test Bool(supports_linearization(prob_sph, SIELinearization()))
+    @test Bool(supports_linearization(prob_sph, SIELinearization(); output = :asymmetry_parameter))
+    @test !Bool(supports_linearization(prob_sph, SIELinearization(); output = :amplitude_matrix))
+
+    res_T = linearize_transition_matrix(prob_sph, SIELinearization())
+    T_ref = transition_matrix(Spheroid(1.0, 1.4, 1.35 + 0.03im), 2π, sie_cfg)
+    @test maximum(abs, res_T.value.container .- T_ref.container) < 1e-13
+
+    for (j, var) in enumerate((:a, :c, :mᵣ, :mᵢ, :λ))
+        f_j = t -> begin
+            p = copy(x_sph); p[j] = t
+            transition_matrix(Spheroid(p[1], p[2], complex(p[3], p[4])), p[5], sie_cfg).container
+        end
+        dT_fd = fdm(f_j, x_sph[j])
+        dT_an = derivative(res_T, var).container
+        tol = j ≥ 3 ? 1e-10 : 1e-5
+        @test maximum(abs, dT_an .- dT_fd) / max(1.0, maximum(abs, dT_fd)) < tol
+    end
+
+    for obs in (scattering_cross_section, extinction_cross_section,
+                absorption_cross_section, albedo, asymmetry_parameter)
+        r_obs = linearize_observable(obs, prob_sph, SIELinearization())
+        v_ref = obs === albedo ? obs(T_ref) : obs(T_ref, x_sph[5])
+        @test isapprox(r_obs.value, v_ref; rtol = 1e-12)
+        for j in eachindex(x_sph)
+            f_o = t -> begin
+                p = copy(x_sph); p[j] = t
+                T_p = transition_matrix(Spheroid(p[1], p[2], complex(p[3], p[4])), p[5], sie_cfg)
+                obs === albedo ? obs(T_p) : obs(T_p, p[5])
+            end
+            tol = j ≥ 3 ? 1e-10 : 1e-4
+            atol = j ≥ 3 ? 1e-10 : 5e-5
+            @test isapprox(derivative(r_obs, j), fdm(f_o, x_sph[j]); rtol = tol, atol = atol)
+        end
+    end
+
+    # 2. GaussianRandomSphere: non-axisymmetric shape + roughness σ + harmonic weight c20 + mᵣ, mᵢ
+    x_grs = [1.0, 0.06, 0.4050, 1.311, 0.015]
+    prob_grs = LinearizationProblem(x_grs; variables = (:r₀, :σ, :c₂₀, :mᵣ, :mᵢ)) do p
+        triplets = [(2, -2, 0.7835), (2, 0, p[3]), (2, 1, -1.0760)]
+        (; shape = GaussianRandomSphere(p[1], p[2], triplets, complex(p[4], p[5])),
+           λ = 2π, solver = sie_cfg)
+    end
+    res_grs = linearize_observable(scattering_cross_section, prob_grs, SIELinearization())
+    for j in eachindex(x_grs)
+        f_g = t -> begin
+            p = copy(x_grs); p[j] = t
+            triplets = [(2, -2, 0.7835), (2, 0, p[3]), (2, 1, -1.0760)]
+            T_p = transition_matrix(GaussianRandomSphere(p[1], p[2], triplets,
+                complex(p[4], p[5])), 2π, sie_cfg)
+            scattering_cross_section(T_p, 2π)
+        end
+        tol = j ≥ 4 ? 1e-10 : 1e-4
+        @test isapprox(derivative(res_grs, j), fdm(f_g, x_grs[j]); rtol = tol, atol = 1e-10)
+    end
+
+    # 3. CoreShellShape: eccentric core offset + core radius + shell & core refractive indices
+    cs_cfg = SurfaceIntegral(2; subdivisions = 1, inner_subdivisions = 1, node_order = 3,
+        public_order = 6, near_order = 8, cross_order = 6, radiation_order = 6)
+    x_cs = [0.45, 0.12, 1.33, 1.55, 0.02]
+    prob_cs = LinearizationProblem(x_cs; variables = (:r_core, :z_off, :m_shell, :m_core_r, :m_core_i)) do p
+        outer = Spheroid(1.0, 1.15, complex(p[3], 0.01))
+        inner = Spheroid(p[1], p[1], complex(p[4], p[5]))
+        (; shape = CoreShellShape(outer, inner; center = (0.0, 0.0, p[2])),
+           λ = 2π, solver = cs_cfg)
+    end
+    res_cs = linearize_observable(extinction_cross_section, prob_cs, SIELinearization())
+    for j in eachindex(x_cs)
+        f_c = t -> begin
+            p = copy(x_cs); p[j] = t
+            outer = Spheroid(1.0, 1.15, complex(p[3], 0.01))
+            inner = Spheroid(p[1], p[1], complex(p[4], p[5]))
+            T_p = transition_matrix(CoreShellShape(outer, inner; center = (0.0, 0.0, p[2])),
+                2π, cs_cfg)
+            extinction_cross_section(T_p, 2π)
+        end
+        tol = j ≥ 3 ? 1e-10 : 1e-4
+        @test isapprox(derivative(res_cs, j), fdm(f_c, x_cs[j]); rtol = tol, atol = 1e-10)
+    end
+
+    # 4. Unsupported boundaries: non-smooth Prism, unsupported output, duplicate variables
+    prob_prism = LinearizationProblem([1.0]; variables = (:r,)) do p
+        (; shape = Prism(6, p[1], 1.5, 1.4 + 0.0im), λ = 2π, solver = sie_cfg)
+    end
+    @test !Bool(supports_linearization(prob_prism, SIELinearization()))
+    @test_throws UnsupportedLinearization linearize_transition_matrix(prob_prism, SIELinearization())
+    @test_throws UnsupportedLinearization linearize_observable(:amplitude_matrix, prob_sph, SIELinearization())
 end

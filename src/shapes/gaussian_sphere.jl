@@ -142,7 +142,8 @@ end
 
 function GaussianRandomSphere(r₀::Real, σ::Real,
         triplets::AbstractVector{<:Tuple{Integer, Integer, Real}}, m::Number)
-    T = float(promote_type(typeof(r₀), typeof(σ), typeof(real(m))))
+    TV = isempty(triplets) ? Float64 : mapreduce(t -> typeof(t[3]), promote_type, triplets)
+    T = float(promote_type(typeof(r₀), typeof(σ), typeof(real(m)), TV))
     CT = complex(T)
     r₀T = T(r₀)
     σT = T(σ)

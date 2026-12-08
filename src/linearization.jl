@@ -50,6 +50,25 @@ end
 IITMLinearization() = IITMLinearization(:auto)
 
 """
+    SIELinearization()
+
+Backend marker for exact implicit-adjoint derivatives of high-order normalized
+Müller Surface Integral Equation (`SurfaceIntegral`) transition matrices and
+random-orientation observables (`scattering_cross_section`,
+`extinction_cross_section`, `absorption_cross_section`, `albedo`,
+`asymmetry_parameter`).
+
+Propagates parameter tangents through mesh construction, Duffy singular
+quadrature integrands, Müller kernels, and VSWF incident/radiation projections
+while factorizing the primal operator `A₀` once in `ComplexF64` and solving one
+forward and one adjoint system (`A₀ᵀ Λᵀ = [P₀ᵀ; 0]`), yielding all parameter
+Jacobian slices with zero additional linear solves. Supports arbitrary smooth
+single-interface shapes (`Spheroid`, `Chebyshev`, `GaussianRandomSphere`) and
+two-interface `CoreShellShape` scatterers.
+"""
+struct SIELinearization <: AbstractLinearizationBackend end
+
+"""
     LinearizationProblem(rebuild, x; variables)
     LinearizationProblem(x; variables, rebuild)
 

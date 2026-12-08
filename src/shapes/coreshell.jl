@@ -22,16 +22,23 @@ struct CoreShellShape{S_out <: AbstractShape, S_in <: AbstractShape, T, CT} <: A
     m::CT
 end
 
-function CoreShellShape(outer::AbstractShape{T, CT}, inner::AbstractShape{T, CT};
-        center = SVector{3, T}(zero(T), zero(T), zero(T))) where {T, CT}
+function CoreShellShape(outer::AbstractShape{T1, CT1}, inner::AbstractShape{T2, CT2};
+        center = (zero(promote_type(T1, T2)), zero(promote_type(T1, T2)),
+                  zero(promote_type(T1, T2)))) where {T1, CT1, T2, CT2}
+    T = float(promote_type(T1, T2, typeof(center[1]), typeof(center[2]), typeof(center[3])))
+    CT = promote_type(CT1, CT2, Complex{T})
     c = SVector{3, T}(T(center[1]), T(center[2]), T(center[3]))
     hypot(c[1], c[2], c[3]) + rmax(inner) ≤ rmax(outer) + sqrt(eps(T)) * rmax(outer) ||
         throw(ArgumentError("Inner core exceeds outer circumscribing sphere"))
-    return CoreShellShape{typeof(outer), typeof(inner), T, CT}(outer, inner, c, outer.m)
+    return CoreShellShape{typeof(outer), typeof(inner), T, CT}(outer, inner, c, CT(outer.m))
 end
 
-function CoreShellShape(outer::AbstractShape{T, CT}, r_core::Real, m_core::Number;
-        center = SVector{3, T}(zero(T), zero(T), zero(T))) where {T, CT}
+function CoreShellShape(outer::AbstractShape{T1, CT1}, r_core::Real, m_core::Number;
+        center = (zero(promote_type(T1, typeof(r_core))), zero(promote_type(T1, typeof(r_core))),
+                  zero(promote_type(T1, typeof(r_core))))) where {T1, CT1}
+    T = float(promote_type(T1, typeof(r_core), typeof(real(m_core)),
+        typeof(center[1]), typeof(center[2]), typeof(center[3])))
+    CT = promote_type(CT1, Complex{T})
     rc = T(r_core)
     rc > zero(T) || throw(ArgumentError("r_core must be strictly positive"))
     inner = Spheroid{T, CT}(rc, rc, CT(m_core))
