@@ -540,8 +540,7 @@ function _sie_solve_rhs(F_lu::LinearAlgebra.LU, rhs::Matrix{ComplexF64};
     return F_lu \ rhs
 end
 
-function _sie_solve_rhs(op::Union{_SIESingleInterfaceAction, _SIETwoInterfaceAction},
-        rhs::Matrix{ComplexF64};
+function _sie_solve_rhs(op, rhs::Matrix{ComplexF64};
         gmres_tol::Float64 = 1e-8, gmres_restart::Int = 40,
         gmres_maxiter::Int = 200, block_size::Int = 16)
     block_size ≥ 1 || throw(ArgumentError("block_size must be ≥ 1"))

@@ -11,6 +11,7 @@ include("mesh.jl")
 include("kernels.jl")
 include("assembly.jl")
 include("iterative.jl")
+include("mlfma.jl")
 include("modal.jl")
 
 @testitem "SurfaceIntegral matches bhmie, bhcoat, EBCM spheroid, and GaussianRandomSphere IITM" begin
@@ -230,4 +231,109 @@ end
         SurfaceIntegral(2; linear_solver = :gmres, gmres_tol = 0.0))
     @test_throws ArgumentError transition_matrix(sph, λ,
         SurfaceIntegral(2; linear_solver = :gmres, block_size = 0))
+end
+
+@testitem "CPU Octree MLFMA (:mlfma) matches dense Müller operator and LU T-matrices" begin
+    using HDF5
+    using TransitionMatrices: Spheroid, GaussianRandomSphere, CoreShellShape,
+                              SurfaceIntegral, AdaptiveSurfaceIntegral, transition_matrix,
+                              export_tmatrix, load_tmatrix, order, _sie_build_mesh,
+                              _sie_assemble_self_block, _sie_build_mlfma,
+                              _mlfma_spherical_hankel, LinearAlgebra
+
+    # 1. Multilevel operator accuracy at k = 10 (depth = 2 and depth = 3)
+    sph = Spheroid(1.0, 1.0, 1.311 + 0.0im)
+    mesh = _sie_build_mesh(sph, 2, 3)
+    A = _sie_assemble_self_block(mesh, 10.0, 1.0 + 0.0im, 1.311 + 0.0im;
+        public_order = 4, near_order = 6)
+    X = [ComplexF64(sin(i + 0.3j), cos(0.7i - j)) for i in 1:size(A, 1), j in 1:3]
+    AX = A * X
+
+    op_d2 = _sie_build_mlfma(mesh, 10.0, 1.0 + 0.0im, 1.311 + 0.0im;
+        public_order = 4, near_order = 6, mlfma_depth = 2, mlfma_digits = 6)
+    @test LinearAlgebra.norm(op_d2(X) - AX) / LinearAlgebra.norm(AX) < 1e-6
+
+    op_d3 = _sie_build_mlfma(mesh, 10.0, 1.0 + 0.0im, 1.311 + 0.0im;
+        public_order = 4, near_order = 6, mlfma_depth = 3, mlfma_digits = 6)
+    @test LinearAlgebra.norm(op_d3(X) - AX) / LinearAlgebra.norm(AX) < 1e-5
+
+    # 2. Lossless sphere SurfaceIntegral :mlfma vs :lu at k = 3
+    λ = 2π / 3.0
+    T_lu = transition_matrix(sph, λ, SurfaceIntegral(5; subdivisions = 2, node_order = 3,
+        public_order = 4, near_order = 6, radiation_order = 6, linear_solver = :lu))
+    T_ml = transition_matrix(sph, λ, SurfaceIntegral(5; subdivisions = 2, node_order = 3,
+        public_order = 4, near_order = 6, radiation_order = 6, linear_solver = :mlfma,
+        mlfma_depth = 2, mlfma_digits = 6, gmres_tol = 1e-7))
+    @test maximum(abs, T_ml.container .- T_lu.container) / maximum(abs, T_lu.container) < 2e-4
+
+    # 3. Lossless GaussianRandomSphere AdaptiveSurfaceIntegral :mlfma vs :lu
+    triplets = [(2, -2, 0.7835), (2, 0, 0.4050), (2, 1, -1.0760), (3, -1, 0.2500)]
+    grs = GaussianRandomSphere(1.0, 0.06, triplets, 1.311 + 0.0im)
+    T_grs_lu = transition_matrix(grs, λ, AdaptiveSurfaceIntegral(; nₛₜₐᵣₜ = 4, nₘₐₓ = 6,
+        step = 2, subdivisions = 2, node_order = 3, public_order = 4, near_order = 6,
+        radiation_order = 6, rtol_Csca = 1e-2, rtol_Cext = 1e-2, atol_g = 1e-2,
+        linear_solver = :lu))
+    T_grs_ml = transition_matrix(grs, λ, AdaptiveSurfaceIntegral(; nₛₜₐᵣₜ = 4, nₘₐₓ = 6,
+        step = 2, subdivisions = 2, node_order = 3, public_order = 4, near_order = 6,
+        radiation_order = 6, rtol_Csca = 1e-2, rtol_Cext = 1e-2, atol_g = 1e-2,
+        linear_solver = :mlfma, mlfma_depth = 2, mlfma_digits = 6, gmres_tol = 1e-7))
+    @test order(T_grs_ml) == order(T_grs_lu)
+    @test maximum(abs, T_grs_ml.container .- T_grs_lu.container) /
+          maximum(abs, T_grs_lu.container) < 2e-4
+
+    # 4. Validation: absorbing medium, CoreShellShape, and invalid depth/digits
+    sph_abs = Spheroid(1.0, 1.0, 1.311 + 0.02im)
+    @test_throws ArgumentError transition_matrix(sph_abs, λ,
+        SurfaceIntegral(2; subdivisions = 1, node_order = 3, public_order = 4,
+            near_order = 4, linear_solver = :mlfma))
+    cs = CoreShellShape(sph, 0.4, 1.5 + 0.0im)
+    @test_throws ArgumentError transition_matrix(cs, λ,
+        SurfaceIntegral(2; subdivisions = 1, node_order = 3, public_order = 4,
+            near_order = 4, cross_order = 4, linear_solver = :mlfma))
+    @test_throws ArgumentError transition_matrix(sph, λ,
+        SurfaceIntegral(2; linear_solver = :mlfma, mlfma_depth = 1))
+    @test_throws ArgumentError transition_matrix(sph, λ,
+        SurfaceIntegral(2; linear_solver = :mlfma, mlfma_digits = 11))
+
+    # 5. Low-frequency (k = 0.001), tiny-index (m = 1e-160), and matched-index (m = 1) safety
+    mesh_lf = _sie_build_mesh(Spheroid(1.0, 1.0, 1.311 + 0.0im), 1, 2)
+    A_lf = _sie_assemble_self_block(mesh_lf, 1e-3, 1.0 + 0.0im, 1.311 + 0.0im;
+        public_order = 2, near_order = 4)
+    op_lf = _sie_build_mlfma(mesh_lf, 1e-3, 1.0 + 0.0im, 1.311 + 0.0im;
+        public_order = 2, near_order = 4, mlfma_depth = 2, mlfma_digits = 6)
+    X_lf = [ComplexF64(sin(i), cos(i)) for i in 1:size(A_lf, 1), j in 1:2]
+    @test LinearAlgebra.norm(op_lf(X_lf) - A_lf * X_lf) / LinearAlgebra.norm(A_lf * X_lf) < 1e-13
+
+    op_tiny = _sie_build_mlfma(mesh_lf, 1.0, 1.0 + 0.0im, 1e-160 + 0.0im;
+        public_order = 2, near_order = 4, mlfma_depth = 2, mlfma_digits = 6)
+    @test all(isfinite, op_tiny(X_lf))
+
+    op_matched = _sie_build_mlfma(mesh_lf, 1000.0, 1.0 + 0.0im, 1.0 + 0.0im;
+        public_order = 2, near_order = 4, mlfma_depth = 3, mlfma_digits = 6)
+    @test op_matched(X_lf) == X_lf
+
+    # 6. Order-0 Hankel base case and .tmat.h5 metadata export for :mlfma
+    h0 = _mlfma_spherical_hankel(0, 1.0)
+    @test isapprox(h0[1], ComplexF64(sin(1.0), -cos(1.0)); atol = 1e-15)
+    mktempdir() do dir
+        p1 = joinpath(dir, "mlfma.tmat.h5")
+        slv1 = SurfaceIntegral(5; subdivisions = 2, node_order = 3, public_order = 4,
+            near_order = 6, radiation_order = 6, linear_solver = :mlfma,
+            mlfma_depth = 2, mlfma_digits = 6)
+        export_tmatrix(p1, T_ml, λ; shape = sph, solver = slv1)
+        _, meta1 = load_tmatrix(p1)
+        @test meta1.computation["method_parameters"]["linear_solver"] == "mlfma"
+        @test meta1.computation["method_parameters"]["mlfma_depth"] == 2
+        @test meta1.computation["method_parameters"]["mlfma_digits"] == 6
+
+        p2 = joinpath(dir, "amlfma.tmat.h5")
+        slv2 = AdaptiveSurfaceIntegral(; nₛₜₐᵣₜ = 4, nₘₐₓ = 6, step = 2,
+            subdivisions = 2, node_order = 3, public_order = 4, near_order = 6,
+            radiation_order = 6, linear_solver = :mlfma, mlfma_depth = 2, mlfma_digits = 6)
+        export_tmatrix(p2, T_grs_ml, λ; shape = grs, solver = slv2)
+        _, meta2 = load_tmatrix(p2)
+        @test meta2.computation["method_parameters"]["linear_solver"] == "mlfma"
+        @test meta2.computation["method_parameters"]["mlfma_depth"] == 2
+        @test meta2.computation["method_parameters"]["mlfma_digits"] == 6
+    end
 end

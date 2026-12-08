@@ -104,7 +104,7 @@ end
                     cross_order = 10, radiation_order = max(public_order, 10),
                     near_factor = 1.6, linear_solver = :lu,
                     gmres_tol = 1e-8, gmres_restart = 40, gmres_maxiter = 200,
-                    block_size = 16)
+                    block_size = 16, mlfma_depth = 3, mlfma_digits = 6)
 
 Fixed-discretization high-order normalized Müller Surface Integral Equation
 (SIE) T-matrix solver (adapted from Guanglang Xu (2026), MIT License).
@@ -115,10 +115,15 @@ cubed-sphere high-order Chebyshev patches with Duffy polar-graded self/near
 singular quadrature, solves the second-kind normalized Müller system, and
 projects surface traces onto Mishchenko VSWFs to return a `TransitionMatrix`.
 
-Set `linear_solver = :gmres` to use the matrix-free normalized Müller action
-with Patch-Jacobi right preconditioning and rank-deflated Block-GMRES instead
-of dense LU factorization (eliminating `O(N_nodes²)` dense storage on large
-meshes).
+`linear_solver` selects the backend:
+- `:lu` (default): dense `O(N²)` assembly + direct LU factorization;
+- `:gmres`: matrix-free direct far-field action + Patch-Jacobi right
+  preconditioner + rank-deflated Block-GMRES;
+- `:mlfma`: octree Multilevel Fast Multipole Algorithm (`O(N log N)` far-field
+  action) + Patch-Jacobi + Block-GMRES. Requires a single-interface scatterer
+  with strictly positive real refractive index (`real(m) > 0, imag(m) == 0`),
+  `2 ≤ mlfma_depth ≤ 8`, and `3 ≤ mlfma_digits ≤ 10` (automatically falls back
+  to the exact direct regional action in the subwavelength low-frequency regime).
 """
 struct SurfaceIntegral <: AbstractFixedSolver
     nₘₐₓ::Int
@@ -135,6 +140,8 @@ struct SurfaceIntegral <: AbstractFixedSolver
     gmres_restart::Int
     gmres_maxiter::Int
     block_size::Int
+    mlfma_depth::Int
+    mlfma_digits::Int
 end
 
 function SurfaceIntegral(nₘₐₓ::Integer;
@@ -150,11 +157,14 @@ function SurfaceIntegral(nₘₐₓ::Integer;
         gmres_tol::Real = 1e-8,
         gmres_restart::Integer = 40,
         gmres_maxiter::Integer = 200,
-        block_size::Integer = 16)
+        block_size::Integer = 16,
+        mlfma_depth::Integer = 3,
+        mlfma_digits::Integer = 6)
     return SurfaceIntegral(Int(nₘₐₓ), Int(subdivisions), Int(inner_subdivisions),
         Int(node_order), Int(public_order), Int(near_order), Int(cross_order),
         Int(radiation_order), Float64(near_factor), linear_solver,
-        Float64(gmres_tol), Int(gmres_restart), Int(gmres_maxiter), Int(block_size))
+        Float64(gmres_tol), Int(gmres_restart), Int(gmres_maxiter), Int(block_size),
+        Int(mlfma_depth), Int(mlfma_digits))
 end
 
 """
@@ -166,11 +176,14 @@ end
                             rtol_Csca = 1e-4, rtol_Cext = 1e-4, atol_g = 1e-4,
                             strict = false, linear_solver = :lu,
                             gmres_tol = 1e-8, gmres_restart = 40,
-                            gmres_maxiter = 200, block_size = 16)
+                            gmres_maxiter = 200, block_size = 16,
+                            mlfma_depth = 3, mlfma_digits = 6)
 
 Adaptive modal-order high-order normalized Müller SIE T-matrix solver.
-Prepares the surface operator once (dense LU with `linear_solver = :lu`, or
-matrix-free + Patch-Jacobi Block-GMRES with `linear_solver = :gmres`) and
+Prepares the surface operator once (dense LU with `linear_solver = :lu`,
+matrix-free direct with `:gmres`, or octree MLFMA with `:mlfma`, which requires
+a single-interface scatterer with strictly positive real refractive index,
+`2 ≤ mlfma_depth ≤ 8`, and `3 ≤ mlfma_digits ≤ 10`) and
 incrementally extends the modal order `nₛₜₐᵣₜ, nₛₜₐᵣₜ + step, …, nₘₐₓ`, reusing
 all previously solved surface response columns and lower-order `𝐓` blocks until
 `Csca`, `Cext`, and `g` converge within `(rtol_Csca, rtol_Cext, atol_g)`.
@@ -201,6 +214,8 @@ struct AdaptiveSurfaceIntegral <: AbstractSolver
     gmres_restart::Int
     gmres_maxiter::Int
     block_size::Int
+    mlfma_depth::Int
+    mlfma_digits::Int
 end
 
 function AdaptiveSurfaceIntegral(;
@@ -223,13 +238,16 @@ function AdaptiveSurfaceIntegral(;
         gmres_tol::Real = 1e-8,
         gmres_restart::Integer = 40,
         gmres_maxiter::Integer = 200,
-        block_size::Integer = 16)
+        block_size::Integer = 16,
+        mlfma_depth::Integer = 3,
+        mlfma_digits::Integer = 6)
     return AdaptiveSurfaceIntegral(Int(nₛₜₐᵣₜ), Int(nₘₐₓ), Int(step),
         Int(subdivisions), Int(inner_subdivisions), Int(node_order),
         Int(public_order), Int(near_order), Int(cross_order),
         Int(radiation_order), Float64(near_factor), Float64(rtol_Csca),
         Float64(rtol_Cext), Float64(atol_g), strict, linear_solver,
-        Float64(gmres_tol), Int(gmres_restart), Int(gmres_maxiter), Int(block_size))
+        Float64(gmres_tol), Int(gmres_restart), Int(gmres_maxiter), Int(block_size),
+        Int(mlfma_depth), Int(mlfma_digits))
 end
 
 """
@@ -268,7 +286,9 @@ function transition_matrix(s::AbstractShape, λ, slv::SurfaceIntegral)
         gmres_tol = slv.gmres_tol,
         gmres_restart = slv.gmres_restart,
         gmres_maxiter = slv.gmres_maxiter,
-        block_size = slv.block_size)
+        block_size = slv.block_size,
+        mlfma_depth = slv.mlfma_depth,
+        mlfma_digits = slv.mlfma_digits)
 end
 
 function transition_matrix(s::AbstractShape, λ, slv::AdaptiveSurfaceIntegral)
@@ -292,7 +312,9 @@ function transition_matrix(s::AbstractShape, λ, slv::AdaptiveSurfaceIntegral)
         gmres_tol = slv.gmres_tol,
         gmres_restart = slv.gmres_restart,
         gmres_maxiter = slv.gmres_maxiter,
-        block_size = slv.block_size)
+        block_size = slv.block_size,
+        mlfma_depth = slv.mlfma_depth,
+        mlfma_digits = slv.mlfma_digits)
 end
 
 function transition_matrix(s::AbstractAxisymmetricShape, λ, slv::EBCM)
