@@ -132,6 +132,8 @@ function _mlfma_angular_rule(polar::Int, azimuth::Int)
     μ, w_μ = gausslegendre(Float64, polar)
     n_dir = polar * azimuth
     dirs = Vector{SVector{3, Float64}}(undef, n_dir)
+    e1s = Vector{SVector{3, Float64}}(undef, n_dir)
+    e2s = Vector{SVector{3, Float64}}(undef, n_dir)
     weights = Vector{Float64}(undef, n_dir)
     dφ = 2π / azimuth
     idx = 0
@@ -143,10 +145,13 @@ function _mlfma_angular_rule(polar::Int, azimuth::Int)
             idx += 1
             sφ, cφ = sincos(ia * dφ)
             dirs[idx] = SVector(s * cφ, s * sφ, z)
+            # Orthonormal right-handed transverse frame: e1 = θ̂, e2 = φ̂, dirs = r̂ (e1 × e2 = r̂)
+            e1s[idx] = SVector(z * cφ, z * sφ, -s)
+            e2s[idx] = SVector(-sφ, cφ, 0.0)
             weights[idx] = wp
         end
     end
-    return dirs, weights
+    return dirs, e1s, e2s, weights
 end
 
 # Orthonormal spherical-harmonic polar projection matrices mapping child polar
@@ -256,9 +261,13 @@ struct _MLFMALevelPlan
     polar::Int
     azimuth::Int
     dirs::Vector{SVector{3, Float64}}
+    e1s::Vector{SVector{3, Float64}}
+    e2s::Vector{SVector{3, Float64}}
     weights::Vector{Float64}
     transfers::Vector{Vector{ComplexF64}}
-    groups::Vector{Tuple{Vector{Int}, Vector{Int}}}
+    tgt_translations::Vector{Vector{Tuple{Int, Int}}}   # tid -> [(sid, tr_idx), ...]
+    fft_plan::Any
+    ifft_plan::Any
 end
 
 struct _MLFMAShiftRel
@@ -273,7 +282,10 @@ struct _MLFMASpectrumPlan
     levels::Dict{Int, _MLFMALevelPlan}
     interp_modes::Dict{Int, Vector{Int}}
     interp_mats::Dict{Int, Vector{Matrix{ComplexF64}}}
+    interp_mats_t::Dict{Int, Vector{Matrix{ComplexF64}}}
     shifts::Dict{Int, Vector{_MLFMAShiftRel}}
+    parent_of_child::Dict{Int, Vector{Tuple{Int, Int}}} # level -> cid -> (pid, rel_idx)
+    children_of_parent::Dict{Int, Vector{Vector{Tuple{Int, Int}}}} # level -> pid -> [(cid, rel_idx)]
     src_phases::Vector{Matrix{ComplexF64}}   # Q_leaf × n_src_box
     tgt_phases::Vector{Matrix{ComplexF64}}   # n_tgt_box × Q_leaf
 end
@@ -285,7 +297,10 @@ function _mlfma_build_spectrum_plan(tree::_MLFMATree, wave::Float64; digits::Int
     levels = Dict{Int, _MLFMALevelPlan}()
     interp_modes = Dict{Int, Vector{Int}}()
     interp_mats = Dict{Int, Vector{Matrix{ComplexF64}}}()
+    interp_mats_t = Dict{Int, Vector{Matrix{ComplexF64}}}()
     shifts = Dict{Int, Vector{_MLFMAShiftRel}}()
+    parent_of_child = Dict{Int, Vector{Tuple{Int, Int}}}()
+    children_of_parent = Dict{Int, Vector{Vector{Tuple{Int, Int}}}}()
 
     for level in 2:tree.depth
         ldata = tree.levels[level]
@@ -293,16 +308,23 @@ function _mlfma_build_spectrum_plan(tree::_MLFMATree, wave::Float64; digits::Int
         ord = ceil(Int, diam + 2.0 * (Float64(digits)^(2 / 3)) * cbrt(diam))
         polar = ord + 6
         azimuth = 2 * polar
-        dirs, weights = _mlfma_angular_rule(polar, azimuth)
+        dirs, e1s, e2s, weights = _mlfma_angular_rule(polar, azimuth)
 
+        nb_lvl = length(ldata.coords)
         transfers = Vector{Vector{ComplexF64}}(undef, length(ldata.translations))
-        groups = Vector{Tuple{Vector{Int}, Vector{Int}}}(undef, length(ldata.translations))
+        tgt_translations = [Tuple{Int, Int}[] for _ in 1:nb_lvl]
         for (idx, (off_i, s_ids, t_ids)) in enumerate(ldata.translations)
             off_v = SVector(off_i[1] * ldata.side, off_i[2] * ldata.side, off_i[3] * ldata.side)
             transfers[idx] = _mlfma_transfer_row(off_v, wave, dirs, weights, ord)
-            groups[idx] = (s_ids, t_ids)
+            for (sid, tid) in zip(s_ids, t_ids)
+                push!(tgt_translations[tid], (sid, idx))
+            end
         end
-        levels[level] = _MLFMALevelPlan(ord, polar, azimuth, dirs, weights, transfers, groups)
+        dummy = Matrix{ComplexF64}(undef, azimuth, polar)
+        fft_p = FFTW.plan_fft(dummy, 1; num_threads = 1)
+        ifft_p = FFTW.plan_ifft(dummy, 1; num_threads = 1)
+        levels[level] = _MLFMALevelPlan(ord, polar, azimuth, dirs, e1s, e2s, weights,
+            transfers, tgt_translations, fft_p, ifft_p)
 
         if level > 2
             pdata = tree.levels[level - 1]
@@ -310,8 +332,11 @@ function _mlfma_build_spectrum_plan(tree::_MLFMATree, wave::Float64; digits::Int
             modes, mats = _mlfma_spherical_matrices(polar, pgrid.polar)
             interp_modes[level] = modes
             interp_mats[level] = mats
+            interp_mats_t[level] = [Matrix{ComplexF64}(transpose(M)) for M in mats]
 
             rels = _MLFMAShiftRel[]
+            poc = Vector{Tuple{Int, Int}}(undef, nb_lvl)
+            cop = [Tuple{Int, Int}[] for _ in 1:length(pdata.coords)]
             for oz in 0:1, oy in 0:1, ox in 0:1
                 c_ids = Int[]
                 p_ids = Int[]
@@ -326,8 +351,15 @@ function _mlfma_build_spectrum_plan(tree::_MLFMATree, wave::Float64; digits::Int
                     (oz - 0.5) * ldata.side)
                 phase = [cis(-wave * _sie_dot3(d, disp)) for d in pgrid.dirs]
                 push!(rels, _MLFMAShiftRel(c_ids, p_ids, phase))
+                ridx = length(rels)
+                for (cid, pid) in zip(c_ids, p_ids)
+                    poc[cid] = (pid, ridx)
+                    push!(cop[pid], (cid, ridx))
+                end
             end
             shifts[level] = rels
+            parent_of_child[level] = poc
+            children_of_parent[level] = cop
         end
     end
 
@@ -337,7 +369,7 @@ function _mlfma_build_spectrum_plan(tree::_MLFMATree, wave::Float64; digits::Int
     n_dir = length(lgrid.dirs)
     src_phases = Vector{Matrix{ComplexF64}}(undef, nb)
     tgt_phases = Vector{Matrix{ComplexF64}}(undef, nb)
-    for b in 1:nb
+    Threads.@threads for b in 1:nb
         c = leaf.centers[b]
         sids = leaf.source_groups[b]
         sp = Matrix{ComplexF64}(undef, n_dir, length(sids))
@@ -360,50 +392,94 @@ function _mlfma_build_spectrum_plan(tree::_MLFMATree, wave::Float64; digits::Int
         tgt_phases[b] = tp
     end
 
-    return _MLFMASpectrumPlan(tree, wave, levels, interp_modes, interp_mats, shifts,
-        src_phases, tgt_phases)
+    return _MLFMASpectrumPlan(tree, wave, levels, interp_modes, interp_mats, interp_mats_t,
+        shifts, parent_of_child, children_of_parent, src_phases, tgt_phases)
 end
 
-# Spherical-harmonic resampling of spectra `vals::Array{ComplexF64, 3}` with
-# shape `(Q_src, channels, n_boxes)` between `level` and `level - 1`.
-function _mlfma_resample(plan::_MLFMASpectrumPlan, vals::Array{ComplexF64, 3},
-        level::Int; transpose_op::Bool = false)
-    src = transpose_op ? plan.levels[level - 1] : plan.levels[level]
-    dst = transpose_op ? plan.levels[level] : plan.levels[level - 1]
-    modes = plan.interp_modes[level]
-    mats = plan.interp_mats[level]
-
+# Thread-safe single-box spherical-harmonic resampling (transverse 2-component
+# spectrum -> lift to 3D Cartesian -> FFT + Legendre projection + IFFT -> project
+# back to destination transverse 2-component frame).
+function _mlfma_resample_box!(dst_box::AbstractMatrix{ComplexF64},
+        src_box::AbstractMatrix{ComplexF64},
+        src::_MLFMALevelPlan, dst::_MLFMALevelPlan,
+        modes::Vector{Int}, mats::Vector{Matrix{ComplexF64}},
+        phase::Vector{ComplexF64}, ncol::Int;
+        transpose_op::Bool,
+        buf_in::Matrix{ComplexF64}, buf_fin::Matrix{ComplexF64},
+        buf_fout::Matrix{ComplexF64}, buf_out::Matrix{ComplexF64},
+        cart_out::Matrix{ComplexF64})
     ps, as = src.polar, src.azimuth
     pd, ad = dst.polar, dst.azimuth
-    channels = size(vals, 2)
-    nboxes = size(vals, 3)
+    qs = ps * as
+    qd = pd * ad
+    scale = transpose_op ? 1.0 : (ad / as)
+    se1, se2 = src.e1s, src.e2s
+    de1, de2 = dst.e1s, dst.e2s
+    fft_p = src.fft_plan
+    ifft_p = dst.ifft_plan
 
-    # vals has Q_src = ps * as with azimuth fastest (`ia` inner, `ip` outer)
-    arr = reshape(vals, as, ps, channels, nboxes)
-    F_in = FFTW.fft(arr, 1)
+    @inbounds for c in 1:ncol
+        c2 = 2 * (c - 1)
+        # Process each of the 3 Cartesian components using compact per-thread L2 buffers
+        for comp in 1:3
+            if transpose_op
+                # Apply conjugated octant shift on parent before anterpolation
+                for q in 1:qs
+                    phc = conj(phase[q])
+                    v1 = src_box[q, c2 + 1] * phc
+                    v2 = src_box[q, c2 + 2] * phc
+                    buf_in[q] = se1[q][comp] * v1 + se2[q][comp] * v2
+                end
+            else
+                for q in 1:qs
+                    v1 = src_box[q, c2 + 1]
+                    v2 = src_box[q, c2 + 2]
+                    buf_in[q] = se1[q][comp] * v1 + se2[q][comp] * v2
+                end
+            end
+            mul!(buf_fin, fft_p, buf_in)
+            fill!(buf_fout, zero(ComplexF64))
+            for (mi, m) in enumerate(modes)
+                s_bin = mod(m, as) + 1
+                d_bin = mod(m, ad) + 1
+                M = mats[mi]
+                # Small dense matvec: buf_fout[d_bin, :] = M * buf_fin[s_bin, :]
+                for ip in 1:pd
+                    acc = zero(ComplexF64)
+                    for jp in 1:ps
+                        acc += M[ip, jp] * buf_fin[s_bin, jp]
+                    end
+                    buf_fout[d_bin, ip] = acc
+                end
+            end
+            mul!(buf_out, ifft_p, buf_fout)
+            for q in 1:qd
+                cart_out[q, comp] = scale * buf_out[q]
+            end
+        end
 
-    F_out = zeros(ComplexF64, ad, pd, channels, nboxes)
-    ncb = channels * nboxes
-    @inbounds for (mi, m) in enumerate(modes)
-        s_bin = mod(m, as) + 1
-        d_bin = mod(m, ad) + 1
-        M = transpose_op ? transpose(mats[mi]) : mats[mi]
-        # slice: (ps, ncb) -> M * slice: (pd, ncb)
-        src_slice = reshape(view(F_in, s_bin, :, :, :), ps, ncb)
-        dst_slice = M * src_slice
-        F_out[d_bin, :, :, :] .= reshape(dst_slice, pd, channels, nboxes)
+        if transpose_op
+            for q in 1:qd
+                vx, vy, vz = cart_out[q, 1], cart_out[q, 2], cart_out[q, 3]
+                e1 = de1[q]; e2 = de2[q]
+                dst_box[q, c2 + 1] += e1[1] * vx + e1[2] * vy + e1[3] * vz
+                dst_box[q, c2 + 2] += e2[1] * vx + e2[2] * vy + e2[3] * vz
+            end
+        else
+            for q in 1:qd
+                ph = phase[q]
+                vx, vy, vz = cart_out[q, 1] * ph, cart_out[q, 2] * ph, cart_out[q, 3] * ph
+                e1 = de1[q]; e2 = de2[q]
+                dst_box[q, c2 + 1] += e1[1] * vx + e1[2] * vy + e1[3] * vz
+                dst_box[q, c2 + 2] += e2[1] * vx + e2[2] * vy + e2[3] * vz
+            end
+        end
     end
-
-    out = FFTW.ifft(F_out, 1)
-    if !transpose_op
-        out .*= (ad / as)
-    end
-    return reshape(out, pd * ad, channels, nboxes)
 end
 
 # Run one full upward -> translation -> downward MLFMA far-field sweep on
 # weighted Cartesian source densities `J::Matrix{SVector{3, ComplexF64}}` (`n_src × ncol`)
-# and return `(curl_out, trans_out)` (`n_tgt × ncol` each of `SVector{3, ComplexF64}`).
+# using 2-component transverse spectra and fully threaded resampling & translations.
 function _mlfma_apply_far(plan::_MLFMASpectrumPlan,
         J::Matrix{SVector{3, ComplexF64}}, vacuum_k::Float64)
     tree = plan.tree
@@ -411,10 +487,11 @@ function _mlfma_apply_far(plan::_MLFMASpectrumPlan,
     wave = plan.wave
     n_src, ncol = size(J)
     n_tgt = length(tree.targets)
-    channels = 3 * ncol
+    cart_ch = 3 * ncol
+    trans_ch = 2 * ncol
 
     # Flatten source densities into (n_src, 3 * ncol)
-    flat = Matrix{ComplexF64}(undef, n_src, channels)
+    flat = Matrix{ComplexF64}(undef, n_src, cart_ch)
     @inbounds for c in 1:ncol
         c0 = 3 * (c - 1)
         for i in 1:n_src
@@ -425,22 +502,33 @@ function _mlfma_apply_far(plan::_MLFMASpectrumPlan,
         end
     end
 
-    # 1. Leaf aggregation
+    # 1. Leaf aggregation directly into 2-component transverse spectra
     leaf = tree.levels[depth]
     lgrid = plan.levels[depth]
     n_boxes_leaf = length(leaf.coords)
     q_leaf = length(lgrid.dirs)
     spectra = Dict{Int, Array{ComplexF64, 3}}()
     incoming = Dict{Int, Array{ComplexF64, 3}}()
-    spec_leaf = zeros(ComplexF64, q_leaf, channels, n_boxes_leaf)
+    spec_leaf = zeros(ComplexF64, q_leaf, trans_ch, n_boxes_leaf)
+    le1, le2 = lgrid.e1s, lgrid.e2s
     Threads.@threads for b in 1:n_boxes_leaf
         sids = leaf.source_groups[b]
         isempty(sids) && continue
-        spec_leaf[:, :, b] .= plan.src_phases[b] * flat[sids, :]
+        cart_spec = plan.src_phases[b] * flat[sids, :]
+        @inbounds for c in 1:ncol
+            c3 = 3 * (c - 1)
+            c2 = 2 * (c - 1)
+            for q in 1:q_leaf
+                vx, vy, vz = cart_spec[q, c3 + 1], cart_spec[q, c3 + 2], cart_spec[q, c3 + 3]
+                e1 = le1[q]; e2 = le2[q]
+                spec_leaf[q, c2 + 1, b] = e1[1] * vx + e1[2] * vy + e1[3] * vz
+                spec_leaf[q, c2 + 2, b] = e2[1] * vx + e2[2] * vy + e2[3] * vz
+            end
+        end
     end
     spectra[depth] = spec_leaf
 
-    # 2. Upward pass + diagonal translation at each level
+    # 2. Upward pass + threaded target-CSR diagonal translations at each level
     for level in depth:-1:2
         grid = plan.levels[level]
         cur_spec = spectra[level]
@@ -450,25 +538,41 @@ function _mlfma_apply_far(plan::_MLFMASpectrumPlan,
         if level > 2
             pgrid = plan.levels[level - 1]
             n_pb = length(tree.levels[level - 1].coords)
-            p_spec = zeros(ComplexF64, length(pgrid.dirs), channels, n_pb)
-            for rel in plan.shifts[level]
-                child_vals = cur_spec[:, :, rel.child_ids]
-                up = _mlfma_resample(plan, child_vals, level; transpose_op = false)
-                ph = rel.phase
-                @inbounds for (k_idx, pid) in enumerate(rel.parent_ids)
-                    for ch in 1:channels, q in eachindex(ph)
-                        p_spec[q, ch, pid] += up[q, ch, k_idx] * ph[q]
-                    end
+            p_spec = zeros(ComplexF64, length(pgrid.dirs), trans_ch, n_pb)
+            modes = plan.interp_modes[level]
+            mats = plan.interp_mats[level]
+            rels = plan.shifts[level]
+            cop = plan.children_of_parent[level]
+            Threads.@threads for pid in 1:n_pb
+                children = cop[pid]
+                isempty(children) && continue
+                buf_in = Matrix{ComplexF64}(undef, grid.azimuth, grid.polar)
+                buf_fin = Matrix{ComplexF64}(undef, grid.azimuth, grid.polar)
+                buf_fout = Matrix{ComplexF64}(undef, pgrid.azimuth, pgrid.polar)
+                buf_out = Matrix{ComplexF64}(undef, pgrid.azimuth, pgrid.polar)
+                cart_out = Matrix{ComplexF64}(undef, length(pgrid.dirs), 3)
+                dst_box = view(p_spec, :, :, pid)
+                for (cid, ridx) in children
+                    _mlfma_resample_box!(dst_box, view(cur_spec, :, :, cid),
+                        grid, pgrid, modes, mats, rels[ridx].phase, ncol;
+                        transpose_op = false, buf_in, buf_fin, buf_fout, buf_out, cart_out)
                 end
             end
             spectra[level - 1] = p_spec
         end
 
-        inc_lvl = zeros(ComplexF64, n_q, channels, n_b)
-        for (tr, (s_ids, t_ids)) in zip(grid.transfers, grid.groups)
-            @inbounds for (sid, tid) in zip(s_ids, t_ids)
-                for ch in 1:channels, q in 1:n_q
-                    inc_lvl[q, ch, tid] += cur_spec[q, ch, sid] * tr[q]
+        inc_lvl = zeros(ComplexF64, n_q, trans_ch, n_b)
+        tgt_trs = grid.tgt_translations
+        trs = grid.transfers
+        Threads.@threads for tid in 1:n_b
+            pairs = tgt_trs[tid]
+            isempty(pairs) && continue
+            @inbounds for (sid, tr_idx) in pairs
+                tr = trs[tr_idx]
+                for ch in 1:trans_ch
+                    @simd for q in 1:n_q
+                        inc_lvl[q, ch, tid] += cur_spec[q, ch, sid] * tr[q]
+                    end
                 end
             end
         end
@@ -476,29 +580,35 @@ function _mlfma_apply_far(plan::_MLFMASpectrumPlan,
         delete!(spectra, level)
     end
 
-    # 3. Downward pass (anterpolation)
+    # 3. Downward pass (threaded per child box)
     for level in 3:depth
+        pgrid = plan.levels[level - 1]
+        cgrid = plan.levels[level]
         p_inc = incoming[level - 1]
         c_inc = incoming[level]
-        for rel in plan.shifts[level]
-            ph = rel.phase
-            shifted = Array{ComplexF64, 3}(undef, size(p_inc, 1), channels, length(rel.parent_ids))
-            @inbounds for (k_idx, pid) in enumerate(rel.parent_ids)
-                for ch in 1:channels, q in eachindex(ph)
-                    shifted[q, ch, k_idx] = p_inc[q, ch, pid] * conj(ph[q])
-                end
-            end
-            down = _mlfma_resample(plan, shifted, level; transpose_op = true)
-            @inbounds for (k_idx, cid) in enumerate(rel.child_ids)
-                c_inc[:, :, cid] .+= view(down, :, :, k_idx)
-            end
+        n_cb = size(c_inc, 3)
+        modes = plan.interp_modes[level]
+        mats_t = plan.interp_mats_t[level]
+        rels = plan.shifts[level]
+        poc = plan.parent_of_child[level]
+        Threads.@threads for cid in 1:n_cb
+            pid, ridx = poc[cid]
+            buf_in = Matrix{ComplexF64}(undef, pgrid.azimuth, pgrid.polar)
+            buf_fin = Matrix{ComplexF64}(undef, pgrid.azimuth, pgrid.polar)
+            buf_fout = Matrix{ComplexF64}(undef, cgrid.azimuth, cgrid.polar)
+            buf_out = Matrix{ComplexF64}(undef, cgrid.azimuth, cgrid.polar)
+            cart_out = Matrix{ComplexF64}(undef, length(cgrid.dirs), 3)
+            _mlfma_resample_box!(view(c_inc, :, :, cid), view(p_inc, :, :, pid),
+                pgrid, cgrid, modes, mats_t, rels[ridx].phase, ncol;
+                transpose_op = true, buf_in, buf_fin, buf_fout, buf_out, cart_out)
         end
         delete!(incoming, level - 1)
     end
 
-    # 4. Leaf disaggregation into compact Maxwell (curl, transverse) fields
+    # 4. Leaf disaggregation directly from 2-component transverse spectra
+    #    For right-handed (e1, e2, d): d × (v1 e1 + v2 e2) = -v2 e1 + v1 e2,
+    #    and transverse part of (v1 e1 + v2 e2) is simply (v1 e1 + v2 e2)!
     inc_leaf = incoming[depth]
-    dirs = lgrid.dirs
     n2_ratio = (wave / vacuum_k)^2
     iw = im * wave
 
@@ -509,18 +619,23 @@ function _mlfma_apply_far(plan::_MLFMASpectrumPlan,
         tids = leaf.target_groups[b]
         isempty(tids) && continue
         loc = view(inc_leaf, :, :, b)
-        # Pack (curl, trans) features: (q_leaf, 6 * ncol)
         feats = Matrix{ComplexF64}(undef, q_leaf, 6 * ncol)
         @inbounds for c in 1:ncol
-            c0 = 3 * (c - 1)
+            c2 = 2 * (c - 1)
             f0 = 6 * (c - 1)
             for q in 1:q_leaf
-                dq = dirs[q]
-                v = SVector(loc[q, c0 + 1], loc[q, c0 + 2], loc[q, c0 + 3])
-                cv = iw * _sie_cross3(dq, v)
-                tv = n2_ratio * (v - _sie_dot3(dq, v) * dq)
-                feats[q, f0 + 1] = cv[1]; feats[q, f0 + 2] = cv[2]; feats[q, f0 + 3] = cv[3]
-                feats[q, f0 + 4] = tv[1]; feats[q, f0 + 5] = tv[2]; feats[q, f0 + 6] = tv[3]
+                v1 = loc[q, c2 + 1]
+                v2 = loc[q, c2 + 2]
+                e1 = le1[q]; e2 = le2[q]
+                # curl = i w (-v2 e1 + v1 e2), trans = (w/k)^2 (v1 e1 + v2 e2)
+                c1 = -iw * v2; c2v = iw * v1
+                t1 = n2_ratio * v1; t2 = n2_ratio * v2
+                feats[q, f0 + 1] = c1 * e1[1] + c2v * e2[1]
+                feats[q, f0 + 2] = c1 * e1[2] + c2v * e2[2]
+                feats[q, f0 + 3] = c1 * e1[3] + c2v * e2[3]
+                feats[q, f0 + 4] = t1 * e1[1] + t2 * e2[1]
+                feats[q, f0 + 5] = t1 * e1[2] + t2 * e2[2]
+                feats[q, f0 + 6] = t1 * e1[3] + t2 * e2[3]
             end
         end
         evals = plan.tgt_phases[b] * feats
