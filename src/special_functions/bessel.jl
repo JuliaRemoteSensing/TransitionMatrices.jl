@@ -170,11 +170,6 @@ function riccatibessely(nₘₐₓ, x)
     return χ, χ′
 end
 
-# Internal compatibility aliases so AirspeedVelocity PR-vs-main benchmarks
-# running `main`'s benchmark script still resolve against this PR.
-const ricattibesselj = riccatibesselj
-const estimate_ricattibesselj_extra_terms = estimate_riccatibesselj_extra_terms
-
 @testitem "Riccati-Bessel χ and χ′" begin
     # Check correctness of real-value Riccati-Bessel functions against GSL.
 

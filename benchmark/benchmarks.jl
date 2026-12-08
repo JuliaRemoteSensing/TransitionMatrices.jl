@@ -41,22 +41,14 @@ const ROT_REF = RotZYZ(0.3, 0.7, 0.5)
 const T_GENERAL = rotate(T_REF, ROT_REF)
 const θs = collect(range(0, π; length = 181))
 
-# Compatibility shims so PR-vs-main benchmarks work across the Ricatti -> Riccati rename.
-const _EST_RICCATI_EXTRA = isdefined(TransitionMatrices, :estimate_riccatibesselj_extra_terms) ?
-                           TransitionMatrices.estimate_riccatibesselj_extra_terms :
-                           TransitionMatrices.estimate_ricattibesselj_extra_terms
-const _RICCATI_J = isdefined(TransitionMatrices, :riccatibesselj) ?
-                   TransitionMatrices.riccatibesselj :
-                   TransitionMatrices.ricattibesselj
-
 # --------------------------------------------------------------------------
 # Special functions — the innermost recursions, sized by truncation order.
 # --------------------------------------------------------------------------
 let g = SUITE["special_functions"] = BenchmarkGroup(["math", "recurrence"])
     for nmax in (20, 50, 100)
         x = float(nmax)  # argument near the order: the demanding regime
-        nextra = _EST_RICCATI_EXTRA(nmax, x)
-        g["riccatibesselj_n$nmax"] = @benchmarkable $_RICCATI_J(
+        nextra = TransitionMatrices.estimate_riccatibesselj_extra_terms(nmax, x)
+        g["riccatibesselj_n$nmax"] = @benchmarkable TransitionMatrices.riccatibesselj(
             $nmax,
             $nextra,
             $x)
