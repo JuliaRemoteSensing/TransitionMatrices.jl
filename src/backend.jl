@@ -75,14 +75,6 @@ function _ka_iitm_prepare_state(backend::KABackend, T0, P_tab, T_tab, D_tab,
     error("KABackend requires the KernelAbstractions extension: run `using KernelAbstractions` first.")
 end
 
-function _ka_iitm_assemble_U!(state, coeff_ε, coeff_εinv, w_ϑ, scale_fac, freq_offset)
-    error("KABackend requires the KernelAbstractions extension: run `using KernelAbstractions` first.")
-end
-
-function _ka_iitm_riccati_step!(state, 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ, s_curr, s_ratio, wri, k)
-    error("KABackend requires the KernelAbstractions extension: run `using KernelAbstractions` first.")
-end
-
-function _ka_iitm_download_T(state, ::Type{CT}) where {CT}
-    error("KABackend requires the KernelAbstractions extension: run `using KernelAbstractions` first.")
-end
+function _ka_iitm_assemble_U! end
+function _ka_iitm_riccati_step! end
+function _ka_iitm_download_T end

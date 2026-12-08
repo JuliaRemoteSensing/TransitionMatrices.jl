@@ -171,53 +171,55 @@ function transition_matrix_iitm(s::AbstractNFoldShape{N, T, CT}, λ, nₘₐₓ,
                 _ka_iitm_assemble_U!(st, cε_mat, cεi_mat, w_sub, scale_fac, 2nₘₐₓ + 1)
                 _ka_iitm_riccati_step!(st, 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ, s_curr, s_ratio, wri, k)
             end
-        else
-            # Calculate for each rem
-            for (𝐓, 𝐔, it, degs) in zip(𝐓s, 𝐔s, its, degrees_list)
-                Threads.@threads for (q, (n′, m′)) in it
-                    for (p, (n, m)) in it
-                        sig = iseven(m + m′) ? 1 : -1
+            copyto!(s_prev, s_curr)
+            continue
+        end
 
-                        if has_symmetric_plane(s)
-                            c = iseven(n + m + n′ + m′) ? 2 : 0
-                            c̃ = 2 - c
-                        else
-                            c = 1
-                            c̃ = 1
-                        end
+        # Calculate for each rem
+        for (𝐓, 𝐔, it, degs) in zip(𝐓s, 𝐔s, its, degrees_list)
+            Threads.@threads for (q, (n′, m′)) in it
+                for (p, (n, m)) in it
+                    sig = iseven(m + m′) ? 1 : -1
 
-                        U = zero(SMatrix{3, 3, CT})
-
-                        for i in 1:Nϑ
-                            pptt = πₘₙ[i, n, m] * πₘₙ[i, n′, m′] + τ[i, n, m] * τ[i, n′, m′]
-                            pttp = πₘₙ[i, n, m] * τ[i, n′, m′] + τ[i, n, m] * πₘₙ[i, n′, m′]
-                            dd = d[i, n, m] * d[i, n′, m′]
-
-                            if isnothing(fourier_coeffs)
-                                for (j, φ) in enumerate(xφ)
-                                    ΔU = @SMatrix [c*pptt -c̃*im*pttp 0
-                                                   c̃*im*pttp c*pptt 0
-                                                   0 0 c * a½[n] * a½[n′] * dd/ε[j, i]]
-                                    U += w[i] * wφ[j] * cis((m′ - m) * φ) * (ε[j, i] - 1) * ΔU
-                                end
-                            else
-                                coeff_ε, coeff_εinv = fourier_coeffs
-                                freq = m′ - m
-                                cε = coeff_ε[freq, i]
-                                cεinv = coeff_εinv[freq, i]
-                                U += w[i] * @SMatrix [c*pptt*cε -c̃*im*pttp*cε 0
-                                               c̃*im*pttp*cε c*pptt*cε 0
-                                               0 0 c * a½[n] * a½[n′] * dd * cεinv]
-                            end
-                        end
-
-                        U *= (kr)^2 * sig * A[n] * A[n′] * N / 2 / π
-                        𝐔[(3p - 2):(3p), (3q - 2):(3q)] .= U
+                    if has_symmetric_plane(s)
+                        c = iseven(n + m + n′ + m′) ? 2 : 0
+                        c̃ = 2 - c
+                    else
+                        c = 1
+                        c̃ = 1
                     end
-                end
 
-                𝐓 .= _iitm_riccati_step(CT, 𝐓, 𝐔, 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ, s_curr, s_ratio, degs, wri, k)
+                    U = zero(SMatrix{3, 3, CT})
+
+                    for i in 1:Nϑ
+                        pptt = πₘₙ[i, n, m] * πₘₙ[i, n′, m′] + τ[i, n, m] * τ[i, n′, m′]
+                        pttp = πₘₙ[i, n, m] * τ[i, n′, m′] + τ[i, n, m] * πₘₙ[i, n′, m′]
+                        dd = d[i, n, m] * d[i, n′, m′]
+
+                        if isnothing(fourier_coeffs)
+                            for (j, φ) in enumerate(xφ)
+                                ΔU = @SMatrix [c*pptt -c̃*im*pttp 0
+                                               c̃*im*pttp c*pptt 0
+                                               0 0 c * a½[n] * a½[n′] * dd/ε[j, i]]
+                                U += w[i] * wφ[j] * cis((m′ - m) * φ) * (ε[j, i] - 1) * ΔU
+                            end
+                        else
+                            coeff_ε, coeff_εinv = fourier_coeffs
+                            freq = m′ - m
+                            cε = coeff_ε[freq, i]
+                            cεinv = coeff_εinv[freq, i]
+                            U += w[i] * @SMatrix [c*pptt*cε -c̃*im*pttp*cε 0
+                                           c̃*im*pttp*cε c*pptt*cε 0
+                                           0 0 c * a½[n] * a½[n′] * dd * cεinv]
+                        end
+                    end
+
+                    U *= (kr)^2 * sig * A[n] * A[n′] * N / 2 / π
+                    𝐔[(3p - 2):(3p), (3q - 2):(3q)] .= U
+                end
             end
+
+            𝐓 .= _iitm_riccati_step(CT, 𝐓, 𝐔, 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ, s_curr, s_ratio, degs, wri, k)
         end
 
         copyto!(s_prev, s_curr)

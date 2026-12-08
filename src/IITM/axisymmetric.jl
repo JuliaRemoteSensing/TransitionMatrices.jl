@@ -154,48 +154,50 @@ function transition_matrix_iitm(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐ
                 _ka_iitm_assemble_U!(st, cε_row, cεi_row, w_sub, kr2, 1)
                 _ka_iitm_riccati_step!(st, 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ, s_curr, s_ratio, wri, k)
             end
-        else
-            # Calculate shell dielectric weights at each polar node
-            w_ε = Vector{CT}(undef, Nϑ)
-            w_r = Vector{CT}(undef, Nϑ)
-            @inbounds for i in 1:Nϑ
-                εi = refractive_index(s, (r * sin(ϑ[i]), zero(T), r * x[i]))^2
-                c_val = w[i] * kr2 * (εi - one(CT))
-                w_ε[i] = c_val
-                w_r[i] = c_val / εi
-            end
+            copyto!(s_prev, s_curr)
+            continue
+        end
 
-            # Calculate for each m using GEMM U-block assembly
-            Threads.@threads for m in 0:nₘₐₓ
-                nₘᵢₙ = max(1, m)
-                nn = nₘₐₓ - nₘᵢₙ + 1
-                Pm, Tm, Dm = P_mats[m + 1], T_mats[m + 1], D_mats[m + 1]
-                U_diag = transpose(w_ε .* Pm) * Pm .+ transpose(w_ε .* Tm) * Tm
-                U_off = transpose(w_ε .* Pm) * Tm .+ transpose(w_ε .* Tm) * Pm
-                U_33 = transpose(w_r .* Dm) * Dm
+        # Calculate shell dielectric weights at each polar node
+        w_ε = Vector{CT}(undef, Nϑ)
+        w_r = Vector{CT}(undef, Nϑ)
+        @inbounds for i in 1:Nϑ
+            εi = refractive_index(s, (r * sin(ϑ[i]), zero(T), r * x[i]))^2
+            c_val = w[i] * kr2 * (εi - one(CT))
+            w_ε[i] = c_val
+            w_r[i] = c_val / εi
+        end
 
-                𝐔 = zeros(CT, 3nn, 3nn)
-                @inbounds for j in 1:nn, i in 1:nn
-                    c = sym ? (iseven(i + j) ? 2 : 0) : 1
-                    c̃ = sym ? (2 - c) : 1
-                    r1, r2, r3 = 3i - 2, 3i - 1, 3i
-                    c1, c2, c3 = 3j - 2, 3j - 1, 3j
-                    if c != 0
-                        ud = c * U_diag[i, j]
-                        𝐔[r1, c1] = ud
-                        𝐔[r2, c2] = ud
-                        𝐔[r3, c3] = c * U_33[i, j]
-                    end
-                    if c̃ != 0
-                        uo = c̃ * im * U_off[i, j]
-                        𝐔[r1, c2] = -uo
-                        𝐔[r2, c1] = uo
-                    end
+        # Calculate for each m using GEMM U-block assembly
+        Threads.@threads for m in 0:nₘₐₓ
+            nₘᵢₙ = max(1, m)
+            nn = nₘₐₓ - nₘᵢₙ + 1
+            Pm, Tm, Dm = P_mats[m + 1], T_mats[m + 1], D_mats[m + 1]
+            U_diag = transpose(w_ε .* Pm) * Pm .+ transpose(w_ε .* Tm) * Tm
+            U_off = transpose(w_ε .* Pm) * Tm .+ transpose(w_ε .* Tm) * Pm
+            U_33 = transpose(w_r .* Dm) * Dm
+
+            𝐔 = zeros(CT, 3nn, 3nn)
+            @inbounds for j in 1:nn, i in 1:nn
+                c = sym ? (iseven(i + j) ? 2 : 0) : 1
+                c̃ = sym ? (2 - c) : 1
+                r1, r2, r3 = 3i - 2, 3i - 1, 3i
+                c1, c2, c3 = 3j - 2, 3j - 1, 3j
+                if c != 0
+                    ud = c * U_diag[i, j]
+                    𝐔[r1, c1] = ud
+                    𝐔[r2, c2] = ud
+                    𝐔[r3, c3] = c * U_33[i, j]
                 end
-
-                Ts[m + 1] = _iitm_riccati_step(CT, Ts[m + 1], 𝐔, 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ,
-                    s_curr, s_ratio, degrees_list[m + 1], wri, k)
+                if c̃ != 0
+                    uo = c̃ * im * U_off[i, j]
+                    𝐔[r1, c2] = -uo
+                    𝐔[r2, c1] = uo
+                end
             end
+
+            Ts[m + 1] = _iitm_riccati_step(CT, Ts[m + 1], 𝐔, 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ,
+                s_curr, s_ratio, degrees_list[m + 1], wri, k)
         end
 
         copyto!(s_prev, s_curr)

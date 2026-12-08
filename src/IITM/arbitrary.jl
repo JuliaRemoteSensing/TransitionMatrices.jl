@@ -153,51 +153,53 @@ function transition_matrix_iitm(s::AbstractShape{T, CT}, λ, nₘₐₓ, Nr, Nϑ
             _ka_iitm_assemble_U!(ka_state, parent(coeff_ε), parent(coeff_εinv),
                 view(w, 1:Nϑ), (kr)^2 / (2 * T(π)), 2nₘₐₓ + 1)
             _ka_iitm_riccati_step!(ka_state, 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ, s_curr, s_ratio, wri, k)
-        else
-            Threads.@threads for (q, (n′, m′)) in enumerate(it)
-                for (p, (n, m)) in enumerate(it)
-                    sig = iseven(m + m′) ? 1 : -1
-
-                    if has_symmetric_plane(s)
-                        c = iseven(n + m + n′ + m′) ? 2 : 0
-                        c̃ = 2 - c
-                    else
-                        c = 1
-                        c̃ = 1
-                    end
-
-                    U = zero(SMatrix{3, 3, CT})
-
-                    for i in 1:Nϑ
-                        pptt = πₘₙ[i, n, m] * πₘₙ[i, n′, m′] + τ[i, n, m] * τ[i, n′, m′]
-                        pttp = πₘₙ[i, n, m] * τ[i, n′, m′] + τ[i, n, m] * πₘₙ[i, n′, m′]
-                        dd = d[i, n, m] * d[i, n′, m′]
-
-                        if isnothing(fourier_coeffs)
-                            for (j, φ) in enumerate(xφ)
-                                ΔU = @SMatrix [c*pptt -c̃*im*pttp 0
-                                               c̃*im*pttp c*pptt 0
-                                               0 0 c * a½[n] * a½[n′] * dd/ε[j, i]]
-                                U += w[i] * wφ * cis((m′ - m) * φ) * (ε[j, i] - 1) * ΔU
-                            end
-                        else
-                            coeff_ε, coeff_εinv = fourier_coeffs
-                            freq = m′ - m
-                            cε = coeff_ε[freq, i]
-                            cεinv = coeff_εinv[freq, i]
-                            U += w[i] * @SMatrix [c*pptt*cε -c̃*im*pttp*cε 0
-                                           c̃*im*pttp*cε c*pptt*cε 0
-                                           0 0 c * a½[n] * a½[n′] * dd * cεinv]
-                        end
-                    end
-
-                    U *= (kr)^2 * sig * A[n] * A[n′] / 2 / π
-                    𝐔[(3p - 2):(3p), (3q - 2):(3q)] .= U
-                end
-            end
-
-            𝐓 = _iitm_riccati_step(CT, 𝐓, 𝐔, 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ, s_curr, s_ratio, degrees, wri, k)
+            copyto!(s_prev, s_curr)
+            continue
         end
+
+        Threads.@threads for (q, (n′, m′)) in enumerate(it)
+            for (p, (n, m)) in enumerate(it)
+                sig = iseven(m + m′) ? 1 : -1
+
+                if has_symmetric_plane(s)
+                    c = iseven(n + m + n′ + m′) ? 2 : 0
+                    c̃ = 2 - c
+                else
+                    c = 1
+                    c̃ = 1
+                end
+
+                U = zero(SMatrix{3, 3, CT})
+
+                for i in 1:Nϑ
+                    pptt = πₘₙ[i, n, m] * πₘₙ[i, n′, m′] + τ[i, n, m] * τ[i, n′, m′]
+                    pttp = πₘₙ[i, n, m] * τ[i, n′, m′] + τ[i, n, m] * πₘₙ[i, n′, m′]
+                    dd = d[i, n, m] * d[i, n′, m′]
+
+                    if isnothing(fourier_coeffs)
+                        for (j, φ) in enumerate(xφ)
+                            ΔU = @SMatrix [c*pptt -c̃*im*pttp 0
+                                           c̃*im*pttp c*pptt 0
+                                           0 0 c * a½[n] * a½[n′] * dd/ε[j, i]]
+                            U += w[i] * wφ * cis((m′ - m) * φ) * (ε[j, i] - 1) * ΔU
+                        end
+                    else
+                        coeff_ε, coeff_εinv = fourier_coeffs
+                        freq = m′ - m
+                        cε = coeff_ε[freq, i]
+                        cεinv = coeff_εinv[freq, i]
+                        U += w[i] * @SMatrix [c*pptt*cε -c̃*im*pttp*cε 0
+                                       c̃*im*pttp*cε c*pptt*cε 0
+                                       0 0 c * a½[n] * a½[n′] * dd * cεinv]
+                    end
+                end
+
+                U *= (kr)^2 * sig * A[n] * A[n′] / 2 / π
+                𝐔[(3p - 2):(3p), (3q - 2):(3q)] .= U
+            end
+        end
+
+        𝐓 = _iitm_riccati_step(CT, 𝐓, 𝐔, 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ, s_curr, s_ratio, degrees, wri, k)
 
         copyto!(s_prev, s_curr)
     end
@@ -353,8 +355,15 @@ end
     @test maximum(abs, T_arb_32.container .- T_arb_cpu.container) /
           maximum(abs, T_arb_cpu.container) < 1e-5
 
-    # 4. Extended precision shapes rejected cleanly on KABackend
+    # 4. Extended precision shapes rejected cleanly on KABackend across all 3 IITM solvers
     sph_d64 = Spheroid(Double64(1.0), Double64(1.5), complex(Double64(1.5)))
     @test_throws ArgumentError transition_matrix(sph_d64, Double64(λ), IITM(4, 8, 16);
+        backend = bk64)
+    pr_d64 = Prism(6, Double64(1.0), Double64(1.5), complex(Double64(1.5)))
+    @test_throws ArgumentError transition_matrix(pr_d64, Double64(λ), IITM(4, 8, 16, 16);
+        backend = bk64)
+    grs_d64 = GaussianRandomSphere(Double64(1.0), Double64(0.05),
+        [(2, 0, Double64(0.4))], complex(Double64(1.311)))
+    @test_throws ArgumentError transition_matrix(grs_d64, Double64(λ), IITM(4, 8, 16, 16);
         backend = bk64)
 end
