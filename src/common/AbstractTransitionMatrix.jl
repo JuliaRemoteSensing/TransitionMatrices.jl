@@ -457,7 +457,7 @@ Keyword arguments:
 - `full`: Whether to return the full expansion coefficients (`β₃` to `β₆`). Default to `false`.
 """
 function expansion_coefficients(𝐓::AbstractTransitionMatrix{CT, N}, λ;
-        full = false) where {CT, N}
+        full = false, dist::AbstractDistribution = SerialDistribution()) where {CT, N}
     Cˢᶜᵃ = Float64(scattering_cross_section(𝐓, λ))
     λ = Float64(λ)
 
@@ -508,10 +508,11 @@ function expansion_coefficients(𝐓::AbstractTransitionMatrix{CT, N}, λ;
                        ((4N + 1) * N * (2N + 1) * 4 + N * N * (2N + 1) * 8 +
                         N * (2N + 1) + 4N + (4N + 1) * N)
         max_workers_by_mem = max(1, fld(512 * 1024 * 1024, max(1, worker_bytes)))
-        concurrency = min(nthreads, 2N + 1, max_workers_by_mem)
+        my_Js = dist_cyclic_indices(0:(2N), dist)
+        concurrency = max(1, min(nthreads, length(my_Js), max_workers_by_mem))
         Dpartials = [zeros(ComplexF64, N, N, 2N + 1, 8) for _ in 1:concurrency]
-        jobs = Channel{Int}(2N + 1)
-        for J in 0:(2N)
+        jobs = Channel{Int}(max(1, length(my_Js)))
+        for J in my_Js
             put!(jobs, J)
         end
         close(jobs)
@@ -623,6 +624,7 @@ function expansion_coefficients(𝐓::AbstractTransitionMatrix{CT, N}, λ;
         for worker in 2:concurrency
             D .+= Dpartials[worker]
         end
+        dist_allreduce!(D, +, dist)
         conj!(D)
 
         @debug "Calculating g..."

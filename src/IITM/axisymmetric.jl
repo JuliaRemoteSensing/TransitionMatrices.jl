@@ -22,7 +22,9 @@ Returns:
 - `𝐓`: an `AxisymmetricTransitionMatrix` struct representing the T-Matrix.
 """
 function transition_matrix_iitm(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐₓ, Nr, Nϑ
-        ; rₘᵢₙ = rmin(s), backend::AbstractComputeBackend = CPUBackend()) where {T, CT}
+        ; rₘᵢₙ = rmin(s), backend::AbstractComputeBackend = CPUBackend(),
+        dist::AbstractDistribution = SerialDistribution()) where {T, CT}
+    _check_dist_eltype(CT, dist)
     if backend isa KABackend && !(T === Float64 || T === Float32)
         throw(ArgumentError("KABackend IITM requires Float32 or Float64 geometry precision, got $T"))
     end
@@ -104,10 +106,13 @@ function transition_matrix_iitm(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐ
     s_curr = similar(s_prev)
     s_ratio = similar(s_prev)
     degrees_list = [collect(max(1, m):nₘₐₓ) for m in 0:nₘₐₓ]
+    my_ms = dist_cyclic_indices(0:nₘₐₓ, dist)
+    my_m_set = dist_size(dist) > 1 ? Set(my_ms) : nothing
     ka_states = if backend isa KABackend
-        [_ka_iitm_prepare_state(backend, Ts[m + 1], P_mats[m + 1], T_mats[m + 1],
+        [my_m_set === nothing || (m in my_m_set) ?
+         _ka_iitm_prepare_state(backend, Ts[m + 1], P_mats[m + 1], T_mats[m + 1],
              D_mats[m + 1], degrees_list[m + 1], fill(m, length(degrees_list[m + 1])),
-             sym, nₘₐₓ) for m in 0:nₘₐₓ]
+             sym, nₘₐₓ) : nothing for m in 0:nₘₐₓ]
     else
         nothing
     end
@@ -149,7 +154,7 @@ function transition_matrix_iitm(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐ
                 cεi_row[1, i] = (εi - one(CT)) / εi
             end
             w_sub = view(w, 1:Nϑ)
-            for m in 0:nₘₐₓ
+            for m in my_ms
                 st = ka_states[m + 1]
                 _ka_iitm_assemble_U!(st, cε_row, cεi_row, w_sub, kr2, 1)
                 _ka_iitm_riccati_step!(st, 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ, s_curr, s_ratio, wri, k)
@@ -169,7 +174,7 @@ function transition_matrix_iitm(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐ
         end
 
         # Calculate for each m using GEMM U-block assembly
-        Threads.@threads for m in 0:nₘₐₓ
+        Threads.@threads for m in my_ms
             nₘᵢₙ = max(1, m)
             nn = nₘₐₓ - nₘᵢₙ + 1
             Pm, Tm, Dm = P_mats[m + 1], T_mats[m + 1], D_mats[m + 1]
@@ -204,9 +209,14 @@ function transition_matrix_iitm(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐ
     end
 
     if ka_states !== nothing
-        for m in 0:nₘₐₓ
+        for m in my_ms
             Ts[m + 1] = _ka_iitm_download_T(ka_states[m + 1], CT)
         end
+    end
+
+    if my_m_set !== nothing
+        owned_slots = Set(m + 1 for m in my_m_set)
+        dist_allreduce_blocks!(Ts, owned_slots, collect(1:(nₘₐₓ + 1)), dist)
     end
 
     for m in 0:nₘₐₓ

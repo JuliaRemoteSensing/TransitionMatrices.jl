@@ -316,11 +316,15 @@ function prepare_sie(s::AbstractShape, λ,
         slv.gmres_maxiter, slv.block_size, backend)
 end
 
-transition_matrix(prep::SIEPreparation, nₘₐₓ::Integer) = _sie_solve_from_prep(prep, Int(nₘₐₓ))
+function transition_matrix(prep::SIEPreparation, nₘₐₓ::Integer;
+        dist::AbstractDistribution = SerialDistribution())
+    return _sie_solve_from_prep(prep, Int(nₘₐₓ); dist)
+end
 
 # ── Fixed dispatch (thin shims over the existing implementations) ─────────────
 function transition_matrix(s::AbstractShape, λ, slv::SurfaceIntegral;
-        backend::AbstractComputeBackend = CPUBackend())
+        backend::AbstractComputeBackend = CPUBackend(),
+        dist::AbstractDistribution = SerialDistribution())
     return transition_matrix_sie(s, λ, slv.nₘₐₓ;
         subdivisions = slv.subdivisions,
         inner_subdivisions = slv.inner_subdivisions,
@@ -337,11 +341,13 @@ function transition_matrix(s::AbstractShape, λ, slv::SurfaceIntegral;
         block_size = slv.block_size,
         mlfma_depth = slv.mlfma_depth,
         mlfma_digits = slv.mlfma_digits,
-        backend = backend)
+        backend = backend,
+        dist = dist)
 end
 
 function transition_matrix(s::AbstractShape, λ, slv::AdaptiveSurfaceIntegral;
-        backend::AbstractComputeBackend = CPUBackend())
+        backend::AbstractComputeBackend = CPUBackend(),
+        dist::AbstractDistribution = SerialDistribution())
     return transition_matrix_sie_adaptive(s, λ;
         nₛₜₐᵣₜ = slv.nₛₜₐᵣₜ,
         nₘₐₓ = slv.nₘₐₓ,
@@ -365,19 +371,24 @@ function transition_matrix(s::AbstractShape, λ, slv::AdaptiveSurfaceIntegral;
         block_size = slv.block_size,
         mlfma_depth = slv.mlfma_depth,
         mlfma_digits = slv.mlfma_digits,
-        backend = backend)
+        backend = backend,
+        dist = dist)
 end
 
-function transition_matrix(s::AbstractAxisymmetricShape, λ, slv::EBCM)
-    return transition_matrix(s, λ, slv.nₘₐₓ, slv.Ng; stable = slv.stable)
+function transition_matrix(s::AbstractAxisymmetricShape, λ, slv::EBCM;
+        dist::AbstractDistribution = SerialDistribution())
+    return transition_matrix(s, λ, slv.nₘₐₓ, slv.Ng; stable = slv.stable, dist)
 end
 
 function transition_matrix(s::AbstractShape, λ, slv::IITM;
-        backend::AbstractComputeBackend = CPUBackend())
+        backend::AbstractComputeBackend = CPUBackend(),
+        dist::AbstractDistribution = SerialDistribution())
     rₘᵢₙ = slv.rₘᵢₙ === nothing ? rmin(s) : slv.rₘᵢₙ
     if slv.Nφ === nothing
-        return transition_matrix_iitm(s, λ, slv.nₘₐₓ, slv.Nr, slv.Nϑ; rₘᵢₙ, backend)
+        return transition_matrix_iitm(s, λ, slv.nₘₐₓ, slv.Nr, slv.Nϑ; rₘᵢₙ, backend, dist)
     else
+        dist_size(dist) == 1 || throw(ArgumentError(
+            "Distributed execution (`dist_size(dist) > 1`) for IITM currently supports axisymmetric shapes only; pass `SerialDistribution()` for nfold/arbitrary IITM"))
         return transition_matrix_iitm(s, λ, slv.nₘₐₓ, slv.Nr, slv.Nϑ, slv.Nφ; rₘᵢₙ, backend)
     end
 end
