@@ -23,7 +23,9 @@ Returns:
 - `𝐓`: a `TransitionMatrix` struct representing the T-Matrix.
 """
 function transition_matrix_iitm(s::AbstractNFoldShape{N, T, CT}, λ, nₘₐₓ, Nr, Nϑ,
-        Nφ; rₘᵢₙ = rmin(s), backend::AbstractComputeBackend = CPUBackend()) where {N, T, CT}
+        Nφ; rₘᵢₙ = rmin(s), backend::AbstractComputeBackend = CPUBackend(),
+        dist::AbstractDistribution = SerialDistribution()) where {N, T, CT}
+    _check_dist_eltype(CT, dist)
     if backend isa KABackend && !(T === Float64 || T === Float32)
         throw(ArgumentError("KABackend IITM requires Float32 or Float64 geometry precision, got $T"))
     end
@@ -101,9 +103,12 @@ function transition_matrix_iitm(s::AbstractNFoldShape{N, T, CT}, λ, nₘₐₓ,
     s_curr = similar(s_prev)
     s_ratio = similar(s_prev)
     degrees_list = [[n for (_, (n, _)) in it] for it in its]
+    my_blks = dist_cyclic_indices(1:length(𝐓s), dist)
+    my_blk_set = dist_size(dist) > 1 ? Set(my_blks) : nothing
     ka_states = if backend isa KABackend
         sym = has_symmetric_plane(s)
-        [begin
+        [my_blk_set === nothing || (idx in my_blk_set) ? begin
+             𝐓_b, blk, degs_b = 𝐓s[idx], its[idx], degrees_list[idx]
              L_b = length(blk)
              P_b = Matrix{T}(undef, Nϑ, L_b)
              T_b = Matrix{T}(undef, Nϑ, L_b)
@@ -120,7 +125,7 @@ function transition_matrix_iitm(s::AbstractNFoldShape{N, T, CT}, λ, nₘₐₓ,
                  end
              end
              _ka_iitm_prepare_state(backend, 𝐓_b, P_b, T_b, D_b, degs_b, ords_b, sym, nₘₐₓ)
-         end for (𝐓_b, blk, degs_b) in zip(𝐓s, its, degrees_list)]
+         end : nothing for idx in eachindex(𝐓s)]
     else
         nothing
     end
@@ -167,7 +172,8 @@ function transition_matrix_iitm(s::AbstractNFoldShape{N, T, CT}, λ, nₘₐₓ,
             cεi_mat = parent(coeff_εinv)
             scale_fac = (kr)^2 * N / (2 * T(π))
             w_sub = view(w, 1:Nϑ)
-            for st in ka_states
+            for idx in my_blks
+                st = ka_states[idx]
                 _ka_iitm_assemble_U!(st, cε_mat, cεi_mat, w_sub, scale_fac, 2nₘₐₓ + 1)
                 _ka_iitm_riccati_step!(st, 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ, s_curr, s_ratio, wri, k)
             end
@@ -175,8 +181,9 @@ function transition_matrix_iitm(s::AbstractNFoldShape{N, T, CT}, λ, nₘₐₓ,
             continue
         end
 
-        # Calculate for each rem
-        for (𝐓, 𝐔, it, degs) in zip(𝐓s, 𝐔s, its, degrees_list)
+        # Calculate for each owned rem block
+        for idx in my_blks
+            𝐓, 𝐔, it, degs = 𝐓s[idx], 𝐔s[idx], its[idx], degrees_list[idx]
             Threads.@threads for (q, (n′, m′)) in it
                 for (p, (n, m)) in it
                     sig = iseven(m + m′) ? 1 : -1
@@ -226,9 +233,13 @@ function transition_matrix_iitm(s::AbstractNFoldShape{N, T, CT}, λ, nₘₐₓ,
     end
 
     if ka_states !== nothing
-        for idx in eachindex(𝐓s)
+        for idx in my_blks
             𝐓s[idx] = _ka_iitm_download_T(ka_states[idx], CT)
         end
+    end
+
+    if my_blk_set !== nothing
+        dist_allreduce_blocks!(𝐓s, my_blk_set, collect(eachindex(𝐓s)), dist)
     end
 
     for (𝐓, degs) in zip(𝐓s, degrees_list)

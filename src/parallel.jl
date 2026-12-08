@@ -225,10 +225,23 @@ end
     T_ebcm_d = transition_matrix(sph, λ, EBCM(5, 40); dist = d)
     @test maximum(maximum(abs, a .- b) for (a, b) in zip(T_ebcm_d.𝐓, T_ebcm_s.𝐓)) < 1e-13
 
-    # B. Axisymmetric IITM (m-mode cyclic sharding across 3 ranks)
+    # B. Axisymmetric IITM, N-fold Prism IITM, and ConformalIITM across 3 ranks
     T_iitm_s = transition_matrix(sph, λ, IITM(5, 12, 24))
     T_iitm_d = transition_matrix(sph, λ, IITM(5, 12, 24); dist = d)
     @test maximum(maximum(abs, a .- b) for (a, b) in zip(T_iitm_d.𝐓, T_iitm_s.𝐓)) < 1e-13
+
+    pr6 = Prism(6, 1.0, 2.0, 1.5 + 0.02im)
+    T_nf_s = transition_matrix(pr6, λ, IITM(4, 8, 16, 16))
+    T_nf_d = transition_matrix(pr6, λ, IITM(4, 8, 16, 16); dist = d)
+    @test maximum(abs, T_nf_d.container .- T_nf_s.container) < 1e-13
+
+    T_cf_s = transition_matrix(sph, λ, ConformalIITM(4, 6, 12))
+    T_cf_d = transition_matrix(sph, λ, ConformalIITM(4, 6, 12); dist = d)
+    @test maximum(maximum(abs, a .- b) for (a, b) in zip(T_cf_d.𝐓, T_cf_s.𝐓)) < 1e-13
+
+    T_cfp_s = transition_matrix(pr6, λ, ConformalIITM(4, 4, 10))
+    T_cfp_d = transition_matrix(pr6, λ, ConformalIITM(4, 4, 10); dist = d)
+    @test maximum(abs, T_cfp_d.container .- T_cfp_s.container) < 1e-13
 
     # C. Streaming general expansion_coefficients (J cyclic sharding, full = true)
     T_rot = rotate(T_ebcm_s, RotZYZ(0.3, 0.7, 0.5))
@@ -298,21 +311,30 @@ end
 
     # Exercise multi-rank solver dispatch paths in-process (EBCM, IITM, SIE, Adaptive SIE)
     using Arblib: Arb, Acb
-    using TransitionMatrices: Spheroid, Prism, EBCM, IITM, SurfaceIntegral,
-                              AdaptiveSurfaceIntegral, transition_matrix, prepare_sie,
-                              dist_allreduce_blocks!
+    using TransitionMatrices: Spheroid, Prism, GaussianRandomSphere, EBCM, IITM,
+                              ConformalIITM, SurfaceIntegral, AdaptiveSurfaceIntegral,
+                              transition_matrix, prepare_sie, dist_allreduce_blocks!
     @test dist_allreduce_blocks!([zeros(1, 1)], Set([1]), [1], sd) == [zeros(1, 1)]
     sph_m = Spheroid(1.0, 1.5, 1.4 + 0.01im)
+    pr_m = Prism(4, 1.0, 1.5, 1.4 + 0.01im)
+    grs_m = GaussianRandomSphere(1.0, 0.05, [(2, 0, 0.3)], 1.4 + 0.01im)
     @test transition_matrix(sph_m, 2π, EBCM(3, 24); dist = md0) isa
           TransitionMatrices.AxisymmetricTransitionMatrix
     @test transition_matrix(sph_m, 2π, IITM(3, 8, 16); dist = md0) isa
           TransitionMatrices.AxisymmetricTransitionMatrix
-    @test_throws ArgumentError transition_matrix(Prism(4, 1.0, 1.5, 1.4 + 0.01im), 2π,
-        IITM(3, 6, 12, 12); dist = md0)
+    @test transition_matrix(pr_m, 2π, IITM(3, 6, 12, 12); dist = md0) isa
+          TransitionMatrices.TransitionMatrix
+    @test transition_matrix(sph_m, 2π, ConformalIITM(3, 4, 8); dist = md0) isa
+          TransitionMatrices.AxisymmetricTransitionMatrix
+    @test transition_matrix(pr_m, 2π, ConformalIITM(3, 4, 8); dist = md0) isa
+          TransitionMatrices.TransitionMatrix
+    @test_throws ArgumentError transition_matrix(grs_m, 2π, IITM(3, 6, 12, 12); dist = md0)
     # Non-isbitstype (Arb/Acb) rejected upfront on multi-rank runs
     sph_arb = Spheroid(Arb(1.0), Arb(1.5), Acb(1.4, 0.01))
     @test_throws ArgumentError transition_matrix(sph_arb, Arb(2π), EBCM(3, 24); dist = md0)
     @test_throws ArgumentError transition_matrix(sph_arb, Arb(2π), IITM(3, 6, 12); dist = md0)
+    @test_throws ArgumentError transition_matrix(sph_arb, Arb(2π), ConformalIITM(3, 4, 8);
+        dist = md0)
     prep_m = prepare_sie(sph_m, 2π, SurfaceIntegral(2; subdivisions = 1, node_order = 3,
         public_order = 4, near_order = 4, radiation_order = 4, linear_solver = :lu))
     @test transition_matrix(prep_m, 2; dist = md0) isa TransitionMatrices.TransitionMatrix

@@ -975,7 +975,115 @@ function TransitionMatrices._ka_iitm_riccati_step!(state::_KAIITMBlockState{B, F
     return state.T_dev
 end
 
+function TransitionMatrices._ka_iitm_set_U!(state::_KAIITMBlockState{B, FT},
+        U_host::AbstractMatrix) where {B, FT}
+    copyto!(state.U_dev, Complex{FT}.(U_host))
+    return state.U_dev
+end
+
 function TransitionMatrices._ka_iitm_download_T(state::_KAIITMBlockState,
+        ::Type{CT}) where {CT}
+    synchronize(state.ka_backend)
+    return CT.(Array(state.T_dev))
+end
+
+# ── GPU / KA Acceleration for ConformalIITM Möbius RK4 Step ──────────────────
+
+@kernel function _ka_add_diag_one_kernel!(A)
+    d = @index(Global)
+    CT = eltype(A)
+    @inbounds A[d, d] += one(CT)
+end
+
+struct _KAMobiusBlockState{B, FT, AM, AI}
+    ka_backend::B
+    L::Int
+    T_dev::AM     # 2L × 2L Complex{FT}
+    tmp_dev::AM   # 4L × 4L Complex{FT}
+    K2_dev::AM    # 4L × 4L Complex{FT}
+    K3_dev::AM    # 4L × 4L Complex{FT}
+    K4_dev::AM    # 4L × 4L Complex{FT}
+    Φ_dev::AM     # 4L × 4L Complex{FT}
+    num_dev::AM   # 2L × 2L Complex{FT}
+    den_dev::AM   # 2L × 2L Complex{FT}
+    degs::AI      # L Int32
+end
+
+function TransitionMatrices._ka_mobius_prepare_state(bk::KABackend{B, FT},
+        T0::AbstractMatrix,
+        degs::AbstractVector{<:Integer}) where {B <: KernelAbstractions.Backend, FT <: AbstractFloat}
+    ka = bk.backend
+    CT = Complex{FT}
+    L = length(degs)
+    T_dev = _ka_upload(ka, CT.(T0))
+    degs_dev = _ka_upload(ka, Int32.(degs))
+    return _KAMobiusBlockState{B, FT, typeof(T_dev), typeof(degs_dev)}(
+        ka, L, T_dev,
+        allocate(ka, CT, 4L, 4L), allocate(ka, CT, 4L, 4L),
+        allocate(ka, CT, 4L, 4L), allocate(ka, CT, 4L, 4L),
+        allocate(ka, CT, 4L, 4L), allocate(ka, CT, 2L, 2L),
+        allocate(ka, CT, 2L, 2L), degs_dev)
+end
+
+function TransitionMatrices._ka_mobius_step!(state::_KAMobiusBlockState{B, FT},
+        Ma_host::AbstractMatrix, Mm_host::AbstractMatrix, Mb_host::AbstractMatrix,
+        s_ratio, h::Real) where {B, FT}
+    ka = state.ka_backend
+    CT = Complex{FT}
+    L = state.L
+    n4 = 4L
+    h_ft = FT(h)
+    h2 = FT(0.5) * h_ft
+    h6 = h_ft / FT(6)
+
+    sr_dev = _ka_upload(ka, FT.(s_ratio))
+    _ka_iitm_rescale_T_kernel!(ka)(state.T_dev, sr_dev, state.degs; ndrange = (L, L))
+
+    Ma = _ka_upload(ka, CT.(Ma_host))
+    Mm = _ka_upload(ka, CT.(Mm_host))
+    Mb = _ka_upload(ka, CT.(Mb_host))
+
+    add1! = _ka_add_diag_one_kernel!(ka)
+
+    # K2 = Mm * (I + (h/2)*Ma)
+    state.tmp_dev .= h2 .* Ma
+    add1!(state.tmp_dev; ndrange = n4)
+    mul!(state.K2_dev, Mm, state.tmp_dev)
+
+    # K3 = Mm * (I + (h/2)*K2)
+    state.tmp_dev .= h2 .* state.K2_dev
+    add1!(state.tmp_dev; ndrange = n4)
+    mul!(state.K3_dev, Mm, state.tmp_dev)
+
+    # K4 = Mb * (I + h*K3)
+    state.tmp_dev .= h_ft .* state.K3_dev
+    add1!(state.tmp_dev; ndrange = n4)
+    mul!(state.K4_dev, Mb, state.tmp_dev)
+
+    # Φ = I + (h/6) * (Ma + 2*K2 + 2*K3 + K4)
+    state.Φ_dev .= h6 .* (Ma .+ FT(2) .* state.K2_dev .+ FT(2) .* state.K3_dev .+ state.K4_dev)
+    add1!(state.Φ_dev; ndrange = n4)
+
+    n2 = 2L
+    Φ11 = @view state.Φ_dev[1:n2, 1:n2]
+    Φ12 = @view state.Φ_dev[1:n2, (n2 + 1):n4]
+    Φ21 = @view state.Φ_dev[(n2 + 1):n4, 1:n2]
+    Φ22 = @view state.Φ_dev[(n2 + 1):n4, (n2 + 1):n4]
+
+    mul!(state.num_dev, Φ22, state.T_dev)
+    state.num_dev .+= Φ21
+    mul!(state.den_dev, Φ12, state.T_dev)
+    state.den_dev .+= Φ11
+
+    # T_next = num / den = (den' \ num')'
+    den_t = copy(adjoint(state.den_dev))
+    num_t = copy(adjoint(state.num_dev))
+    sol_t = _ka_dense_solve(ka, den_t, num_t)
+    copyto!(state.T_dev, adjoint(sol_t))
+    return state.T_dev
+end
+
+function TransitionMatrices._ka_mobius_download_T(state::_KAMobiusBlockState,
         ::Type{CT}) where {CT}
     synchronize(state.ka_backend)
     return CT.(Array(state.T_dev))
