@@ -204,6 +204,7 @@ Returns:
 function transition_matrix(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐₓ, Ng;
         zerofn = () -> zero(CT), stable = false,
         dist::AbstractDistribution = SerialDistribution()) where {T, CT}
+    _check_dist_eltype(CT, dist)
     stable && !(s isa Spheroid) &&
         throw(ArgumentError("stable=true is only valid for spheroids: the \
               cancellation-free F⁺ integrands rely on the spheroid surface making \

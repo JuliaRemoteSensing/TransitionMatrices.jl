@@ -10,8 +10,8 @@
 Abstract supertype for distributed-memory execution contexts
 ([`SerialDistribution`](@ref), [`MPIDistribution`](@ref)). Pass `dist = ...`
 to `transition_matrix` (`EBCM`, `IITM`, `SurfaceIntegral`,
-`AdaptiveSurfaceIntegral`), [`prepare_sie`](@ref), or
-[`expansion_coefficients`](@ref).
+`AdaptiveSurfaceIntegral`, or a prepared `transition_matrix(prep, nₘₐₓ; dist)`),
+or to [`expansion_coefficients`](@ref).
 """
 abstract type AbstractDistribution end
 
@@ -128,6 +128,16 @@ function dist_allgather_cols!(dst::Matrix{T}, src::Matrix{T},
         col_counts::Vector{Int}, ::SerialDistribution) where {T}
     copyto!(dst, src)
     return dst
+end
+
+# Reject non-isbitstype element types (e.g. `Arb`/`Acb`/`BigFloat`) before doing
+# local work on multi-rank runs, since MPI datatypes require `isbitstype`.
+function _check_dist_eltype(::Type{CT}, d::AbstractDistribution) where {CT}
+    if dist_size(d) > 1 && !isbitstype(CT)
+        throw(ArgumentError(
+            "Distributed execution (`dist_size(dist) > 1`) requires an `isbitstype` element type (e.g. ComplexF64, ComplexF32, Complex{Double64}); got $CT"))
+    end
+    return nothing
 end
 
 # Pack a collection of matrix blocks (zeroing unowned entries), perform ONE
@@ -256,10 +266,7 @@ end
         path = joinpath(dir, "test_mpi_3ranks.jl")
         write(path, script)
         proj = dirname(Base.active_project())
-        cov_opt = Base.JLOptions().code_coverage
-        cov_flag = cov_opt == 1 ? "--code-coverage=user" :
-                   cov_opt == 2 ? "--code-coverage=all" : "--code-coverage=none"
-        cmd = `$(MPI.mpiexec()) -n 3 $(Base.julia_cmd()) --startup-file=no $cov_flag --project=$proj $path`
+        cmd = `$(MPI.mpiexec()) -n 3 $(Base.julia_cmd()) --startup-file=no --code-coverage=none --project=$proj $path`
         @test success(run(cmd))
     end
 
@@ -289,8 +296,11 @@ end
     @test dist_cyclic_indices(0:4, md1_mock) == [1, 3]
 
     # Exercise multi-rank solver dispatch paths in-process (EBCM, IITM, SIE, Adaptive SIE)
+    using Arblib: Arb, Acb
     using TransitionMatrices: Spheroid, Prism, EBCM, IITM, SurfaceIntegral,
-                              AdaptiveSurfaceIntegral, transition_matrix, prepare_sie
+                              AdaptiveSurfaceIntegral, transition_matrix, prepare_sie,
+                              dist_allreduce_blocks!
+    @test dist_allreduce_blocks!([zeros(1, 1)], Set([1]), [1], sd) == [zeros(1, 1)]
     sph_m = Spheroid(1.0, 1.5, 1.4 + 0.01im)
     @test transition_matrix(sph_m, 2π, EBCM(3, 24); dist = md0) isa
           TransitionMatrices.AxisymmetricTransitionMatrix
@@ -298,6 +308,10 @@ end
           TransitionMatrices.AxisymmetricTransitionMatrix
     @test_throws ArgumentError transition_matrix(Prism(4, 1.0, 1.5, 1.4 + 0.01im), 2π,
         IITM(3, 6, 12, 12); dist = md0)
+    # Non-isbitstype (Arb/Acb) rejected upfront on multi-rank runs
+    sph_arb = Spheroid(Arb(1.0), Arb(1.5), Acb(1.4, 0.01))
+    @test_throws ArgumentError transition_matrix(sph_arb, Arb(2π), EBCM(3, 24); dist = md0)
+    @test_throws ArgumentError transition_matrix(sph_arb, Arb(2π), IITM(3, 6, 12); dist = md0)
     prep_m = prepare_sie(sph_m, 2π, SurfaceIntegral(2; subdivisions = 1, node_order = 3,
         public_order = 4, near_order = 4, radiation_order = 4, linear_solver = :lu))
     @test transition_matrix(prep_m, 2; dist = md0) isa TransitionMatrices.TransitionMatrix

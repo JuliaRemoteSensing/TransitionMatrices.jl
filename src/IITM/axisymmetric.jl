@@ -24,6 +24,7 @@ Returns:
 function transition_matrix_iitm(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐₓ, Nr, Nϑ
         ; rₘᵢₙ = rmin(s), backend::AbstractComputeBackend = CPUBackend(),
         dist::AbstractDistribution = SerialDistribution()) where {T, CT}
+    _check_dist_eltype(CT, dist)
     if backend isa KABackend && !(T === Float64 || T === Float32)
         throw(ArgumentError("KABackend IITM requires Float32 or Float64 geometry precision, got $T"))
     end
