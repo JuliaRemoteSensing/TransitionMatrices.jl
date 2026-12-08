@@ -37,7 +37,8 @@ Pages = ["solvers.jl",
     "EBCM/shmatrix.jl", "EBCM/stabilization.jl",
     "IITM/index.jl", "IITM/axisymmetric.jl", "IITM/arbitrary.jl",
     "IITM/nfold.jl", "IITM/conformal.jl", "IITM/fourier.jl",
-    "SIE/index.jl", "SIE/mesh.jl", "SIE/kernels.jl", "SIE/assembly.jl", "SIE/modal.jl",
+    "SIE/index.jl", "SIE/mesh.jl", "SIE/kernels.jl", "SIE/assembly.jl",
+    "SIE/iterative.jl", "SIE/modal.jl",
     "Mie/index.jl", "Mie/bhmie.jl", "Mie/bhcoat.jl", "Mie/MieTransitionMatrix.jl"]
 Filter = t -> !startswith(string(Base.nameof(t)), "_")
 ```

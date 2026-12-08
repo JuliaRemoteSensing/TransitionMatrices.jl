@@ -232,12 +232,15 @@ function _sie_check_strict_nesting(outer::AbstractShape, inner_mesh::_SIEMesh,
     end
 end
 
-# Assemble and factorize the normalized Müller system once for either a
-# single-interface smooth shape or a two-interface CoreShellShape.
+# Assemble and prepare the normalized Müller linear system once — either dense LU
+# (`linear_solver = :lu`) or matrix-free + Patch-Jacobi (`linear_solver = :gmres`).
 function _sie_build_and_factor(s::AbstractShape, λ::Real;
         subdivisions::Int = 2, inner_subdivisions::Int = subdivisions,
         node_order::Int = 5, public_order::Int = 8, near_order::Int = 10,
-        cross_order::Int = 10, near_factor::Float64 = 1.6)
+        cross_order::Int = 10, near_factor::Float64 = 1.6,
+        linear_solver::Symbol = :lu)
+    (linear_solver === :lu || linear_solver === :gmres) ||
+        throw(ArgumentError("linear_solver must be :lu or :gmres, got :$linear_solver"))
     k = 2π / Float64(λ)
     if s isa CoreShellShape
         outer_mesh = _sie_build_mesh(s.outer, subdivisions, node_order)
@@ -248,29 +251,61 @@ function _sie_build_and_factor(s::AbstractShape, λ::Real;
         _sie_check_strict_nesting(s.outer, inner_mesh, cross_order)
         m_shell = ComplexF64(s.outer.m)
         m_core = ComplexF64(s.inner.m)
-        A_out = _sie_assemble_self_block(outer_mesh, k, one(ComplexF64), m_shell;
-            public_order, near_order, near_factor)
-        A_in = _sie_assemble_self_block(inner_mesh, k, m_shell, m_core;
-            public_order, near_order, near_factor)
-        C_oi = _sie_assemble_cross_block(outer_mesh, inner_mesh, k, m_shell,
-            one(ComplexF64), m_shell, -1.0; cross_order)
-        C_io = _sie_assemble_cross_block(inner_mesh, outer_mesh, k, m_shell,
-            m_shell, m_core, 1.0; cross_order)
-        d0 = size(A_out, 1)
-        d1 = size(A_in, 1)
-        A = Matrix{ComplexF64}(undef, d0 + d1, d0 + d1)
-        A[1:d0, 1:d0] .= A_out
-        A[1:d0, (d0 + 1):(d0 + d1)] .= C_oi
-        A[(d0 + 1):(d0 + d1), 1:d0] .= C_io
-        A[(d0 + 1):(d0 + d1), (d0 + 1):(d0 + d1)] .= A_in
-        return outer_mesh, m_shell, lu(A), d0, d0 + d1, k
+        d0 = 4 * length(outer_mesh.positions)
+        d1 = 4 * length(inner_mesh.positions)
+        if linear_solver === :lu
+            A_out = _sie_assemble_self_block(outer_mesh, k, one(ComplexF64), m_shell;
+                public_order, near_order, near_factor)
+            A_in = _sie_assemble_self_block(inner_mesh, k, m_shell, m_core;
+                public_order, near_order, near_factor)
+            C_oi = _sie_assemble_cross_block(outer_mesh, inner_mesh, k, m_shell,
+                one(ComplexF64), m_shell, -1.0; cross_order)
+            C_io = _sie_assemble_cross_block(inner_mesh, outer_mesh, k, m_shell,
+                m_shell, m_core, 1.0; cross_order)
+            A = Matrix{ComplexF64}(undef, d0 + d1, d0 + d1)
+            A[1:d0, 1:d0] .= A_out
+            A[1:d0, (d0 + 1):(d0 + d1)] .= C_oi
+            A[(d0 + 1):(d0 + d1), 1:d0] .= C_io
+            A[(d0 + 1):(d0 + d1), (d0 + 1):(d0 + d1)] .= A_in
+            return outer_mesh, m_shell, lu(A), d0, d0 + d1, k
+        else
+            out_op = _sie_build_matrix_free(outer_mesh, k, one(ComplexF64), m_shell;
+                public_order, near_order, near_factor)
+            in_op = _sie_build_matrix_free(inner_mesh, k, m_shell, m_core;
+                public_order, near_order, near_factor)
+            out_cross = _sie_public_rule(outer_mesh, cross_order)
+            in_cross = _sie_public_rule(inner_mesh, cross_order)
+            precond = _SIETwoInterfacePrecond(out_op.precond, in_op.precond, d0)
+            op = _SIETwoInterfaceAction(out_op, in_op, out_cross, in_cross, k, m_shell,
+                m_core, d0, precond)
+            return outer_mesh, m_shell, op, d0, d0 + d1, k
+        end
     else
         mesh = _sie_build_mesh(s, subdivisions, node_order)
         m_in = ComplexF64(s.m)
-        A = _sie_assemble_self_block(mesh, k, one(ComplexF64), m_in;
-            public_order, near_order, near_factor)
-        d0 = size(A, 1)
-        return mesh, m_in, lu(A), d0, d0, k
+        d0 = 4 * length(mesh.positions)
+        if linear_solver === :lu
+            A = _sie_assemble_self_block(mesh, k, one(ComplexF64), m_in;
+                public_order, near_order, near_factor)
+            return mesh, m_in, lu(A), d0, d0, k
+        else
+            op = _sie_build_matrix_free(mesh, k, one(ComplexF64), m_in;
+                public_order, near_order, near_factor)
+            return mesh, m_in, op, d0, d0, k
+        end
+    end
+end
+
+function _sie_validate_gmres_opts(linear_solver::Symbol, gmres_tol::Float64,
+        gmres_restart::Int, gmres_maxiter::Int, block_size::Int)
+    (linear_solver === :lu || linear_solver === :gmres) ||
+        throw(ArgumentError("linear_solver must be :lu or :gmres, got :$linear_solver"))
+    if linear_solver === :gmres
+        (isfinite(gmres_tol) && 0.0 < gmres_tol < 1.0) ||
+            throw(ArgumentError("gmres_tol must satisfy 0 < gmres_tol < 1"))
+        gmres_restart ≥ 1 || throw(ArgumentError("gmres_restart must be ≥ 1"))
+        gmres_maxiter ≥ 1 || throw(ArgumentError("gmres_maxiter must be ≥ 1"))
+        block_size ≥ 1 || throw(ArgumentError("block_size must be ≥ 1"))
     end
 end
 
@@ -278,21 +313,26 @@ function transition_matrix_sie(s::AbstractShape, λ::Real, nₘₐₓ::Int;
         subdivisions::Int = 2, inner_subdivisions::Int = subdivisions,
         node_order::Int = 5, public_order::Int = 8, near_order::Int = 10,
         cross_order::Int = 10, radiation_order::Int = max(public_order, 10),
-        near_factor::Float64 = 1.6)
+        near_factor::Float64 = 1.6, linear_solver::Symbol = :lu,
+        gmres_tol::Float64 = 1e-8, gmres_restart::Int = 40,
+        gmres_maxiter::Int = 200, block_size::Int = 16)
     nₘₐₓ ≥ 1 || throw(ArgumentError("nₘₐₓ must be ≥ 1"))
-    outer_mesh, m_shell, F_lu, d_out, d_tot, k = _sie_build_and_factor(s, λ;
+    _sie_validate_gmres_opts(linear_solver, gmres_tol, gmres_restart, gmres_maxiter,
+        block_size)
+    outer_mesh, m_shell, solver_op, d_out, d_tot, k = _sie_build_and_factor(s, λ;
         subdivisions, inner_subdivisions, node_order, public_order, near_order,
-        cross_order, near_factor)
+        cross_order, near_factor, linear_solver)
     modes = collect(OrderDegreeIterator(nₘₐₓ))
     rhs = _sie_incident_rhs(outer_mesh, nₘₐₓ, k, m_shell, modes, d_tot)
-    sol = F_lu \ rhs
+    sol = _sie_solve_rhs(solver_op, rhs; gmres_tol, gmres_restart, gmres_maxiter,
+        block_size)
     P = _sie_projection_matrix(outer_mesh, nₘₐₓ, k, modes; radiation_order)
     T_dense = P * view(sol, 1:d_out, :)
     return _sie_pack_tmatrix(T_dense, modes, nₘₐₓ)
 end
 
 # Incremental adaptive T-matrix construction (Xu 2026, AdaptiveResponse):
-# factorizes the Müller surface operator ONCE, then extends modal orders
+# prepares the Müller surface operator ONCE, then extends modal orders
 # n_start < n_start + step < ... <= n_max while reusing all previously solved
 # outer surface response columns and previously projected T[:K_old, :K_old].
 function transition_matrix_sie_adaptive(s::AbstractShape, λ::Real;
@@ -302,13 +342,17 @@ function transition_matrix_sie_adaptive(s::AbstractShape, λ::Real;
         cross_order::Int = 10, radiation_order::Int = max(public_order, 10),
         near_factor::Float64 = 1.6,
         rtol_Csca::Float64 = 1e-4, rtol_Cext::Float64 = 1e-4,
-        atol_g::Float64 = 1e-4, strict::Bool = false)
+        atol_g::Float64 = 1e-4, strict::Bool = false,
+        linear_solver::Symbol = :lu, gmres_tol::Float64 = 1e-8,
+        gmres_restart::Int = 40, gmres_maxiter::Int = 200, block_size::Int = 16)
     step ≥ 1 || throw(ArgumentError("Adaptive modal step must be ≥ 1"))
     nₛₜₐᵣₜ ≥ 0 || throw(ArgumentError("nₛₜₐᵣₜ must be ≥ 0 (0 = auto)"))
     nₘₐₓ ≥ 0 || throw(ArgumentError("nₘₐₓ must be ≥ 0 (0 = auto)"))
     if nₛₜₐᵣₜ > 0 && nₘₐₓ > 0 && nₛₜₐᵣₜ > nₘₐₓ
         throw(ArgumentError("nₛₜₐᵣₜ ($nₛₜₐᵣₜ) must not exceed nₘₐₓ ($nₘₐₓ)"))
     end
+    _sie_validate_gmres_opts(linear_solver, gmres_tol, gmres_restart, gmres_maxiter,
+        block_size)
 
     k = 2π / Float64(λ)
     kr = k * Float64(rmax(s))
@@ -322,9 +366,9 @@ function transition_matrix_sie_adaptive(s::AbstractShape, λ::Real;
     end
     n_hi = nₘₐₓ > 0 ? nₘₐₓ : max(n_lo + 4 * step, ceil(Int, kr + 4.5 * cbrt(kr) + 4))
 
-    outer_mesh, m_shell, F_lu, d_out, d_tot, k = _sie_build_and_factor(s, λ;
+    outer_mesh, m_shell, solver_op, d_out, d_tot, k = _sie_build_and_factor(s, λ;
         subdivisions, inner_subdivisions, node_order, public_order, near_order,
-        cross_order, near_factor)
+        cross_order, near_factor, linear_solver)
 
     modes_all = Tuple{Int, Int}[]
     sol_chunks = Matrix{ComplexF64}[]
@@ -346,7 +390,8 @@ function transition_matrix_sie_adaptive(s::AbstractShape, λ::Real;
         tot_K = old_K + new_K
 
         rhs_new = _sie_incident_rhs(outer_mesh, ord, k, m_shell, new_modes, d_tot)
-        sol_new = F_lu \ rhs_new
+        sol_new = _sie_solve_rhs(solver_op, rhs_new; gmres_tol, gmres_restart,
+            gmres_maxiter, block_size)
         sol_out_new = Matrix{ComplexF64}(view(sol_new, 1:d_out, :))
         push!(sol_chunks, sol_out_new)
 
