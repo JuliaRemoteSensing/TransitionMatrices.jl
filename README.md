@@ -45,19 +45,18 @@ g    = asymmetry_parameter(𝐓, 2π)
 ## Features
 
 - Calculate the T-Matrix of various types of scatterers
-  - Homogeneous spheres (via `bhmie`)
-  - Coated spheres (via `bhcoat`)
-  - Homogeneous axisymmetric shapes (via EBCM and IITM)
-    - Spheroids
-    - Cylinders
-    - Chebyshev particles
-  - Arbitrary shapes (via IITM)
-    - Prisms
-- Calculate far-field scattering properties using the T-Matrix
-  - Cross sections and single scattering albedo (SSA)
-  - Amplitude scattering matrix
-  - Phase matrix
-  - Scattering matrix
+  - Homogeneous spheres (via `bhmie`) and coated spheres (via `bhcoat`)
+  - Homogeneous axisymmetric shapes (via EBCM, stabilized `F⁺` EBCM, Sh-matrix, IITM, and `ConformalIITM`)
+    - Spheroids, Cylinders, Chebyshev particles, and revolved super-spheroids (`SuperSpheroidRevolved`)
+  - Non-axisymmetric and faceted shapes (via IITM and boundary-conformal `ConformalIITM`)
+    - Regular `N`-fold prisms (`Prism`), pyramid-capped bullets (`Bullet`), `SuperSpheroid`, and `SuperEllipsoid`
+- Calculate far-field scattering properties and near-field maps using the T-Matrix
+  - Cross sections, single scattering albedo (SSA), and asymmetry parameter
+  - Amplitude, phase (Mueller), and orientation-averaged scattering matrices
+  - Incident, scattered, total, and internal electromagnetic near fields
+- Standard HDF5 `.tmat.h5` export and import (`export_tmatrix`, `load_tmatrix`)
+  via the optional `HDF5.jl` extension (compatible with TERMS, `treams`, and the
+  community T-matrix data format v1)
 - Compute Jacobians through the linearization framework
   - Numerical automatic differentiation for user-defined scalar workflows via `ForwardDiff.jl`
   - Analytical Mie linearization for size, refractive-index, and wavelength variables
@@ -79,9 +78,10 @@ The `DoubleFloats.jl` and `Quadmath.jl` precision types are optional: load them
 explicitly with `using DoubleFloats` or `using Quadmath` before constructing
 `Double64`, `Float128`, or `ComplexF128` values.
 
-The `0.6` compatibility line keeps `Quadmath.jl` 1.x and `Wigxjpf.jl` 0.3.x,
-and moves `DoubleFloats.jl`, `Quadmath.jl`, and `GenericFFT.jl` to optional
-package extensions.
+The `0.7` compatibility line supports Julia ≥ 1.10 (tested through Julia 1.13
+and nightly), keeps `DoubleFloats.jl`, `Quadmath.jl`, `GenericFFT.jl`, and
+`HDF5.jl` as optional package extensions, and requires
+`GenericLinearAlgebra.jl >= 0.4.2`.
 
 ## How to cite
 
@@ -176,6 +176,22 @@ in-source docstrings and comments point to the specific equations used.
 - S. Hu (胡帅), *Research on the Numerical Computational Models and Application of
   the Scattering Properties of Nonspherical Atmospheric Particles*, PhD
   dissertation, National University of Defense Technology (2018) — Eq. (5.71).
+- Z. Wu & Y. Xiong, *Boundary-conformal integration for the invariant-imbedding
+  T-matrix method: high-order convergence for faceted particles*,
+  [arXiv:2606.21063](https://arxiv.org/abs/2606.21063) (2026) — the
+  `ConformalIITM` angular/radial quadrature and 4th-order Möbius radial march.
+
+**Standard HDF5 T-matrix data format** (`export_tmatrix`, `load_tmatrix`)
+
+- N. Asadova, K. Achouri, K. Arjas, B. Auguié, R. Aydin, A. Baron,
+  D. Beutel, B. Bodermann, K. Boussaoud, S. Burger, M. Choi, K. M. Czajkowski,
+  A. B. Evlyukhin, A. Fazel-Najafabadi, I. Fernandez-Corbaton, P. Garg,
+  D. Globosits, U. Hohenester, H. Kim, S. Kim, P. Lalanne, E. C. Le Ru,
+  J. Meyer, N. T. Nguyen, L. Pattelli, L. Pflug, C. Rockstuhl, J. Seidel,
+  S. Schwieger, M. S. Sidorenko, P. Törmä, T. J. Sturges, B. Stout,
+  M. Vavilin, and T. Weiss, *T-matrix representation of optical scattering
+  response: Suggestion for a data format*, JQSRT **333**, 109310 (2025),
+  [arXiv:2408.10727v3](https://arxiv.org/abs/2408.10727).
 
 **Far-field observables & orientation averaging**
 
