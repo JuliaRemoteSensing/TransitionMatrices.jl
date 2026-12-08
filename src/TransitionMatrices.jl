@@ -19,6 +19,7 @@ const 𝐈 = GenericLinearAlgebra.I
 
 include("compat/index.jl")
 include("backend.jl")
+include("parallel.jl")
 include("special_functions/index.jl")
 include("common/index.jl")
 include("shapes/index.jl")
@@ -55,6 +56,7 @@ export OrderDegreeIterator, rotate, amplitude_matrix, phase_matrix, scattering_m
        transition_matrix_iitm, prepare_sh, transition_matrix_spectrum,
        ShPreparation, prepare_sie, SIEPreparation,
        AbstractComputeBackend, CPUBackend, KABackend, gpu_backend,
+       AbstractDistribution, SerialDistribution, MPIDistribution, mpi_distribution,
        AbstractSolver, AbstractFixedSolver, EBCM, IITM, ConformalIITM, ShMatrix,
        SurfaceIntegral, AdaptiveSurfaceIntegral,
        Iterative, ConvergencePolicy,

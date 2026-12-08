@@ -23,6 +23,7 @@ DoubleFloats = "497a8b3b-efae-58df-a0af-a86822472b78"
 GenericFFT = "a8297547-1b15-4a5a-a998-a2ac5f1cef28"
 HDF5 = "f67ccb44-e63f-5c2f-98bd-6dc0ccc4ba2f"
 KernelAbstractions = "63c18a36-062a-441e-b654-da1e3ab1ce7c"
+MPI = "da04e1cc-30fd-572f-bb4f-1f8673147195"
 Quadmath = "be4d8f0f-7fa4-5f49-b795-2f01399ab2dd"
 
 [extensions]
@@ -30,6 +31,7 @@ TransitionMatricesDoubleFloatsExt = "DoubleFloats"
 TransitionMatricesGenericFFTExt = "GenericFFT"
 TransitionMatricesHDF5Ext = "HDF5"
 TransitionMatricesKAExt = "KernelAbstractions"
+TransitionMatricesMPIExt = "MPI"
 TransitionMatricesQuadmathExt = "Quadmath"
 
 [compat]
@@ -42,6 +44,7 @@ GenericFFT = "0.1"
 GenericLinearAlgebra = "0.4.2"
 HDF5 = "0.17"
 KernelAbstractions = "0.9.1"
+MPI = "0.20"
 OffsetArrays = "1"
 Quadmath = "1"
 Rotations = "1"

@@ -68,6 +68,8 @@ makedocs(;
         prettyurls = get(ENV, "CI", "false") == "true",
         canonical = "https://JuliaRemoteSensing.github.io/TransitionMatrices.jl",
         edit_link = "main",
+        size_threshold = 400 * 1024,
+        size_threshold_warn = 250 * 1024,
         size_threshold_ignore = NB_PAGE_PATHS,   # rendered notebooks embed large plots
         assets = String[]),
     pages = [

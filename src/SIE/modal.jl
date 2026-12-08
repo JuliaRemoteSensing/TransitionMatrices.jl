@@ -386,18 +386,45 @@ function _sie_validate_gmres_opts(linear_solver::Symbol,
     return eff_tol
 end
 
-function _sie_solve_from_prep(prep::SIEPreparation, nₘₐₓ::Int)
+function _sie_solve_from_prep(prep::SIEPreparation, nₘₐₓ::Int;
+        dist::AbstractDistribution = SerialDistribution())
     nₘₐₓ ≥ 1 || throw(ArgumentError("nₘₐₓ must be ≥ 1"))
     modes = collect(OrderDegreeIterator(nₘₐₓ))
-    rhs = _sie_incident_rhs(prep.outer_mesh, nₘₐₓ, prep.k, prep.m_shell, modes, prep.d_tot)
-    sol = _sie_solve_rhs(prep.solver_op, rhs;
-        gmres_tol = prep.gmres_tol,
-        gmres_restart = prep.gmres_restart,
-        gmres_maxiter = prep.gmres_maxiter,
-        block_size = prep.block_size)
+    n_modes = length(modes)
+    K = 2 * n_modes
     P = _sie_projection_matrix(prep.outer_mesh, nₘₐₓ, prep.k, modes;
         radiation_order = prep.radiation_order)
-    T_dense = P * view(sol, 1:prep.d_out, :)
+
+    if dist_size(dist) == 1
+        rhs = _sie_incident_rhs(prep.outer_mesh, nₘₐₓ, prep.k, prep.m_shell, modes,
+            prep.d_tot)
+        sol = _sie_solve_rhs(prep.solver_op, rhs;
+            gmres_tol = prep.gmres_tol,
+            gmres_restart = prep.gmres_restart,
+            gmres_maxiter = prep.gmres_maxiter,
+            block_size = prep.block_size)
+        T_dense = P * view(sol, 1:prep.d_out, :)
+        return _sie_pack_tmatrix(T_dense, modes, nₘₐₓ)
+    end
+
+    ranges = dist_partition_all(n_modes, dist)
+    my_range = ranges[dist_rank(dist) + 1]
+    col_counts = [2 * length(r) for r in ranges]
+    T_local = if isempty(my_range)
+        Matrix{ComplexF64}(undef, K, 0)
+    else
+        my_modes = modes[my_range]
+        rhs_loc = _sie_incident_rhs(prep.outer_mesh, nₘₐₓ, prep.k, prep.m_shell, my_modes,
+            prep.d_tot)
+        sol_loc = _sie_solve_rhs(prep.solver_op, rhs_loc;
+            gmres_tol = prep.gmres_tol,
+            gmres_restart = prep.gmres_restart,
+            gmres_maxiter = prep.gmres_maxiter,
+            block_size = prep.block_size)
+        P * view(sol_loc, 1:prep.d_out, :)
+    end
+    T_dense = Matrix{ComplexF64}(undef, K, K)
+    dist_allgather_cols!(T_dense, T_local, col_counts, dist)
     return _sie_pack_tmatrix(T_dense, modes, nₘₐₓ)
 end
 
@@ -409,7 +436,8 @@ function transition_matrix_sie(s::AbstractShape, λ::Real, nₘₐₓ::Int;
         gmres_tol::Union{Nothing, Float64} = nothing, gmres_restart::Int = 40,
         gmres_maxiter::Int = 200, block_size::Int = 16,
         mlfma_depth::Int = 3, mlfma_digits::Int = 6,
-        backend::AbstractComputeBackend = CPUBackend())
+        backend::AbstractComputeBackend = CPUBackend(),
+        dist::AbstractDistribution = SerialDistribution())
     nₘₐₓ ≥ 1 || throw(ArgumentError("nₘₐₓ must be ≥ 1"))
     eff_tol = _sie_validate_gmres_opts(linear_solver, gmres_tol, gmres_restart,
         gmres_maxiter, block_size, mlfma_depth, mlfma_digits, backend)
@@ -419,7 +447,7 @@ function transition_matrix_sie(s::AbstractShape, λ::Real, nₘₐₓ::Int;
     prep = SIEPreparation(s, Float64(λ), k, outer_mesh, m_shell, solver_op, d_out, d_tot,
         radiation_order, linear_solver, eff_tol, gmres_restart, gmres_maxiter,
         block_size, backend)
-    return _sie_solve_from_prep(prep, nₘₐₓ)
+    return _sie_solve_from_prep(prep, nₘₐₓ; dist)
 end
 
 # Incremental adaptive T-matrix construction (Xu 2026, AdaptiveResponse):
@@ -437,7 +465,8 @@ function transition_matrix_sie_adaptive(s::AbstractShape, λ::Real;
         linear_solver::Symbol = :lu, gmres_tol::Union{Nothing, Float64} = nothing,
         gmres_restart::Int = 40, gmres_maxiter::Int = 200, block_size::Int = 16,
         mlfma_depth::Int = 3, mlfma_digits::Int = 6,
-        backend::AbstractComputeBackend = CPUBackend())
+        backend::AbstractComputeBackend = CPUBackend(),
+        dist::AbstractDistribution = SerialDistribution())
     step ≥ 1 || throw(ArgumentError("Adaptive modal step must be ≥ 1"))
     nₛₜₐᵣₜ ≥ 0 || throw(ArgumentError("nₛₜₐᵣₜ must be ≥ 0 (0 = auto)"))
     nₘₐₓ ≥ 0 || throw(ArgumentError("nₘₐₓ must be ≥ 0 (0 = auto)"))
@@ -464,7 +493,8 @@ function transition_matrix_sie_adaptive(s::AbstractShape, λ::Real;
         cross_order, near_factor, linear_solver, mlfma_depth, mlfma_digits, backend)
 
     modes_all = Tuple{Int, Int}[]
-    sol_chunks = Matrix{ComplexF64}[]
+    # Each stage stores `(sol_out_local, col_counts)` so every rank holds only 1/P of columns
+    sol_chunks = Tuple{Matrix{ComplexF64}, Vector{Int}}[]
     T_dense = Matrix{ComplexF64}(undef, 0, 0)
     prev_Csca = NaN
     prev_Cext = NaN
@@ -472,6 +502,7 @@ function transition_matrix_sie_adaptive(s::AbstractShape, λ::Real;
     cur_n = 0
     𝐓_cur = nothing
     converged = false
+    is_dist = dist_size(dist) > 1
 
     order_seq = collect(n_lo:step:n_hi)
     last(order_seq) == n_hi || push!(order_seq, n_hi)
@@ -482,28 +513,53 @@ function transition_matrix_sie_adaptive(s::AbstractShape, λ::Real;
         new_K = 2 * length(new_modes)
         tot_K = old_K + new_K
 
-        rhs_new = _sie_incident_rhs(outer_mesh, ord, k, m_shell, new_modes, d_tot)
-        sol_new = _sie_solve_rhs(solver_op, rhs_new; gmres_tol = eff_tol, gmres_restart,
-            gmres_maxiter, block_size)
-        sol_out_new = Matrix{ComplexF64}(view(sol_new, 1:d_out, :))
-        push!(sol_chunks, sol_out_new)
+        ranges = dist_partition_all(length(new_modes), dist)
+        my_range = ranges[dist_rank(dist) + 1]
+        col_counts = [2 * length(r) for r in ranges]
+
+        sol_out_loc = if isempty(my_range)
+            Matrix{ComplexF64}(undef, d_out, 0)
+        else
+            rhs_new = _sie_incident_rhs(outer_mesh, ord, k, m_shell, new_modes[my_range],
+                d_tot)
+            sol_new = _sie_solve_rhs(solver_op, rhs_new; gmres_tol = eff_tol, gmres_restart,
+                gmres_maxiter, block_size)
+            Matrix{ComplexF64}(view(sol_new, 1:d_out, :))
+        end
+        push!(sol_chunks, (sol_out_loc, col_counts))
 
         T_next = Matrix{ComplexF64}(undef, tot_K, tot_K)
         if old_K > 0
             T_next[1:old_K, 1:old_K] .= T_dense
-            # Project old rows onto newly solved columns
+            # Project old rows onto newly solved columns (gather across ranks if distributed)
             P_old = _sie_projection_matrix(outer_mesh, cur_n, k, modes_all; radiation_order)
-            T_next[1:old_K, (old_K + 1):tot_K] .= P_old * sol_out_new
+            tr_loc = isempty(my_range) ? Matrix{ComplexF64}(undef, old_K, 0) :
+                     P_old * sol_out_loc
+            if is_dist
+                tr_full = Matrix{ComplexF64}(undef, old_K, new_K)
+                dist_allgather_cols!(tr_full, tr_loc, col_counts, dist)
+                T_next[1:old_K, (old_K + 1):tot_K] .= tr_full
+            else
+                T_next[1:old_K, (old_K + 1):tot_K] .= tr_loc
+            end
         end
 
         append!(modes_all, new_modes)
-        # Project newly added rows onto ALL solved column chunks
+        # Project newly added rows onto ALL solved column chunks (each rank projects its local shard)
         P_new = _sie_projection_matrix(outer_mesh, ord, k, new_modes; radiation_order)
         col_off = 0
-        for chunk in sol_chunks
-            nc = size(chunk, 2)
-            T_next[(old_K + 1):tot_K, (col_off + 1):(col_off + nc)] .= P_new * chunk
-            col_off += nc
+        for (chunk_loc, counts_c) in sol_chunks
+            nc_tot = sum(counts_c)
+            blk_loc = size(chunk_loc, 2) == 0 ? Matrix{ComplexF64}(undef, new_K, 0) :
+                      P_new * chunk_loc
+            if is_dist
+                blk_full = Matrix{ComplexF64}(undef, new_K, nc_tot)
+                dist_allgather_cols!(blk_full, blk_loc, counts_c, dist)
+                T_next[(old_K + 1):tot_K, (col_off + 1):(col_off + nc_tot)] .= blk_full
+            else
+                T_next[(old_K + 1):tot_K, (col_off + 1):(col_off + nc_tot)] .= blk_loc
+            end
+            col_off += nc_tot
         end
 
         T_dense = T_next
@@ -512,7 +568,7 @@ function transition_matrix_sie_adaptive(s::AbstractShape, λ::Real;
 
         Csca = Float64(scattering_cross_section(𝐓_cur, λ))
         Cext = Float64(extinction_cross_section(𝐓_cur, λ))
-        c_exp = expansion_coefficients(𝐓_cur, λ)
+        c_exp = expansion_coefficients(𝐓_cur, λ; dist)
         g_val = c_exp[1][1] / 3.0
 
         @debug "AdaptiveSurfaceIntegral stage" order=ord Csca=Csca Cext=Cext g=g_val

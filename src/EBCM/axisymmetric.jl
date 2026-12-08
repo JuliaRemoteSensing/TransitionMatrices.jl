@@ -202,7 +202,8 @@ Returns:
 - `𝐓`: an `AxisymmetricTransitionMatrix` struct representing the T-Matrix.
 """
 function transition_matrix(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐₓ, Ng;
-        zerofn = () -> zero(CT), stable = false) where {T, CT}
+        zerofn = () -> zero(CT), stable = false,
+        dist::AbstractDistribution = SerialDistribution()) where {T, CT}
     stable && !(s isa Spheroid) &&
         throw(ArgumentError("stable=true is only valid for spheroids: the \
               cancellation-free F⁺ integrands rely on the spheroid surface making \
@@ -211,9 +212,23 @@ function transition_matrix(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐₓ, 
     𝐓[1],
     cache = transition_matrix_m₀(s, λ, nₘₐₓ, Ng; zerofn = zerofn, reuse = true,
         stable = stable)
-    for m in 1:nₘₐₓ
-        𝐓[m + 1] = transition_matrix_m(m, s, λ, nₘₐₓ, Ng; zerofn = zerofn, cache = cache,
-            stable = stable)
+    if dist_size(dist) == 1
+        for m in 1:nₘₐₓ
+            𝐓[m + 1] = transition_matrix_m(m, s, λ, nₘₐₓ, Ng; zerofn = zerofn, cache = cache,
+                stable = stable)
+        end
+    else
+        my_ms = Set(dist_cyclic_indices(1:nₘₐₓ, dist))
+        for m in 1:nₘₐₓ
+            nn = nₘₐₓ - m + 1
+            if m in my_ms
+                𝐓[m + 1] = transition_matrix_m(m, s, λ, nₘₐₓ, Ng; zerofn = zerofn,
+                    cache = cache, stable = stable)
+            else
+                𝐓[m + 1] = zeros(CT, 2nn, 2nn)
+            end
+            dist_allreduce!(𝐓[m + 1], +, dist)
+        end
     end
 
     AxisymmetricTransitionMatrix{CT, nₘₐₓ, typeof(𝐓), T}(𝐓)
