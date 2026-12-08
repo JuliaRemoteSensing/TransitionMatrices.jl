@@ -69,3 +69,12 @@ function _ka_build_sie_two_interface_action(backend::KABackend, out_op, in_op,
         out_cross, in_cross, k, m_shell, m_core, d0)
     error("KABackend requires the KernelAbstractions extension: run `using KernelAbstractions` first.")
 end
+
+function _ka_iitm_prepare_state(backend::KABackend, T0, P_tab, T_tab, D_tab,
+        degs, ords, sym, nₘₐₓ)
+    error("KABackend requires the KernelAbstractions extension: run `using KernelAbstractions` first.")
+end
+
+function _ka_iitm_assemble_U! end
+function _ka_iitm_riccati_step! end
+function _ka_iitm_download_T end
