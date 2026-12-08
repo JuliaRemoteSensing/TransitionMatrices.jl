@@ -28,44 +28,31 @@ function _sie_linearization_input(problem::LinearizationProblem, config,
         default = _linearization_property(rebuilt, :λ))
     solver = _linearization_property(config, :solver;
         default = _linearization_property(rebuilt, :solver))
+    src = solver isa SurfaceIntegral ? solver : rebuilt
 
-    if solver isa SurfaceIntegral
-        nₘₐₓ = _linearization_property(config, :nₘₐₓ; default = solver.nₘₐₓ)
-        subdivisions = _linearization_property(config, :subdivisions; default = solver.subdivisions)
-        inner_subdivisions = _linearization_property(config, :inner_subdivisions;
-            default = solver.inner_subdivisions)
-        node_order = _linearization_property(config, :node_order; default = solver.node_order)
-        public_order = _linearization_property(config, :public_order; default = solver.public_order)
-        near_order = _linearization_property(config, :near_order; default = solver.near_order)
-        cross_order = _linearization_property(config, :cross_order; default = solver.cross_order)
-        radiation_order = _linearization_property(config, :radiation_order;
-            default = solver.radiation_order)
-        near_factor = _linearization_property(config, :near_factor; default = solver.near_factor)
-    else
-        nₘₐₓ = _linearization_property(config, :nₘₐₓ;
-            default = _linearization_property(rebuilt, :nₘₐₓ))
-        subdivisions = _linearization_property(config, :subdivisions;
-            default = _linearization_property(rebuilt, :subdivisions; default = 2))
-        inner_subdivisions = _linearization_property(config, :inner_subdivisions;
-            default = _linearization_property(rebuilt, :inner_subdivisions; default = subdivisions))
-        node_order = _linearization_property(config, :node_order;
-            default = _linearization_property(rebuilt, :node_order; default = 5))
-        public_order = _linearization_property(config, :public_order;
-            default = _linearization_property(rebuilt, :public_order; default = 8))
-        near_order = _linearization_property(config, :near_order;
-            default = _linearization_property(rebuilt, :near_order; default = 10))
-        cross_order = _linearization_property(config, :cross_order;
-            default = _linearization_property(rebuilt, :cross_order; default = 10))
-        radiation_order = _linearization_property(config, :radiation_order;
-            default = _linearization_property(rebuilt, :radiation_order;
-                default = max(Int(public_order), 10)))
-        near_factor = _linearization_property(config, :near_factor;
-            default = _linearization_property(rebuilt, :near_factor; default = 1.6))
-    end
-
+    nₘₐₓ = _linearization_property(config, :nₘₐₓ;
+        default = _linearization_property(src, :nₘₐₓ))
     if isnothing(shape) || isnothing(λ) || isnothing(nₘₐₓ)
         return nothing
     end
+
+    subdivisions = _linearization_property(config, :subdivisions;
+        default = _linearization_property(src, :subdivisions; default = 2))
+    inner_subdivisions = _linearization_property(config, :inner_subdivisions;
+        default = _linearization_property(src, :inner_subdivisions; default = subdivisions))
+    node_order = _linearization_property(config, :node_order;
+        default = _linearization_property(src, :node_order; default = 5))
+    public_order = _linearization_property(config, :public_order;
+        default = _linearization_property(src, :public_order; default = 8))
+    near_order = _linearization_property(config, :near_order;
+        default = _linearization_property(src, :near_order; default = 10))
+    cross_order = _linearization_property(config, :cross_order;
+        default = _linearization_property(src, :cross_order; default = 10))
+    radiation_order = _linearization_property(config, :radiation_order;
+        default = _linearization_property(src, :radiation_order;
+            default = max(Int(public_order), 10)))
+    near_factor = _linearization_property(config, :near_factor;
+        default = _linearization_property(src, :near_factor; default = 1.6))
 
     return (;
         shape,

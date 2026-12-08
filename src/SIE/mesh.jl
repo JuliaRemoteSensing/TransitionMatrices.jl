@@ -32,7 +32,9 @@ function radial_value_and_gradient(s::Chebyshev{T}, û) where {T}
     un > zero(TF) || throw(ArgumentError("Direction vector must be non-zero"))
     u = u / un
     # r(ϑ) = r₀ (1 + ε cos(n ϑ)) = r₀ (1 + ε Tₙ(u_z))
-    ϑ = acos(clamp(u[3], -one(TF), one(TF)))
+    # Use atan(hypot(ux, uy), uz) so poles u = (0, 0, ±1) stay Dual-finite (no acos(±1) NaN).
+    ρ_u = hypot(u[1], u[2])
+    ϑ = _sie_primal(ρ_u) > 0.0 ? atan(ρ_u, u[3]) : (_sie_primal(u[3]) ≥ 0.0 ? zero(TF) : TF(π))
     n = s.n
     r₀ = TF(s.r₀)
     ε = TF(s.ε)
@@ -137,9 +139,8 @@ function _sie_eval_patch(p::_SIEPatch{S, RT}, u::Float64, v::Float64) where {S, 
     d1 = (p.axis1 - dir * _sie_dot3(dir, p.axis1)) * inv_len
     d2 = (p.axis2 - dir * _sie_dot3(dir, p.axis2)) * inv_len
     r, grad = radial_value_and_gradient(p.shape, dir)
-    TF = float(promote_type(RT, typeof(r), eltype(grad)))
-    rT = TF(r)
-    gT = SVector{3, TF}(TF(grad[1]), TF(grad[2]), TF(grad[3]))
+    rT = RT(r)
+    gT = SVector{3, RT}(RT(grad[1]), RT(grad[2]), RT(grad[3]))
     dr1 = _sie_dot3(gT, d1)
     dr2 = _sie_dot3(gT, d2)
     dp1 = rT * d1 + dr1 * dir
@@ -149,8 +150,7 @@ function _sie_eval_patch(p::_SIEPatch{S, RT}, u::Float64, v::Float64) where {S, 
     n̂ = raw_n / jac
     t1 = dp1 / _sie_norm3(dp1)
     t2 = _sie_cross3(n̂, t1)
-    pos = SVector{3, TF}(TF(p.center_offset[1]), TF(p.center_offset[2]),
-        TF(p.center_offset[3])) + rT * dir
+    pos = p.center_offset + rT * dir
     return pos, n̂, jac, t1, t2
 end
 
@@ -192,7 +192,10 @@ function _sie_build_mesh(s::AbstractShape{TS}, subdivisions::Int, order::Int;
         center_offset::SVector{3} = SVector(0.0, 0.0, 0.0)) where {TS}
     subdivisions ≥ 1 || throw(ArgumentError("subdivisions must be ≥ 1"))
     order ≥ 2 || throw(ArgumentError("node order must be ≥ 2"))
-    RT = float(promote_type(TS, eltype(center_offset), Float64))
+    # Preserve Float64 for non-Dual shapes (e.g. BigFloat/Double64) in forward SIE solves,
+    # while propagating ForwardDiff.Dual tangents during SIELinearization.
+    RT = (TS <: ForwardDiff.Dual || eltype(center_offset) <: ForwardDiff.Dual) ?
+         float(promote_type(TS, eltype(center_offset), Float64)) : Float64
     c_off = SVector{3, RT}(RT(center_offset[1]), RT(center_offset[2]), RT(center_offset[3]))
     local_nodes = _sie_chebyshev_nodes(order)
     edges = range(-1.0, 1.0; length = subdivisions + 1)

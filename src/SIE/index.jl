@@ -587,11 +587,46 @@ end
         @test isapprox(derivative(res_cs, j), fdm(f_c, x_cs[j]); rtol = tol, atol = 1e-10)
     end
 
-    # 4. Unsupported boundaries: non-smooth Prism, unsupported output, duplicate variables
+    # 4. Single-variable mixed-type Spheroid/Chebyshev, explicit config kwargs, wider-precision forward SIE, and validation boundaries
+    prob_1var_sph = LinearizationProblem([1.0]; variables = (:a,)) do p
+        (; shape = Spheroid(p[1], 1.4, 1.35 + 0.03im), λ = 2π,
+           nₘₐₓ = 2, subdivisions = 1, node_order = 3, public_order = 4,
+           near_order = 8, radiation_order = 6)
+    end
+    r_1sph = linearize_observable(scattering_cross_section, prob_1var_sph, SIELinearization())
+    d_1sph_fd = fdm(t -> scattering_cross_section(transition_matrix(
+        Spheroid(t, 1.4, 1.35 + 0.03im), 2π, SurfaceIntegral(2; subdivisions = 1,
+        node_order = 3, public_order = 4, near_order = 8, radiation_order = 6)), 2π), 1.0)
+    @test isapprox(derivative(r_1sph, :a), d_1sph_fd; rtol = 1e-4)
+
+    prob_1var_cheb = LinearizationProblem([0.08, 0.0]; variables = (:ε, :dummy)) do p
+        (; shape = Chebyshev(1.0, p[1], 3, 1.4 + 0.01im), λ = 2π, solver = cs_cfg)
+    end
+    r_cheb_g = linearize_observable(asymmetry_parameter, prob_1var_cheb, SIELinearization())
+    @test isfinite(derivative(r_cheb_g, :ε))
+    @test derivative(r_cheb_g, :dummy) == 0.0
+
+    # Convenience CoreShellShape(outer, r_core, m_core) with Dual r_core
+    prob_cs2 = LinearizationProblem([0.45]; variables = (:r_core,)) do p
+        outer = Spheroid(1.0, 1.15, 1.33 + 0.01im)
+        (; shape = CoreShellShape(outer, p[1], 1.55 + 0.02im), λ = 2π, solver = cs_cfg)
+    end
+    @test isfinite(derivative(linearize_observable(scattering_cross_section, prob_cs2, SIELinearization()), :r_core))
+
+    # Forward SIE still handles wider-precision shapes (e.g. BigFloat) cleanly via Float64 mesh
+    T_big = transition_matrix(Spheroid(big"1.0", big"1.4", 1.35 + 0.03im), 2π, cs_cfg)
+    @test T_big isa TransitionMatrices.TransitionMatrix{ComplexF64, 2}
+
+    # Validation boundaries
     prob_prism = LinearizationProblem([1.0]; variables = (:r,)) do p
         (; shape = Prism(6, p[1], 1.5, 1.4 + 0.0im), λ = 2π, solver = sie_cfg)
     end
     @test !Bool(supports_linearization(prob_prism, SIELinearization()))
     @test_throws UnsupportedLinearization linearize_transition_matrix(prob_prism, SIELinearization())
     @test_throws UnsupportedLinearization linearize_observable(:amplitude_matrix, prob_sph, SIELinearization())
+    @test !Bool(supports_linearization(LinearizationProblem(Float64[]; variables = (), rebuild = _ -> (;)), SIELinearization()))
+    @test !Bool(supports_linearization(LinearizationProblem([1.0, 2.0]; variables = (:a, :a), rebuild = _ -> (;)), SIELinearization()))
+    @test !Bool(supports_linearization(LinearizationProblem([1.0]; variables = (:a,), rebuild = _ -> error("boom")), SIELinearization()))
+    @test !Bool(supports_linearization(LinearizationProblem([1.0]; variables = (:a,), rebuild = _ -> (; shape = Spheroid(1.0, 1.0, 1.3 + 0.0im))), SIELinearization()))
+    @test !Bool(supports_linearization(LinearizationProblem([1.0]; variables = (:a,), rebuild = _ -> (; shape = Spheroid(1.0, 1.0, 1.3 + 0.0im), λ = 2π, nₘₐₓ = 0)), SIELinearization()))
 end
