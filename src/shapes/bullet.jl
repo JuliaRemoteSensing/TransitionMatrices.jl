@@ -26,8 +26,7 @@ end
 Bullet(N, a, Lc, t, m) = Bullet{N, typeof(a), typeof(m)}(a, Lc, t, m)
 
 function _bullet_dims(s::Bullet{N, T}) where {N, T}
-    b = s.a / (2 * tan(T(π) / N))
-    Rc = s.a / (2 * sin(T(π) / N))
+    b, Rc = _ngon_radii(N, s.a)
     z_b = -s.Lc / 2
     z_p = s.Lc / 2
     z_a = z_p + s.t

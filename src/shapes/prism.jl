@@ -46,13 +46,18 @@ has_symmetric_plane(::Prism) = true
     @test !((UInt8(128), UInt8(128), UInt8(0)) ∈ p4)
 end
 
+@inline function _ngon_radii(N::Integer, a::T) where {T}
+    t = T(π) / N
+    return a / (2 * tan(t)), a / (2 * sin(t))
+end
+
 function rmax(p::Prism{N}) where {N}
-    r = p.a / (2 * sin(π / N))
-    return hypot(r, p.h / 2)
+    _, Rc = _ngon_radii(N, p.a)
+    return hypot(Rc, p.h / 2)
 end
 
 function rmin(p::Prism{N}) where {N}
-    b = p.a / (2 * tan(π / N))
+    b, _ = _ngon_radii(N, p.a)
     return min(b, p.h / 2)
 end
 

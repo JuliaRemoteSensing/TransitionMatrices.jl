@@ -33,8 +33,7 @@ end
 # ── Per-shape conformal geometry queries ──────────────────────────────────────
 
 function _inside_arcs(s::Prism{N, T}, ρ, zc) where {N, T}
-    bₚ = s.a / (2 * tan(T(π) / N))
-    Rc = s.a / (2 * sin(T(π) / N))
+    bₚ, Rc = _ngon_radii(N, s.a)
     hh = s.h / 2
     period = 2 * T(π) / N
     if abs(zc) > hh || ρ ≥ Rc
@@ -61,8 +60,7 @@ function _inside_arcs(s::Bullet{N, T}, ρ, zc) where {N, T}
 end
 
 function _theta_breakpoints(s::Prism{N, T}, r) where {N, T}
-    bₚ = s.a / (2 * tan(T(π) / N))
-    Rc = s.a / (2 * sin(T(π) / N))
+    bₚ, Rc = _ngon_radii(N, s.a)
     bks = T[]
     hr = s.h / (2r)
     (0 < hr < 1) && push!(bks, acos(hr))
@@ -123,8 +121,7 @@ end
 
 function _conformal_theta_nodes(s::Prism{N, T}, r, nϑ_panel;
         sqrt_sub::Bool = false) where {N, T}
-    bₚ = s.a / (2 * tan(T(π) / N))
-    Rc = s.a / (2 * sin(T(π) / N))
+    bₚ, Rc = _ngon_radii(N, s.a)
     hh = s.h / 2
     bks = _theta_breakpoints(s, r)
     edges = vcat(zero(T), bks, T(π) / 2)
@@ -249,8 +246,7 @@ function _radial_scale_tols(::Type{T}, rₘᵢₙ, rₘₐₓ) where {T}
 end
 
 function _critical_radii(s::Prism{N, T}, rₘᵢₙ, rₘₐₓ) where {N, T}
-    bₚ = s.a / (2 * tan(T(π) / N))
-    Rc = s.a / (2 * sin(T(π) / N))
+    bₚ, Rc = _ngon_radii(N, s.a)
     hh = s.h / 2
     cands = T[bₚ, Rc, hypot(bₚ, hh), hypot(Rc, hh), hh]
     _, tol = _radial_scale_tols(T, rₘᵢₙ, rₘₐₓ)
@@ -269,7 +265,7 @@ end
 
 function _conformal_radial_nodes(s::Prism{N, T}, rₘᵢₙ, rₘₐₓ, Nr_panel;
         radial_sqrt::Bool = false) where {N, T}
-    bₚ = s.a / (2 * tan(T(π) / N))
+    bₚ, _ = _ngon_radii(N, s.a)
     hh = s.h / 2
     sqrt_radii = T[bₚ, hypot(bₚ, hh)]
     edges = vcat(rₘᵢₙ, _critical_radii(s, rₘᵢₙ, rₘₐₓ), rₘₐₓ)
