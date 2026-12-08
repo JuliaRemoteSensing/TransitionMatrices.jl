@@ -1226,13 +1226,13 @@ end
 @kernel function _ka_mlfma_phi_fwd_kernel!(buf_fin, @Const(src_spec),
         @Const(se1), @Const(se2), @Const(F_fwd), @Const(phases),
         @Const(box_src_id), @Const(box_rel_id),
-        as::Int32, transpose_op::Bool)
+        as::Int32, c_off::Int32, transpose_op::Bool)
     mi, jp, bi, c = @index(Global, NTuple)
     CT = eltype(buf_fin)
     @inbounds begin
         sb = box_src_id[bi]
         ridx = box_rel_id[bi]
-        c2 = Int32(2) * (c - Int32(1))
+        c2 = Int32(2) * (c_off + c - Int32(1))
         q0 = (jp - Int32(1)) * as
         s1 = zero(CT); s2 = zero(CT); s3 = zero(CT)
         for ja in Int32(1):as
@@ -1279,7 +1279,7 @@ end
 @kernel function _ka_mlfma_phi_inv_accum_kernel!(dst_spec, @Const(buf_fout),
         @Const(de1), @Const(de2), @Const(F_inv), @Const(phases),
         @Const(dst_offs), @Const(dst_work_ids), @Const(dst_rel_ids),
-        ad::Int32, n_modes::Int32, transpose_op::Bool)
+        ad::Int32, n_modes::Int32, c_off::Int32, transpose_op::Bool)
     ja, ip, db, c = @index(Global, NTuple)
     CT = eltype(dst_spec)
     @inbounds begin
@@ -1305,7 +1305,7 @@ end
             a1 += e1x * vx + e1y * vy + e1z * vz
             a2 += e2x * vx + e2y * vy + e2z * vz
         end
-        c2 = Int32(2) * (c - Int32(1))
+        c2 = Int32(2) * (c_off + c - Int32(1))
         if transpose_op
             dst_spec[q, c2 + Int32(1), db] += a1
             dst_spec[q, c2 + Int32(2), db] += a2
@@ -1780,28 +1780,33 @@ function _ka_mlfma_sweep_dev(ka::KernelAbstractions.Backend, ::Type{FT},
     spectra = Dict{Int, typeof(spec_leaf)}(depth => spec_leaf)
     incoming = Dict{Int, typeof(spec_leaf)}()
 
-    # 2. Upward resampling + target-CSR diagonal translations
+    # 2. Upward resampling (channel-tiled to cap scratch VRAM <= 64 MiB) + translations
     for lvl in depth:-1:2
         cur_spec = spectra[lvl]
         gl = plan.levels[lvl]
         if lvl > 2
             pl = plan.levels[lvl - 1]
             res = plan.resamples[lvl]
-            buf_fin = allocate(ka, CT, res.n_modes, gl.polar, 3, res.n_child, ncol)
-            buf_fout = allocate(ka, CT, res.n_modes, pl.polar, 3, res.n_child, ncol)
             p_spec = allocate(ka, CT, pl.n_q, trans_ch, pl.n_boxes)
-
-            _ka_mlfma_phi_fwd_kernel!(ka)(buf_fin, cur_spec, gl.e1s, gl.e2s,
-                res.F_fwd_up, res.phases, res.up_src_id, res.up_rel_id,
-                Int32(gl.azimuth), false;
-                ndrange = (res.n_modes, gl.polar, res.n_child, ncol))
-            _ka_mlfma_theta_proj_kernel!(ka)(buf_fout, buf_fin, res.mats_up,
-                Int32(gl.polar);
-                ndrange = (res.n_modes, pl.polar, res.n_child, ncol))
-            _ka_mlfma_phi_inv_accum_kernel!(ka)(p_spec, buf_fout, pl.e1s, pl.e2s,
-                res.F_inv_up, res.phases, res.up_dst_offs, res.up_dst_work,
-                res.up_dst_rel, Int32(pl.azimuth), Int32(res.n_modes), false;
-                ndrange = (pl.azimuth, pl.polar, pl.n_boxes, ncol))
+            bytes_per_col = sizeof(CT) * 3 * res.n_modes * (gl.polar + pl.polar) * res.n_child
+            c_tile = clamp(fld(64 * 1024 * 1024, max(1, bytes_per_col)), 1, ncol)
+            buf_fin = allocate(ka, CT, res.n_modes, gl.polar, 3, res.n_child, c_tile)
+            buf_fout = allocate(ka, CT, res.n_modes, pl.polar, 3, res.n_child, c_tile)
+            for c_first in 1:c_tile:ncol
+                nc = min(c_tile, ncol - c_first + 1)
+                c_off = Int32(c_first - 1)
+                _ka_mlfma_phi_fwd_kernel!(ka)(buf_fin, cur_spec, gl.e1s, gl.e2s,
+                    res.F_fwd_up, res.phases, res.up_src_id, res.up_rel_id,
+                    Int32(gl.azimuth), c_off, false;
+                    ndrange = (res.n_modes, gl.polar, res.n_child, nc))
+                _ka_mlfma_theta_proj_kernel!(ka)(buf_fout, buf_fin, res.mats_up,
+                    Int32(gl.polar);
+                    ndrange = (res.n_modes, pl.polar, res.n_child, nc))
+                _ka_mlfma_phi_inv_accum_kernel!(ka)(p_spec, buf_fout, pl.e1s, pl.e2s,
+                    res.F_inv_up, res.phases, res.up_dst_offs, res.up_dst_work,
+                    res.up_dst_rel, Int32(pl.azimuth), Int32(res.n_modes), c_off, false;
+                    ndrange = (pl.azimuth, pl.polar, pl.n_boxes, nc))
+            end
             spectra[lvl - 1] = p_spec
         end
 
@@ -1813,7 +1818,7 @@ function _ka_mlfma_sweep_dev(ka::KernelAbstractions.Backend, ::Type{FT},
         delete!(spectra, lvl)
     end
 
-    # 3. Downward anterpolation
+    # 3. Downward anterpolation (channel-tiled to cap scratch VRAM <= 64 MiB)
     for lvl in 3:depth
         pl = plan.levels[lvl - 1]
         cl = plan.levels[lvl]
@@ -1821,20 +1826,25 @@ function _ka_mlfma_sweep_dev(ka::KernelAbstractions.Backend, ::Type{FT},
         p_inc = incoming[lvl - 1]
         c_inc = incoming[lvl]
 
-        buf_fin = allocate(ka, CT, res.n_modes, pl.polar, 3, res.n_child, ncol)
-        buf_fout = allocate(ka, CT, res.n_modes, cl.polar, 3, res.n_child, ncol)
-
-        _ka_mlfma_phi_fwd_kernel!(ka)(buf_fin, p_inc, pl.e1s, pl.e2s,
-            res.F_fwd_dn, res.phases, res.dn_src_id, res.dn_rel_id,
-            Int32(pl.azimuth), true;
-            ndrange = (res.n_modes, pl.polar, res.n_child, ncol))
-        _ka_mlfma_theta_proj_kernel!(ka)(buf_fout, buf_fin, res.mats_dn,
-            Int32(pl.polar);
-            ndrange = (res.n_modes, cl.polar, res.n_child, ncol))
-        _ka_mlfma_phi_inv_accum_kernel!(ka)(c_inc, buf_fout, cl.e1s, cl.e2s,
-            res.F_inv_dn, res.phases, res.dn_dst_offs, res.dn_dst_work,
-            res.dn_dst_rel, Int32(cl.azimuth), Int32(res.n_modes), true;
-            ndrange = (cl.azimuth, cl.polar, cl.n_boxes, ncol))
+        bytes_per_col = sizeof(CT) * 3 * res.n_modes * (pl.polar + cl.polar) * res.n_child
+        c_tile = clamp(fld(64 * 1024 * 1024, max(1, bytes_per_col)), 1, ncol)
+        buf_fin = allocate(ka, CT, res.n_modes, pl.polar, 3, res.n_child, c_tile)
+        buf_fout = allocate(ka, CT, res.n_modes, cl.polar, 3, res.n_child, c_tile)
+        for c_first in 1:c_tile:ncol
+            nc = min(c_tile, ncol - c_first + 1)
+            c_off = Int32(c_first - 1)
+            _ka_mlfma_phi_fwd_kernel!(ka)(buf_fin, p_inc, pl.e1s, pl.e2s,
+                res.F_fwd_dn, res.phases, res.dn_src_id, res.dn_rel_id,
+                Int32(pl.azimuth), c_off, true;
+                ndrange = (res.n_modes, pl.polar, res.n_child, nc))
+            _ka_mlfma_theta_proj_kernel!(ka)(buf_fout, buf_fin, res.mats_dn,
+                Int32(pl.polar);
+                ndrange = (res.n_modes, cl.polar, res.n_child, nc))
+            _ka_mlfma_phi_inv_accum_kernel!(ka)(c_inc, buf_fout, cl.e1s, cl.e2s,
+                res.F_inv_dn, res.phases, res.dn_dst_offs, res.dn_dst_work,
+                res.dn_dst_rel, Int32(cl.azimuth), Int32(res.n_modes), c_off, true;
+                ndrange = (cl.azimuth, cl.polar, cl.n_boxes, nc))
+        end
         delete!(incoming, lvl - 1)
     end
 

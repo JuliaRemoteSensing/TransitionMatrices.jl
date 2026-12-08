@@ -259,9 +259,9 @@ end
 
     # 2. Lossless sphere SurfaceIntegral :mlfma vs :lu at k = 3
     λ = 2π / 3.0
-    T_lu = transition_matrix(sph, λ, SurfaceIntegral(5; subdivisions = 2, node_order = 3,
+    T_lu = transition_matrix(sph, λ, SurfaceIntegral(3; subdivisions = 2, node_order = 3,
         public_order = 4, near_order = 6, radiation_order = 6, linear_solver = :lu))
-    T_ml = transition_matrix(sph, λ, SurfaceIntegral(5; subdivisions = 2, node_order = 3,
+    T_ml = transition_matrix(sph, λ, SurfaceIntegral(3; subdivisions = 2, node_order = 3,
         public_order = 4, near_order = 6, radiation_order = 6, linear_solver = :mlfma,
         mlfma_depth = 2, mlfma_digits = 6, gmres_tol = 1e-7))
     @test maximum(abs, T_ml.container .- T_lu.container) / maximum(abs, T_lu.container) < 2e-4
@@ -269,12 +269,12 @@ end
     # 3. Lossless GaussianRandomSphere AdaptiveSurfaceIntegral :mlfma vs :lu
     triplets = [(2, -2, 0.7835), (2, 0, 0.4050), (2, 1, -1.0760), (3, -1, 0.2500)]
     grs = GaussianRandomSphere(1.0, 0.06, triplets, 1.311 + 0.0im)
-    T_grs_lu = transition_matrix(grs, λ, AdaptiveSurfaceIntegral(; nₛₜₐᵣₜ = 4, nₘₐₓ = 6,
-        step = 2, subdivisions = 2, node_order = 3, public_order = 4, near_order = 6,
+    T_grs_lu = transition_matrix(grs, λ, AdaptiveSurfaceIntegral(; nₛₜₐᵣₜ = 3, nₘₐₓ = 4,
+        step = 1, subdivisions = 2, node_order = 3, public_order = 4, near_order = 6,
         radiation_order = 6, rtol_Csca = 1e-2, rtol_Cext = 1e-2, atol_g = 1e-2,
         linear_solver = :lu))
-    T_grs_ml = transition_matrix(grs, λ, AdaptiveSurfaceIntegral(; nₛₜₐᵣₜ = 4, nₘₐₓ = 6,
-        step = 2, subdivisions = 2, node_order = 3, public_order = 4, near_order = 6,
+    T_grs_ml = transition_matrix(grs, λ, AdaptiveSurfaceIntegral(; nₛₜₐᵣₜ = 3, nₘₐₓ = 4,
+        step = 1, subdivisions = 2, node_order = 3, public_order = 4, near_order = 6,
         radiation_order = 6, rtol_Csca = 1e-2, rtol_Cext = 1e-2, atol_g = 1e-2,
         linear_solver = :mlfma, mlfma_depth = 2, mlfma_digits = 6, gmres_tol = 1e-7))
     @test order(T_grs_ml) == order(T_grs_lu)

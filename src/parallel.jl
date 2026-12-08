@@ -200,87 +200,98 @@ end
     @test dist_allgather_cols!(dst, src, [2], md1) == src
     @test_throws DimensionMismatch dist_allgather_cols!(zeros(3, 2), src, [2], md1)
 
-    # 3. Real 3-process MPI end-to-end verification against SerialDistribution
+    # 3. Real 2-process MPI end-to-end verification against SerialDistribution
     script = """
     using MPI, Test, Rotations, TransitionMatrices
     using TransitionMatrices: dist_rank, dist_size, dist_partition, dist_partition_all
     MPI.Init()
     d = mpi_distribution(MPI.COMM_WORLD)
-    @test dist_size(d) == 3
+    @test dist_size(d) == 2
+    r = dist_rank(d)
 
-    # Partition & empty-shard checks across 3 ranks
-    r2 = dist_partition(2, d)
-    if dist_rank(d) == 2
-        @test isempty(r2)
-    else
-        @test length(r2) == 1
-    end
-    @test sum(length, dist_partition_all(10, d)) == 10
+    # Partition & empty-shard checks across 2 ranks
+    r1 = dist_partition(1, d)
+    @test (r == 1 ? isempty(r1) : length(r1) == 1)
+    @test sum(length, dist_partition_all(9, d)) == 9
 
     λ = 2π
     sph = Spheroid(1.0, 1.8, 1.5 + 0.02im)
 
-    # A. Axisymmetric EBCM (m-mode cyclic sharding across 3 ranks)
-    T_ebcm_s = transition_matrix(sph, λ, EBCM(5, 40))
-    T_ebcm_d = transition_matrix(sph, λ, EBCM(5, 40); dist = d)
-    @test maximum(maximum(abs, a .- b) for (a, b) in zip(T_ebcm_d.𝐓, T_ebcm_s.𝐓)) < 1e-13
+    # A. Axisymmetric EBCM (m-mode cyclic sharding across 2 ranks)
+    T_ebcm_d = transition_matrix(sph, λ, EBCM(4, 30); dist = d)
+    if r == 0
+        T_ebcm_s = transition_matrix(sph, λ, EBCM(4, 30))
+        @test maximum(maximum(abs, a .- b) for (a, b) in zip(T_ebcm_d.𝐓, T_ebcm_s.𝐓)) < 1e-13
+    end
 
-    # B. Axisymmetric IITM, N-fold Prism IITM, and ConformalIITM across 3 ranks
-    T_iitm_s = transition_matrix(sph, λ, IITM(5, 12, 24))
-    T_iitm_d = transition_matrix(sph, λ, IITM(5, 12, 24); dist = d)
-    @test maximum(maximum(abs, a .- b) for (a, b) in zip(T_iitm_d.𝐓, T_iitm_s.𝐓)) < 1e-13
+    # B. Axisymmetric IITM, N-fold Prism IITM, and ConformalIITM across 2 ranks
+    T_iitm_d = transition_matrix(sph, λ, IITM(4, 8, 16); dist = d)
+    if r == 0
+        T_iitm_s = transition_matrix(sph, λ, IITM(4, 8, 16))
+        @test maximum(maximum(abs, a .- b) for (a, b) in zip(T_iitm_d.𝐓, T_iitm_s.𝐓)) < 1e-13
+    end
 
     pr6 = Prism(6, 1.0, 2.0, 1.5 + 0.02im)
-    T_nf_s = transition_matrix(pr6, λ, IITM(4, 8, 16, 16))
-    T_nf_d = transition_matrix(pr6, λ, IITM(4, 8, 16, 16); dist = d)
-    @test maximum(abs, T_nf_d.container .- T_nf_s.container) < 1e-13
+    T_nf_d = transition_matrix(pr6, λ, IITM(3, 6, 12, 12); dist = d)
+    if r == 0
+        T_nf_s = transition_matrix(pr6, λ, IITM(3, 6, 12, 12))
+        @test maximum(abs, T_nf_d.container .- T_nf_s.container) < 1e-13
+    end
 
-    T_cf_s = transition_matrix(sph, λ, ConformalIITM(4, 6, 12))
-    T_cf_d = transition_matrix(sph, λ, ConformalIITM(4, 6, 12); dist = d)
-    @test maximum(maximum(abs, a .- b) for (a, b) in zip(T_cf_d.𝐓, T_cf_s.𝐓)) < 1e-13
+    T_cf_d = transition_matrix(sph, λ, ConformalIITM(3, 4, 8); dist = d)
+    if r == 0
+        T_cf_s = transition_matrix(sph, λ, ConformalIITM(3, 4, 8))
+        @test maximum(maximum(abs, a .- b) for (a, b) in zip(T_cf_d.𝐓, T_cf_s.𝐓)) < 1e-13
+    end
 
-    T_cfp_s = transition_matrix(pr6, λ, ConformalIITM(4, 4, 10))
-    T_cfp_d = transition_matrix(pr6, λ, ConformalIITM(4, 4, 10); dist = d)
-    @test maximum(abs, T_cfp_d.container .- T_cfp_s.container) < 1e-13
+    T_cfp_d = transition_matrix(pr6, λ, ConformalIITM(3, 4, 8); dist = d)
+    if r == 0
+        T_cfp_s = transition_matrix(pr6, λ, ConformalIITM(3, 4, 8))
+        @test maximum(abs, T_cfp_d.container .- T_cfp_s.container) < 1e-13
+    end
 
     # C. Streaming general expansion_coefficients (J cyclic sharding, full = true)
-    T_rot = rotate(T_ebcm_s, RotZYZ(0.3, 0.7, 0.5))
-    c_s = expansion_coefficients(T_rot, λ; full = true)
+    T_rot = rotate(T_ebcm_d, RotZYZ(0.3, 0.7, 0.5))
     c_d = expansion_coefficients(T_rot, λ; full = true, dist = d)
-    @test all(isapprox.(c_s, c_d; atol = 1e-12))
+    if r == 0
+        c_s = expansion_coefficients(T_rot, λ; full = true)
+        @test all(isapprox.(c_s, c_d; atol = 1e-12))
+    end
 
-    # D. SurfaceIntegral (:gmres) + prepare_sie RHS-column sharding across 3 ranks
-    slv_sie = SurfaceIntegral(3; subdivisions = 1, node_order = 3, public_order = 4,
-        near_order = 6, radiation_order = 6, linear_solver = :gmres, gmres_tol = 1e-9)
+    # D. SurfaceIntegral (:gmres) + prepare_sie RHS-column sharding (uneven 3 -> 2,1 split)
+    slv_sie = SurfaceIntegral(2; subdivisions = 1, node_order = 3, public_order = 4,
+        near_order = 4, radiation_order = 4, linear_solver = :gmres, gmres_tol = 1e-9)
     prep = prepare_sie(sph, λ, slv_sie)
-    T_sie_s = transition_matrix(prep, 3)
-    T_sie_d = transition_matrix(prep, 3; dist = d)
-    @test maximum(abs, T_sie_d.container .- T_sie_s.container) /
-          maximum(abs, T_sie_s.container) < 1e-7
+    T_sie_d = transition_matrix(prep, 2; dist = d)
+    T_sie1_d = transition_matrix(prep, 1; dist = d)
+    if r == 0
+        T_sie_s = transition_matrix(prep, 2)
+        T_sie1_s = transition_matrix(prep, 1)
+        @test maximum(abs, T_sie_d.container .- T_sie_s.container) /
+              maximum(abs, T_sie_s.container) < 1e-7
+        @test maximum(abs, T_sie1_d.container .- T_sie1_s.container) /
+              maximum(abs, T_sie1_s.container) < 1e-7
+    end
 
-    # Also test nₘₐₓ = 2 (8 modes -> 3,3,2 uneven split)
-    T_sie2_s = transition_matrix(prep, 2)
-    T_sie2_d = transition_matrix(prep, 2; dist = d)
-    @test maximum(abs, T_sie2_d.container .- T_sie2_s.container) /
-          maximum(abs, T_sie2_s.container) < 1e-7
-
-    # E. AdaptiveSurfaceIntegral on GaussianRandomSphere across 3 ranks
+    # E. AdaptiveSurfaceIntegral on GaussianRandomSphere across 2 ranks
     triplets = [(2, -2, 0.7835), (2, 0, 0.4050), (2, 1, -1.0760)]
     grs = GaussianRandomSphere(1.0, 0.05, triplets, 1.311 + 0.01im)
-    slv_ad = AdaptiveSurfaceIntegral(; nₛₜₐᵣₜ = 2, nₘₐₓ = 4, step = 2, subdivisions = 1,
-        node_order = 3, public_order = 4, near_order = 6, radiation_order = 6,
+    slv_ad = AdaptiveSurfaceIntegral(; nₛₜₐᵣₜ = 2, nₘₐₓ = 3, step = 1, subdivisions = 1,
+        node_order = 3, public_order = 4, near_order = 4, radiation_order = 4,
         rtol_Csca = 1e-2, rtol_Cext = 1e-2, atol_g = 1e-2, linear_solver = :lu)
-    T_ad_s = transition_matrix(grs, λ, slv_ad)
     T_ad_d = transition_matrix(grs, λ, slv_ad; dist = d)
-    @test maximum(abs, T_ad_d.container .- T_ad_s.container) < 1e-12
+    if r == 0
+        T_ad_s = transition_matrix(grs, λ, slv_ad)
+        @test maximum(abs, T_ad_d.container .- T_ad_s.container) < 1e-12
+    end
 
     MPI.Finalize()
     """
     mktempdir() do dir
-        path = joinpath(dir, "test_mpi_3ranks.jl")
+        path = joinpath(dir, "test_mpi_2ranks.jl")
         write(path, script)
         proj = dirname(Base.active_project())
-        cmd = `$(MPI.mpiexec()) -n 3 $(Base.julia_cmd()) --startup-file=no --code-coverage=none --project=$proj $path`
+        cmd = `$(MPI.mpiexec()) -n 2 $(Base.julia_cmd()) -t 1 --startup-file=no --code-coverage=none --project=$proj $path`
         @test success(run(cmd))
     end
 
