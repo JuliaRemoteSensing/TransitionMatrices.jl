@@ -294,7 +294,7 @@ function ebcm_matrices_m₀(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐₓ,
     a = [n * (n + 1) for n in 1:nₘₐₓ]
     A = [√(T(2n + 1) / (2n * (n + 1))) for n in 1:nₘₐₓ]
     rₘₐₓ = maximum(r)
-    nₑₓₜᵣₐ = estimate_ricattibesselj_extra_terms(nₘₐₓ, k * rₘₐₓ)
+    nₑₓₜᵣₐ = estimate_riccatibesselj_extra_terms(nₘₐₓ, k * rₘₐₓ)
     ψ = zeros(T, ng, nₘₐₓ)
     z = zeros(T, nₘₐₓ + nₑₓₜᵣₐ, ng)
     ψ′ = similar(ψ)
@@ -303,26 +303,23 @@ function ebcm_matrices_m₀(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐₓ,
 
     Threads.@threads for i in 1:ng
         kr = k * r[i]
-        ricattibesselj!(view(ψ, i, :), view(ψ′, i, :), view(z, :, i), nₘₐₓ, nₑₓₜᵣₐ, kr)
-        ricattibessely!(view(χ, i, :), view(χ′, i, :), nₘₐₓ, kr)
+        riccatibesselj!(view(ψ, i, :), view(ψ′, i, :), view(z, :, i), nₘₐₓ, nₑₓₜᵣₐ, kr)
+        riccatibessely!(view(χ, i, :), view(χ′, i, :), nₘₐₓ, kr)
     end
 
-    nₑₓₜᵣₐ = estimate_ricattibesselj_extra_terms(nₘₐₓ, s.m * k * rₘₐₓ)
+    nₑₓₜᵣₐ = estimate_riccatibesselj_extra_terms(nₘₐₓ, s.m * k * rₘₐₓ)
     ψₛ = zeros(CT, ng, nₘₐₓ)
     zₛ = zeros(CT, nₘₐₓ + nₑₓₜᵣₐ, ng)
     ψₛ′ = similar(ψₛ)
-    χₛ = similar(ψₛ)
-    χₛ′ = similar(ψₛ)
 
     Threads.@threads for i in 1:ng
         kₛr = k * s.m * r[i]
-        ricattibesselj!(view(ψₛ, i, :), view(ψₛ′, i, :), view(zₛ, :, i), nₘₐₓ, nₑₓₜᵣₐ,
+        riccatibesselj!(view(ψₛ, i, :), view(ψₛ′, i, :), view(zₛ, :, i), nₘₐₓ, nₑₓₜᵣₐ,
             kₛr)
-        ricattibessely!(view(χₛ, i, :), view(χₛ′, i, :), nₘₐₓ, kₛr)
     end
 
     d = OffsetArray(zeros(T, Ng, nₘₐₓ + 1), 1:Ng, 0:nₘₐₓ)
-    𝜋 = similar(d)
+    πₘₙ = similar(d)
     τ = similar(d)
 
     Threads.@threads for i in eachindex(ϑ)
@@ -330,7 +327,7 @@ function ebcm_matrices_m₀(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐₓ,
             deriv = view(τ, i, :))
 
         for n in 0:nₘₐₓ
-            𝜋[i, n] = pi_func(T, 0, n, ϑ[i]; d = d[i, n])
+            πₘₙ[i, n] = pi_func(T, 0, n, ϑ[i]; d = d[i, n])
         end
     end
 
@@ -418,16 +415,16 @@ function ebcm_matrices_m₀(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐₓ,
             UL̃₃ = zerofn()
 
             for i in 1:ng
-                PL̃₁ += w[i] * (𝜋[i, n]^2 + τ[i, n]^2) *
+                PL̃₁ += w[i] * (πₘₙ[i, n]^2 + τ[i, n]^2) *
                         (ψ′[i, n] * ψₛ[i, n] - s.m * ψ[i, n] * ψₛ′[i, n])
-                PL̃₂ += w[i] * (𝜋[i, n]^2 + τ[i, n]^2) *
+                PL̃₂ += w[i] * (πₘₙ[i, n]^2 + τ[i, n]^2) *
                         (s.m * ψ′[i, n] * ψₛ[i, n] - ψ[i, n] * ψₛ′[i, n])
                 PL̃₃ += w[i] * k * r′[i] * τ[i, n] * d[i, n] * ψ[i, n] * ψₛ[i, n] /
                         (s.m * (k * r[i])^2)
 
-                UL̃₁ += w[i] * (𝜋[i, n]^2 + τ[i, n]^2) *
+                UL̃₁ += w[i] * (πₘₙ[i, n]^2 + τ[i, n]^2) *
                         (χ′[i, n] * ψₛ[i, n] - s.m * χ[i, n] * ψₛ′[i, n])
-                UL̃₂ += w[i] * (𝜋[i, n]^2 + τ[i, n]^2) *
+                UL̃₂ += w[i] * (πₘₙ[i, n]^2 + τ[i, n]^2) *
                         (s.m * χ′[i, n] * ψₛ[i, n] - χ[i, n] * ψₛ′[i, n])
                 UL̃₃ += w[i] * k * r′[i] * τ[i, n] * d[i, n] * χ[i, n] * ψₛ[i, n] /
                         (s.m * (k * r[i])^2)
@@ -444,7 +441,7 @@ function ebcm_matrices_m₀(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐₓ,
     if reuse
         # `Fmats` (the per-quadrature-point F⁺ matrices) depend only on s.m, k and
         # r[i] — not on m — so they are computed once here and reused for all m>0.
-        cache = x, w, r, r′, ϑ, a, A, ψ, ψ′, χ, χ′, ψₛ, ψₛ′, χₛ, χₛ′, Fmats
+        cache = x, w, r, r′, ϑ, a, A, ψ, ψ′, χ, χ′, ψₛ, ψₛ′, Fmats
         return 𝐏, 𝐔, cache
     end
 
@@ -489,7 +486,7 @@ function ebcm_matrices_m(m, s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐₓ,
     ng = sym ? Ng ÷ 2 : Ng
 
     if !isnothing(cache)
-        _, w, r, r′, ϑ, a, A, ψ, ψ′, χ, χ′, ψₛ, ψₛ′, _, _, Fmats = cache
+        _, w, r, r′, ϑ, a, A, ψ, ψ′, χ, χ′, ψₛ, ψₛ′, Fmats = cache
         return _transition_matrix_m_core(m, s, k, nₘₐₓ, Ng, nₘᵢₙ, nn, ng, sym, zerofn,
             w, r, r′, ϑ, a, A, ψ, ψ′, χ, χ′, ψₛ, ψₛ′, Fmats)
     else
@@ -499,7 +496,7 @@ function ebcm_matrices_m(m, s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐₓ,
         A = OffsetArray([√(T(2n + 1) / (2n * (n + 1))) for n in nₘᵢₙ:nₘₐₓ], nₘᵢₙ:nₘₐₓ)
 
         rₘₐₓ = maximum(r)
-        nₑₓₜᵣₐ = estimate_ricattibesselj_extra_terms(nₘₐₓ, k * rₘₐₓ)
+        nₑₓₜᵣₐ = estimate_riccatibesselj_extra_terms(nₘₐₓ, k * rₘₐₓ)
         ψ = zeros(T, ng, nₘₐₓ)
         z = zeros(T, nₘₐₓ + nₑₓₜᵣₐ, ng)
         ψ′ = similar(ψ)
@@ -508,18 +505,18 @@ function ebcm_matrices_m(m, s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐₓ,
 
         Threads.@threads for i in 1:ng
             kr = k * r[i]
-            ricattibesselj!(view(ψ, i, :), view(ψ′, i, :), view(z, :, i), nₘₐₓ, nₑₓₜᵣₐ, kr)
-            ricattibessely!(view(χ, i, :), view(χ′, i, :), nₘₐₓ, kr)
+            riccatibesselj!(view(ψ, i, :), view(ψ′, i, :), view(z, :, i), nₘₐₓ, nₑₓₜᵣₐ, kr)
+            riccatibessely!(view(χ, i, :), view(χ′, i, :), nₘₐₓ, kr)
         end
 
-        nₑₓₜᵣₐ = estimate_ricattibesselj_extra_terms(nₘₐₓ, s.m * k * rₘₐₓ)
+        nₑₓₜᵣₐ = estimate_riccatibesselj_extra_terms(nₘₐₓ, s.m * k * rₘₐₓ)
         ψₛ = zeros(CT, ng, nₘₐₓ)
         zₛ = zeros(CT, nₘₐₓ + nₑₓₜᵣₐ, ng)
         ψₛ′ = similar(ψₛ)
 
         Threads.@threads for i in 1:ng
             kₛr = k * s.m * r[i]
-            ricattibesselj!(view(ψₛ, i, :), view(ψₛ′, i, :), view(zₛ, :, i), nₘₐₓ, nₑₓₜᵣₐ,
+            riccatibesselj!(view(ψₛ, i, :), view(ψₛ′, i, :), view(zₛ, :, i), nₘₐₓ, nₑₓₜᵣₐ,
                 kₛr)
         end
 
@@ -540,7 +537,7 @@ function _transition_matrix_m_core(m, s::AbstractAxisymmetricShape{T, CT}, k, n�
         ψ′, χ, χ′, ψₛ, ψₛ′, Fmats = nothing) where {T, CT}
     stable = Fmats !== nothing
     d = OffsetArray(zeros(T, Ng, nₘₐₓ - m + 1), 1:Ng, m:nₘₐₓ)
-    𝜋 = similar(d)
+    πₘₙ = similar(d)
     τ = similar(d)
 
     Threads.@threads for i in eachindex(ϑ)
@@ -548,7 +545,7 @@ function _transition_matrix_m_core(m, s::AbstractAxisymmetricShape{T, CT}, k, n�
             deriv = view(τ, i, :))
 
         for n in nₘᵢₙ:nₘₐₓ
-            𝜋[i, n] = pi_func(T, m, n, ϑ[i]; d = d[i, n])
+            πₘₙ[i, n] = pi_func(T, m, n, ϑ[i]; d = d[i, n])
         end
     end
 
@@ -573,8 +570,8 @@ function _transition_matrix_m_core(m, s::AbstractAxisymmetricShape{T, CT}, k, n�
             UK₂ = zerofn()
 
             for i in 1:ng
-                PK₁ += w[i] * k * r′[i] * 𝜋[i, n] * d[i, n′] * ψ[i, n] * ψₛ′[i, n′]
-                PK₂ += w[i] * k * r′[i] * 𝜋[i, n] * d[i, n′] * ψ′[i, n] * ψₛ[i, n′]
+                PK₁ += w[i] * k * r′[i] * πₘₙ[i, n] * d[i, n′] * ψ[i, n] * ψₛ′[i, n′]
+                PK₂ += w[i] * k * r′[i] * πₘₙ[i, n] * d[i, n′] * ψ′[i, n] * ψₛ[i, n′]
 
                 if stable
                     F = Fmats[i]
@@ -582,13 +579,13 @@ function _transition_matrix_m_core(m, s::AbstractAxisymmetricShape{T, CT}, k, n�
                     # Cancellation-free K¹/K² integrands (Somerville et al. (2013),
                     # Eqs. (53)–(54)): K¹ ← [x·χ_n·ψ′_{n′}]⁺/x (their
                     # Eq. (59)), K² ← [x·χ′_n·ψ_{n′}]⁺/x (their Eq. (60)).
-                    UK₁ += w[i] * k * r′[i] * 𝜋[i, n] * d[i, n′] *
+                    UK₁ += w[i] * k * r′[i] * πₘₙ[i, n] * d[i, n′] *
                            (_xχψ′⁺_mat(F, n, n′) / xi)
-                    UK₂ += w[i] * k * r′[i] * 𝜋[i, n] * d[i, n′] *
+                    UK₂ += w[i] * k * r′[i] * πₘₙ[i, n] * d[i, n′] *
                            (_xχ′ψ⁺_mat(F, n, n′) / xi)
                 else
-                    UK₁ += w[i] * k * r′[i] * 𝜋[i, n] * d[i, n′] * χ[i, n] * ψₛ′[i, n′]
-                    UK₂ += w[i] * k * r′[i] * 𝜋[i, n] * d[i, n′] * χ′[i, n] * ψₛ[i, n′]
+                    UK₁ += w[i] * k * r′[i] * πₘₙ[i, n] * d[i, n′] * χ[i, n] * ψₛ′[i, n′]
+                    UK₂ += w[i] * k * r′[i] * πₘₙ[i, n] * d[i, n′] * χ′[i, n] * ψₛ[i, n′]
                 end
             end
 
@@ -662,16 +659,16 @@ function _transition_matrix_m_core(m, s::AbstractAxisymmetricShape{T, CT}, k, n�
                 UL̃₃ = zerofn()
 
                 for i in 1:ng
-                    PL̃₁ += w[i] * (𝜋[i, n]^2 + τ[i, n]^2) *
+                    PL̃₁ += w[i] * (πₘₙ[i, n]^2 + τ[i, n]^2) *
                             (ψ′[i, n] * ψₛ[i, n] - s.m * ψ[i, n] * ψₛ′[i, n])
-                    PL̃₂ += w[i] * (𝜋[i, n]^2 + τ[i, n]^2) *
+                    PL̃₂ += w[i] * (πₘₙ[i, n]^2 + τ[i, n]^2) *
                             (s.m * ψ′[i, n] * ψₛ[i, n] - ψ[i, n] * ψₛ′[i, n])
                     PL̃₃ += w[i] * k * r′[i] * τ[i, n] * d[i, n] * ψ[i, n] * ψₛ[i, n] /
                             (s.m * (k * r[i])^2)
 
-                    UL̃₁ += w[i] * (𝜋[i, n]^2 + τ[i, n]^2) *
+                    UL̃₁ += w[i] * (πₘₙ[i, n]^2 + τ[i, n]^2) *
                             (χ′[i, n] * ψₛ[i, n] - s.m * χ[i, n] * ψₛ′[i, n])
-                    UL̃₂ += w[i] * (𝜋[i, n]^2 + τ[i, n]^2) *
+                    UL̃₂ += w[i] * (πₘₙ[i, n]^2 + τ[i, n]^2) *
                             (s.m * χ′[i, n] * ψₛ[i, n] - χ[i, n] * ψₛ′[i, n])
                     UL̃₃ += w[i] * k * r′[i] * τ[i, n] * d[i, n] * χ[i, n] * ψₛ[i, n] /
                             (s.m * (k * r[i])^2)

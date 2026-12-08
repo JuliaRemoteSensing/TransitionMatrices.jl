@@ -1,3 +1,8 @@
+# Two-stage adaptive convergence controller following Mishchenko et al. (2002):
+#   Stage 1: increment `nₘₐₓ` by 1 (and `Ng` by `ndgs`, unless `nₘₐₓ_only`) until
+#            both `Qsca` and `Qext` change by less than `threshold`.
+#   Stage 2: hold `nₘₐₓ` fixed and increment `Ng` by 4 until quadrature converges.
+# Returning `(-1, -1)` signals convergence to the caller.
 function routine_mishchenko(threshold, ndgs, nₘₐₓ_only)
     Qsca0 = 0.0
     Qext0 = 0.0

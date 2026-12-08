@@ -17,7 +17,7 @@
 # never formed (their Eq. (46) and §4.1).
 #
 # Power series (DLMF 10.53.1/10.53.2). This package uses ψ_k = z·j_k and the
-# convention χ_n = z·y_n (NO minus sign; see `ricattibessely`):
+# convention χ_n = z·y_n (NO minus sign; see `riccatibessely`):
 #
 #     ψ_k(z) = Σ_{b≥0} β_{k,b} z^{k+1+2b},  β_{k,b} = (-1)^b / (2^b b! (2k+2b+1)!!)
 #     χ_n(z) = Σ_{a≥0} γ_{n,a} z^{2a-n},
@@ -59,11 +59,11 @@ end
 @doc raw"""
     _γ(n, a) -> Rational{BigInt}
 
-``\gamma_{n,a}``: coefficient of ``z^{2a-n}`` in the series of ``\chi_n(z) = -z y_n(z)``
-(DLMF 10.53.2).
+``\gamma_{n,a}``: coefficient of ``z^{2a-n}`` in the series of ``\chi_n(z) = z y_n(z)``
+(negated DLMF 10.53.2, matching this package's `riccatibessely` sign convention).
 """
 function _γ(n::Integer, a::Integer)
-    # This package uses χ_n(z) = z·y_n(z) (NO minus sign; see `ricattibessely`),
+    # This package uses χ_n(z) = z·y_n(z) (NO minus sign; see `riccatibessely`),
     # which is the negative of the DLMF/Mishchenko χ = -z·y_n. Hence
     #   χ_n(z) = (-1)^{n+1} Σ_a (-1)^a z^{2a-n} / (2^a a! (2a-2n-1)!!),
     # with the negative odd double-factorial convention folded into the two
@@ -110,9 +110,29 @@ function _F⁺_coeffs(n::Integer, k::Integer, s::Number; nterms::Integer = 48,
     coeffs = Vector{Complex{BigFloat}}(undef, nterms)
     setprecision(BigFloat, prec) do
         sb = Complex{BigFloat}(s)
-        γ = [BigFloat(_γ(n, a)) for a in 0:qmax]
-        β = [BigFloat(_β(k, b)) for b in 0:qmax]
-        spow = [sb^(k + 1 + 2j) for j in 0:qmax]   # s^{k+1+2(q-a)}, indexed by (q-a)
+        sb2 = sb * sb
+        # Build γ(n, 0:qmax), β(k, 0:qmax), and s^{k+1+2j} in O(qmax) via recurrence
+        γ = Vector{BigFloat}(undef, qmax + 1)
+        γ[1] = BigFloat(-_odd_dfact(2n - 1))
+        for a in 1:qmax
+            if a ≤ n
+                γ[a + 1] = γ[a] / (2a * (2n - 2a + 1))
+            elseif a == n + 1
+                γ[a + 1] = -γ[a] / (2a)
+            else
+                γ[a + 1] = -γ[a] / (2a * (2a - 2n - 1))
+            end
+        end
+        β = Vector{BigFloat}(undef, qmax + 1)
+        β[1] = inv(BigFloat(_odd_dfact(2k + 1)))
+        for b in 1:qmax
+            β[b + 1] = -β[b] / (2b * (2k + 2b + 1))
+        end
+        spow = Vector{Complex{BigFloat}}(undef, qmax + 1)
+        spow[1] = sb^(k + 1)
+        for j in 1:qmax
+            spow[j + 1] = spow[j] * sb2
+        end
         for (idx, q) in enumerate(qmin:qmax)
             acc = zero(Complex{BigFloat})
             for a in 0:q
@@ -298,9 +318,9 @@ function _F⁺_matrix(s::Number, x::T, N::Integer;
 
     # Riccati–Bessel functions at this point, indexed 0:M.
     sx = s * x
-    χ1, _ = ricattibessely(M, x)
-    nex = estimate_ricattibesselj_extra_terms(M, abs(s) * x)
-    ψ1, _ = ricattibesselj(M, nex, sx)
+    χ1, _ = riccatibessely(M, x)
+    nex = estimate_riccatibesselj_extra_terms(M, abs(s) * x)
+    ψ1, _ = riccatibesselj(M, nex, sx)
     χv = Vector{T}(undef, M + 1)
     ψv = Vector{CT}(undef, M + 1)
     χv[1] = -cos(x)                      # χ_0(x) = x·y_0(x) = -cos x
@@ -399,8 +419,8 @@ end
 end
 
 @testitem "F⁺ matches the Bessel product where no negative powers exist (n ≤ k+2)" begin
-    using TransitionMatrices: F⁺, ricattibesselj, ricattibessely,
-                              estimate_ricattibesselj_extra_terms
+    using TransitionMatrices: F⁺, riccatibesselj, riccatibessely,
+                              estimate_riccatibesselj_extra_terms
     setprecision(BigFloat, 320) do
         s = Complex{BigFloat}(1.5, 0.02)
         for x in BigFloat.((0.3, 1.0, 2.5)),
@@ -408,10 +428,10 @@ end
                 (4, 4), (2, 4))
             # n ≤ k+2  ⇒  F⁺ = F = x·χ_n(x)·ψ_k(s·x) (the full product, no truncation)
             @assert n ≤ k + 2
-            # request ≥ 2 orders: ricattibessely! unconditionally writes χ[2].
-            χ, _ = ricattibessely(max(n, 2), x)
-            nextra = estimate_ricattibesselj_extra_terms(max(k, 2), abs(s) * x)
-            ψ, _ = ricattibesselj(max(k, 2), nextra, s * x)
+            # request ≥ 2 orders: riccatibessely! unconditionally writes χ[2].
+            χ, _ = riccatibessely(max(n, 2), x)
+            nextra = estimate_riccatibesselj_extra_terms(max(k, 2), abs(s) * x)
+            ψ, _ = riccatibesselj(max(k, 2), nextra, s * x)
             ref = x * χ[n] * ψ[k]
             got = F⁺(n, k, s, x; nterms = 80)
             @test isapprox(got, ref; rtol = 1e-25, atol = 1e-25)
@@ -448,8 +468,8 @@ end
 end
 
 @testitem "Modified Bessel products (Eq. 59-62) match direct products for n ≤ k" begin
-    using TransitionMatrices: _xχψ′⁺, _xχ′ψ⁺, _L⁷⁺, _L⁸⁺, ricattibesselj,
-                              ricattibessely, estimate_ricattibesselj_extra_terms
+    using TransitionMatrices: _xχψ′⁺, _xχ′ψ⁺, _L⁷⁺, _L⁸⁺, riccatibesselj,
+                              riccatibessely, estimate_riccatibesselj_extra_terms
     setprecision(BigFloat, 320) do
         s = Complex{BigFloat}(1.5, 0.02)
         for x in BigFloat.((0.5, 1.5)),
@@ -457,9 +477,9 @@ end
                 (2, 4), (3, 5), (2, 5), (4, 6))
             # n ≤ k ⇒ all four products have only non-negative powers ⇒ ⁺ = full.
             @assert n ≤ k
-            χ, χ′ = ricattibessely(max(n, 2), x)
-            nextra = estimate_ricattibesselj_extra_terms(max(k, 2), abs(s) * x)
-            ψ, ψ′ = ricattibesselj(max(k, 2), nextra, s * x)
+            χ, χ′ = riccatibessely(max(n, 2), x)
+            nextra = estimate_riccatibesselj_extra_terms(max(k, 2), abs(s) * x)
+            ψ, ψ′ = riccatibesselj(max(k, 2), nextra, s * x)
             nt = 80
             @test isapprox(_xχψ′⁺(n, k, s, x; nterms = nt), x * χ[n] * ψ′[k];
                 rtol = 1e-22, atol = 1e-22)

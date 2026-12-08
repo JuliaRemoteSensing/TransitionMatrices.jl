@@ -330,38 +330,38 @@ end
 
 """
 ```
-wigner_D_recursion([T=Float64,], m::Integer, m′::Integer, nmax::Integer, α::Number, β::Number, γ::Number)
+wigner_D_recursion([T=Float64,], m::Integer, m′::Integer, nₘₐₓ::Integer, α::Number, β::Number, γ::Number)
 ```
 
 Calculate the Wigner D-function recursively (use `wigner_d_recursion`).
 """
-function wigner_D_recursion(::Type{T}, m::Integer, m′::Integer, nmax::Integer, α::Number,
+function wigner_D_recursion(::Type{T}, m::Integer, m′::Integer, nₘₐₓ::Integer, α::Number,
         β::Number,
         γ::Number) where {T}
-    d = wigner_d_recursion(T, m, m′, nmax, β)
+    d = wigner_d_recursion(T, m, m′, nₘₐₓ, β)
     return cis(-(m * T(α) + m′ * T(γ))) * d
 end
 
-@inline function wigner_D_recursion(m::Integer, m′::Integer, nmax::Integer, α::Number,
+@inline function wigner_D_recursion(m::Integer, m′::Integer, nₘₐₓ::Integer, α::Number,
         β::Number, γ::Number)
-    return wigner_D_recursion(Float64, m, m′, nmax, α, β, γ)
+    return wigner_D_recursion(Float64, m, m′, nₘₐₓ, α, β, γ)
 end
 
 """
 ```
-wigner_D_recursion!(d::AbstractVector{CT}, m::Integer, m′::Integer, nmax::Integer, α::Number, β::Number, γ::Number)
+wigner_D_recursion!(d::AbstractVector{CT}, m::Integer, m′::Integer, nₘₐₓ::Integer, α::Number, β::Number, γ::Number)
 ```
 
 Calculate the Wigner D-function recursively, in place.
 """
-function wigner_D_recursion!(d::AbstractVector{CT}, m::Integer, m′::Integer, nmax::Integer,
+function wigner_D_recursion!(d::AbstractVector{CT}, m::Integer, m′::Integer, nₘₐₓ::Integer,
         α::Number, β::Number,
         γ::Number) where {CT}
     T = real(CT)
     α = T(α)
     β = T(β)
     γ = T(γ)
-    wigner_d_recursion!(d, m, m′, nmax, β)
+    wigner_d_recursion!(d, m, m′, nₘₐₓ, β)
     factor = cis(-(m * α + m′ * γ))
     d .*= factor
     return d

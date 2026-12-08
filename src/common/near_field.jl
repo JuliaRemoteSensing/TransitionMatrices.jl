@@ -5,17 +5,17 @@
 # (analytic plane wave), the scattered field, and their sum (the total field).
 #
 # The incident plane wave propagates along the direction `n̂ = (ϑ_inc, φ_inc)` and
-# carries a polarization given as a Jones vector `(Eθ, Eφ)` in the spherical basis
+# carries a polarization given as a Jones vector `(Eϑ, Eφ)` in the spherical basis
 # `(𝛝̂, 𝛗̂)` evaluated at `n̂`:
 #
-#   𝐄_inc(𝐫) = (Eθ 𝛝̂ + Eφ 𝛗̂) exp(i k n̂·𝐫).
+#   𝐄_inc(𝐫) = (Eϑ 𝛝̂ + Eφ 𝛗̂) exp(i k n̂·𝐫).
 #
 # It is expanded in regular VSWFs (`vswf(:regular, …)`)
 #   𝐄_inc(𝐫) = Σ_{n,m} [ aₘₙ RgMₘₙ(k𝐫) + bₘₙ RgNₘₙ(k𝐫) ],
 # with coefficients (locked numerically against the analytic plane wave to machine
 # precision, Mishchenko convention; γₘₙ as in `vswf`):
-#   aₘₙ = 4π iⁿ   γₘₙ e^{-imφ_inc} ( −i πₘₙ(ϑ_inc) Eθ − τₘₙ(ϑ_inc) Eφ ),
-#   bₘₙ = 4π iⁿ⁻¹ γₘₙ e^{-imφ_inc} (   τₘₙ(ϑ_inc) Eθ − i πₘₙ(ϑ_inc) Eφ ).
+#   aₘₙ = 4π iⁿ   γₘₙ e^{-imφ_inc} ( −i πₘₙ(ϑ_inc) Eϑ − τₘₙ(ϑ_inc) Eφ ),
+#   bₘₙ = 4π iⁿ⁻¹ γₘₙ e^{-imφ_inc} (   τₘₙ(ϑ_inc) Eϑ − i πₘₙ(ϑ_inc) Eφ ).
 #
 # The scattered field uses the radiating VSWFs and the scattered coefficients
 # (p,q) = 𝐓 (a,b):
@@ -39,7 +39,7 @@ end
 
 # Plane-wave expansion coefficients aₘₙ, bₘₙ (degree m, order n), as OffsetArrays
 # indexed `[m, n]`, m ∈ -N:N, n ∈ 1:N.
-function _plane_wave_coefficients(N::Integer, ϑ::T, φ::T, Eθ::Complex{T},
+function _plane_wave_coefficients(N::Integer, ϑ::T, φ::T, Eϑ::Complex{T},
         Eφ::Complex{T}) where {T}
     a = OffsetArray(zeros(Complex{T}, 2N + 1, N), (-N):N, 1:N)
     b = OffsetArray(zeros(Complex{T}, 2N + 1, N), (-N):N, 1:N)
@@ -51,8 +51,8 @@ function _plane_wave_coefficients(N::Integer, ϑ::T, φ::T, Eθ::Complex{T},
             π_ = pi_func(T, m, n, ϑ; d = P)
             γ = (-1)^(m & 1) * sqrt(T(2n + 1) / (4 * T(π) * n * (n + 1)))
             pref = 4 * T(π) * cis(-m * φ) * γ
-            a[m, n] = pref * im^(n & 3) * (-im * π_ * Eθ - τ * Eφ)
-            b[m, n] = pref * im^((n - 1) & 3) * (τ * Eθ - im * π_ * Eφ)
+            a[m, n] = pref * im^(n & 3) * (-im * π_ * Eϑ - τ * Eφ)
+            b[m, n] = pref * im^((n - 1) & 3) * (τ * Eϑ - im * π_ * Eφ)
         end
     end
     return a, b
@@ -60,20 +60,20 @@ end
 
 @doc raw"""
 ```
-scattering_coefficients(𝐓, ϑ_inc, φ_inc, Eθ, Eφ) -> (p, q)
+scattering_coefficients(𝐓, ϑ_inc, φ_inc, Eϑ, Eφ) -> (p, q)
 ```
 
 Scattered-field expansion coefficients `(pₘₙ, qₘₙ)` for the T-matrix `𝐓` under an
 incident plane wave propagating along `(ϑ_inc, φ_inc)` with Jones polarization
-`(Eθ, Eφ)` in the spherical basis at the incidence direction. Returns two
+`(Eϑ, Eφ)` in the spherical basis at the incidence direction. Returns two
 `OffsetArray`s indexed `[m, n]` (m ∈ -N:N, n ∈ 1:N), where `(p, q) = 𝐓 (a, b)` and
 `(a, b)` are the incident plane-wave coefficients. Reuse these across many field
 points (see [`scattered_field`](@ref)).
 """
 function scattering_coefficients(𝐓::AbstractTransitionMatrix{CT, N}, ϑ_inc, φ_inc,
-        Eθ, Eφ) where {CT, N}
+        Eϑ, Eφ) where {CT, N}
     T = real(CT)
-    a, b = _plane_wave_coefficients(N, T(ϑ_inc), T(φ_inc), CT(Eθ), CT(Eφ))
+    a, b = _plane_wave_coefficients(N, T(ϑ_inc), T(φ_inc), CT(Eϑ), CT(Eφ))
     p = OffsetArray(zeros(CT, 2N + 1, N), (-N):N, 1:N)
     q = OffsetArray(zeros(CT, 2N + 1, N), (-N):N, 1:N)
     for n in 1:N, m in (-n):n
@@ -142,14 +142,14 @@ end
 
 @doc raw"""
 ```
-incident_field(λ, ϑ_inc, φ_inc, Eθ, Eφ, r⃗) -> SVector{3}
+incident_field(λ, ϑ_inc, φ_inc, Eϑ, Eφ, r⃗) -> SVector{3}
 ```
 
 The incident plane wave ``(E_\theta\hat{\boldsymbol\vartheta} + E_\varphi\hat{\boldsymbol\varphi})\exp(\mathrm{i}k\,\hat{\mathbf n}\cdot\mathbf r)``
 evaluated at the Cartesian point `r⃗`, propagating along `n̂ = (ϑ_inc, φ_inc)` with
-`k = 2π/λ`. Polarization `(Eθ, Eφ)` is given in the spherical basis at `n̂`.
+`k = 2π/λ`. Polarization `(Eϑ, Eφ)` is given in the spherical basis at `n̂`.
 """
-function incident_field(λ, ϑ_inc, φ_inc, Eθ, Eφ, r⃗)
+function incident_field(λ, ϑ_inc, φ_inc, Eϑ, Eφ, r⃗)
     T = float(promote_type(typeof(λ), typeof(ϑ_inc), typeof(φ_inc), eltype(r⃗)))
     k = 2 * T(π) / T(λ)
     sϑ, cϑ = sincos(T(ϑ_inc))
@@ -157,13 +157,13 @@ function incident_field(λ, ϑ_inc, φ_inc, Eθ, Eφ, r⃗)
     n̂ = SVector(sϑ * cφ, sϑ * sφ, cϑ)
     ϑ̂ = SVector(cϑ * cφ, cϑ * sφ, -sϑ)
     φ̂ = SVector(-sφ, cφ, zero(T))
-    return (Complex{T}(Eθ) .* ϑ̂ .+ Complex{T}(Eφ) .* φ̂) .* cis(k * _dot3(n̂, r⃗))
+    return (Complex{T}(Eϑ) .* ϑ̂ .+ Complex{T}(Eφ) .* φ̂) .* cis(k * _dot3(n̂, r⃗))
 end
 
 @doc raw"""
 ```
 scattered_field(p, q, λ, r⃗) -> SVector{3}
-scattered_field(𝐓, λ, ϑ_inc, φ_inc, Eθ, Eφ, r⃗) -> SVector{3}
+scattered_field(𝐓, λ, ϑ_inc, φ_inc, Eϑ, Eφ, r⃗) -> SVector{3}
 ```
 
 Scattered electric field at the Cartesian point `r⃗`, reconstructed from the
@@ -181,23 +181,23 @@ function scattered_field(p::OffsetArray, q::OffsetArray, λ, r⃗)
     return _field_from_coeffs(p, q, :outgoing, k, r⃗, N)
 end
 
-function scattered_field(𝐓::AbstractTransitionMatrix, λ, ϑ_inc, φ_inc, Eθ, Eφ, r⃗)
-    p, q = scattering_coefficients(𝐓, ϑ_inc, φ_inc, Eθ, Eφ)
+function scattered_field(𝐓::AbstractTransitionMatrix, λ, ϑ_inc, φ_inc, Eϑ, Eφ, r⃗)
+    p, q = scattering_coefficients(𝐓, ϑ_inc, φ_inc, Eϑ, Eφ)
     return scattered_field(p, q, λ, r⃗)
 end
 
 @doc raw"""
 ```
-total_field(𝐓, λ, ϑ_inc, φ_inc, Eθ, Eφ, r⃗) -> SVector{3}
+total_field(𝐓, λ, ϑ_inc, φ_inc, Eϑ, Eφ, r⃗) -> SVector{3}
 ```
 
 Total external field `𝐄_inc(r⃗) + 𝐄_sca(r⃗)` at the Cartesian point `r⃗` for the
 T-matrix `𝐓` under the incident plane wave (see [`incident_field`](@ref) and
 [`scattered_field`](@ref)).
 """
-function total_field(𝐓::AbstractTransitionMatrix, λ, ϑ_inc, φ_inc, Eθ, Eφ, r⃗)
-    return incident_field(λ, ϑ_inc, φ_inc, Eθ, Eφ, r⃗) +
-           scattered_field(𝐓, λ, ϑ_inc, φ_inc, Eθ, Eφ, r⃗)
+function total_field(𝐓::AbstractTransitionMatrix, λ, ϑ_inc, φ_inc, Eϑ, Eφ, r⃗)
+    return incident_field(λ, ϑ_inc, φ_inc, Eϑ, Eφ, r⃗) +
+           scattered_field(𝐓, λ, ϑ_inc, φ_inc, Eϑ, Eφ, r⃗)
 end
 
 # ── Internal field (Tier 2): homogeneous sphere (Mie) ─────────────────────────
@@ -216,18 +216,18 @@ end
 # Validated by Maxwell boundary continuity (tangential 𝐄 and 𝐇 continuous across
 # the surface) against the already-validated external field. EBCM/IITM interior
 # fields (needing the retained 𝐐 matrix) are a separate, deferred extension.
-function _mie_internal_coefficients(x::Real, mᵣ::Number, nmax::Integer)
+function _mie_internal_coefficients(x::Real, mᵣ::Number, nₘₐₓ::Integer)
     T = float(real(typeof(float(x))))
     CT = complex(T)
     xT = T(x)
     m = CT(mᵣ)
-    ψx, ψx′ = ricattibesselj(nmax, estimate_ricattibesselj_extra_terms(nmax, xT), xT)
-    χx, χx′ = ricattibessely(nmax, xT)
+    ψx, ψx′ = riccatibesselj(nₘₐₓ, estimate_riccatibesselj_extra_terms(nₘₐₓ, xT), xT)
+    χx, χx′ = riccatibessely(nₘₐₓ, xT)
     mx = m * xT
-    ψm, ψm′ = ricattibesselj(nmax, estimate_ricattibesselj_extra_terms(nmax, mx), mx)
-    c = Vector{CT}(undef, nmax)
-    d = Vector{CT}(undef, nmax)
-    for n in 1:nmax
+    ψm, ψm′ = riccatibesselj(nₘₐₓ, estimate_riccatibesselj_extra_terms(nₘₐₓ, mx), mx)
+    c = Vector{CT}(undef, nₘₐₓ)
+    d = Vector{CT}(undef, nₘₐₓ)
+    for n in 1:nₘₐₓ
         ξ = ψx[n] + im * χx[n]
         ξ′ = ψx′[n] + im * χx′[n]
         Dₐ = m * ψm[n] * ξ′ - ξ * ψm′[n]
@@ -241,24 +241,24 @@ end
 
 @doc raw"""
 ```
-internal_coefficients(x, mᵣ, ϑ_inc, φ_inc, Eθ, Eφ; nmax) -> (c, d)
+internal_coefficients(x, mᵣ, ϑ_inc, φ_inc, Eϑ, Eφ; nₘₐₓ) -> (c, d)
 ```
 
 Internal-field expansion coefficients `(cₘₙ, dₘₙ)` for a **homogeneous sphere** of
 size parameter `x = k a` and relative refractive index `mᵣ`, under an incident
-plane wave (`(ϑ_inc, φ_inc)` propagation, Jones polarization `(Eθ, Eφ)` in the
+plane wave (`(ϑ_inc, φ_inc)` propagation, Jones polarization `(Eϑ, Eφ)` in the
 spherical basis at the incidence direction). Returns two `OffsetArray`s indexed
 `[m, n]`; reuse them across many field points with [`internal_field`](@ref).
 """
-function internal_coefficients(x::Real, mᵣ::Number, ϑ_inc, φ_inc, Eθ, Eφ;
-        nmax::Integer = ceil(Int, x + 4cbrt(x) + 2))
+function internal_coefficients(x::Real, mᵣ::Number, ϑ_inc, φ_inc, Eϑ, Eφ;
+        nₘₐₓ::Integer = ceil(Int, x + 4cbrt(x) + 2))
     T = float(real(promote_type(typeof(float(x)), typeof(float(ϑ_inc)))))
     CT = complex(T)
-    cₙ, dₙ = _mie_internal_coefficients(x, mᵣ, nmax)
-    a, b = _plane_wave_coefficients(nmax, T(ϑ_inc), T(φ_inc), CT(Eθ), CT(Eφ))
-    c = OffsetArray(zeros(CT, 2nmax + 1, nmax), (-nmax):nmax, 1:nmax)
-    d = OffsetArray(zeros(CT, 2nmax + 1, nmax), (-nmax):nmax, 1:nmax)
-    for n in 1:nmax, m in (-n):n
+    cₙ, dₙ = _mie_internal_coefficients(x, mᵣ, nₘₐₓ)
+    a, b = _plane_wave_coefficients(nₘₐₓ, T(ϑ_inc), T(φ_inc), CT(Eϑ), CT(Eφ))
+    c = OffsetArray(zeros(CT, 2nₘₐₓ + 1, nₘₐₓ), (-nₘₐₓ):nₘₐₓ, 1:nₘₐₓ)
+    d = OffsetArray(zeros(CT, 2nₘₐₓ + 1, nₘₐₓ), (-nₘₐₓ):nₘₐₓ, 1:nₘₐₓ)
+    for n in 1:nₘₐₓ, m in (-n):n
 
         c[m, n] = cₙ[n] * a[m, n]
         d[m, n] = dₙ[n] * b[m, n]
@@ -269,7 +269,7 @@ end
 @doc raw"""
 ```
 internal_field(c, d, mᵣ, λ, r⃗) -> SVector{3}
-internal_field(x, mᵣ, λ, ϑ_inc, φ_inc, Eθ, Eφ, r⃗; nmax) -> SVector{3}
+internal_field(x, mᵣ, λ, ϑ_inc, φ_inc, Eϑ, Eφ, r⃗; nₘₐₓ) -> SVector{3}
 ```
 
 Internal electric field (inside a homogeneous sphere) at the Cartesian point `r⃗`,
@@ -289,9 +289,9 @@ function internal_field(c::OffsetArray, d::OffsetArray, mᵣ, λ, r⃗)
     return _field_from_coeffs(c, d, :regular, mᵣ * k, r⃗, N)
 end
 
-function internal_field(x::Real, mᵣ, λ, ϑ_inc, φ_inc, Eθ, Eφ, r⃗;
-        nmax::Integer = ceil(Int, x + 4cbrt(x) + 2))
-    c, d = internal_coefficients(x, mᵣ, ϑ_inc, φ_inc, Eθ, Eφ; nmax)
+function internal_field(x::Real, mᵣ, λ, ϑ_inc, φ_inc, Eϑ, Eφ, r⃗;
+        nₘₐₓ::Integer = ceil(Int, x + 4cbrt(x) + 2))
+    c, d = internal_coefficients(x, mᵣ, ϑ_inc, φ_inc, Eϑ, Eφ; nₘₐₓ)
     return internal_field(c, d, mᵣ, λ, r⃗)
 end
 
@@ -318,11 +318,11 @@ end
     a = x / k0
     N = ceil(Int, x + 4cbrt(x) + 2)
     mie = MieTransitionMatrix{ComplexF64, N}(x, mᵣ)
-    Eθ, Eφ = 1.0 + 0im, 0.0im
+    Eϑ, Eφ = 1.0 + 0im, 0.0im
 
-    a_inc, b_inc = _plane_wave_coefficients(N, 0.0, 0.0, ComplexF64(Eθ), ComplexF64(Eφ))
-    p = scattering_coefficients(mie, 0.0, 0.0, Eθ, Eφ)[1]
-    q = scattering_coefficients(mie, 0.0, 0.0, Eθ, Eφ)[2]
+    a_inc, b_inc = _plane_wave_coefficients(N, 0.0, 0.0, ComplexF64(Eϑ), ComplexF64(Eφ))
+    p = scattering_coefficients(mie, 0.0, 0.0, Eϑ, Eφ)[1]
+    q = scattering_coefficients(mie, 0.0, 0.0, Eϑ, Eφ)[2]
     cₙ, dₙ = _mie_internal_coefficients(x, mᵣ, N)
     c = similar(a_inc)
     d = similar(b_inc)
@@ -360,7 +360,7 @@ end
 
     # The one-shot convenience form agrees with the manual reconstruction.
     pos = a .* [sin(0.9) * cos(1.9), sin(0.9) * sin(1.9), cos(0.9)] ./ 2  # inside
-    E1 = internal_field(x, mᵣ, λ, 0.0, 0.0, Eθ, Eφ, pos; nmax = N)
+    E1 = internal_field(x, mᵣ, λ, 0.0, 0.0, Eϑ, Eφ, pos; nₘₐₓ = N)
     E2 = _field_from_coeffs(c, d, :regular, k_int, pos, N)
     @test maximum(abs, E1 - E2) < 1e-12
 end
@@ -403,13 +403,13 @@ end
     k = 2π / λ
     N = 20
     pts = ([0.2, 0.1, 0.15], [-0.18, 0.25, -0.2], [0.05, -0.3, 0.22])
-    for (Eθ, Eφ) in ((1.0 + 0im, 0.0im), (0.0im, 1.0 + 0im), (0.6 + 0.2im, 0.3 - 0.4im)),
+    for (Eϑ, Eφ) in ((1.0 + 0im, 0.0im), (0.0im, 1.0 + 0im), (0.6 + 0.2im, 0.3 - 0.4im)),
         (ϑi, φi) in ((0.7, 0.4), (2.1, -1.3))
 
-        a, b = _plane_wave_coefficients(N, ϑi, φi, ComplexF64(Eθ), ComplexF64(Eφ))
+        a, b = _plane_wave_coefficients(N, ϑi, φi, ComplexF64(Eϑ), ComplexF64(Eφ))
         for p in pts
             Erec = _field_from_coeffs(a, b, :regular, k, p, N)
-            Epw = incident_field(λ, ϑi, φi, Eθ, Eφ, p)
+            Epw = incident_field(λ, ϑi, φi, Eϑ, Eφ, p)
             @test maximum(abs, Erec - Epw) < 1e-10
         end
     end
@@ -423,13 +423,13 @@ end
     k = 2π / λ
     N = 20
     pos = [0.0, 0.0, 0.0]
-    for (Eθ, Eφ) in ((1.0 + 0im, 0.0im), (0.0im, 1.0 + 0im),
+    for (Eϑ, Eφ) in ((1.0 + 0im, 0.0im), (0.0im, 1.0 + 0im),
             (0.6 + 0.2im, 0.3 - 0.4im)),
         (ϑi, φi) in ((0.7, 0.4), (2.1, -1.3), (0.0, 0.0))
 
-        a, b = _plane_wave_coefficients(N, ϑi, φi, ComplexF64(Eθ), ComplexF64(Eφ))
+        a, b = _plane_wave_coefficients(N, ϑi, φi, ComplexF64(Eϑ), ComplexF64(Eφ))
         Erec = _field_from_coeffs(a, b, :regular, k, pos, N)
-        Epw = incident_field(λ, ϑi, φi, Eθ, Eφ, pos)
+        Epw = incident_field(λ, ϑi, φi, Eϑ, Eφ, pos)
         @test all(isfinite, abs.(Erec))
         @test maximum(abs, Erec - Epw) < 1e-10
     end
@@ -454,9 +454,9 @@ end
     x = 3.0
     N = ceil(Int, x + 4cbrt(x) + 2)
     𝐓 = MieTransitionMatrix{ComplexF64, N}(x, 1.5 + 0.01im)
-    Eθ, Eφ = 0.5 + 0.3im, -0.2 + 0.4im
+    Eϑ, Eφ = 0.5 + 0.3im, -0.2 + 0.4im
     ϑi, φi = 0.6, 0.5
-    p, q = scattering_coefficients(𝐓, ϑi, φi, Eθ, Eφ)
+    p, q = scattering_coefficients(𝐓, ϑi, φi, Eϑ, Eφ)
 
     # The reconstructed far field converges to (e^{ikR}/R)·S·E₀ as O(1/R); checking
     # the ratio at two radii a decade apart confirms both the value and the rate,
@@ -464,8 +464,8 @@ end
     for (ϑs, φs) in ((0.4, 0.3), (1.5, 2.0), (2.6, -0.7))
         n̂s, θ̂s, φ̂s = bvecs(ϑs, φs)
         S = amplitude_matrix(𝐓, ϑi, φi, ϑs, φs; λ)
-        predθ(R) = cis(k * R) / R * (S[1, 1] * Eθ + S[1, 2] * Eφ)
-        predφ(R) = cis(k * R) / R * (S[2, 1] * Eθ + S[2, 2] * Eφ)
+        predθ(R) = cis(k * R) / R * (S[1, 1] * Eϑ + S[1, 2] * Eφ)
+        predφ(R) = cis(k * R) / R * (S[2, 1] * Eϑ + S[2, 2] * Eφ)
         e = Float64[]
         for R in (2.0e4, 2.0e5)
             E = scattered_field(p, q, λ, R .* n̂s)

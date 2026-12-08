@@ -52,9 +52,9 @@ function transition_matrix_iitm(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐ
         push!(Ts, 𝐓ₘ)
     end
 
-    # Precalculate d, 𝜋 and τ
+    # Precalculate d, πₘₙ and τ
     d = OffsetArray(zeros(T, Nϑ, nₘₐₓ + 1, nₘₐₓ + 1), 1:Nϑ, 0:nₘₐₓ, 0:nₘₐₓ)
-    𝜋 = similar(d)
+    πₘₙ = similar(d)
     τ = similar(d)
 
     Threads.@threads for (i, m) in collect(Iterators.product(1:Nϑ, 0:nₘₐₓ))
@@ -62,7 +62,7 @@ function transition_matrix_iitm(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐ
             deriv = view(τ, i, m:nₘₐₓ, m))
 
         for n in max(m, 1):nₘₐₓ
-            𝜋[i, n, m] = pi_func(T, m, n, ϑ[i]; d = d[i, n, m])
+            πₘₙ[i, n, m] = pi_func(T, m, n, ϑ[i]; d = d[i, n, m])
         end
     end
 
@@ -70,11 +70,7 @@ function transition_matrix_iitm(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐ
     a½ = [√(T(n * (n + 1))) for n in 1:nₘₐₓ]
     A = [√(T(2n + 1) / (2n * (n + 1))) for n in 1:nₘₐₓ]
 
-    𝐉 = zeros(CT, 3nₘₐₓ, 2nₘₐₓ)
-    𝐇 = zeros(CT, 3nₘₐₓ, 2nₘₐₓ)
-    𝐆 = zeros(CT, 3nₘₐₓ, 3nₘₐₓ)
-
-    nₑₓₜᵣₐ = TransitionMatrices.estimate_ricattibesselj_extra_terms(nₘₐₓ, k * rₘₐₓ)
+    nₑₓₜᵣₐ = estimate_riccatibesselj_extra_terms(nₘₐₓ, k * rₘₐₓ)
     ψ = zeros(T, nₘₐₓ)
     z = zeros(T, nₘₐₓ + nₑₓₜᵣₐ)
     ψ′ = similar(ψ)
@@ -85,18 +81,19 @@ function transition_matrix_iitm(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐ
     s_prev = ones(ST, nₘₐₓ)
     s_curr = similar(s_prev)
     s_ratio = similar(s_prev)
+    degrees_list = [collect(max(1, m):nₘₐₓ) for m in 0:nₘₐₓ]
 
     # Radial recursion
     for (r, wri) in zip(xr, wr)
         @debug "Calculating layer r = $r"
 
-        # Calculate Ricatti-Bessel functions and derivatives
+        # Calculate Riccati-Bessel functions and derivatives
         kr = k * r
-        nₑₓₜᵣₐ = estimate_ricattibesselj_extra_terms(nₘₐₓ, kr)
-        ricattibesselj!(ψ, ψ′, z, nₘₐₓ, nₑₓₜᵣₐ, kr)
-        ricattibessely!(χ, χ′, nₘₐₓ, kr)
+        nₑₓₜᵣₐ = estimate_riccatibesselj_extra_terms(nₘₐₓ, kr)
+        riccatibesselj!(ψ, ψ′, z, nₘₐₓ, nₑₓₜᵣₐ, kr)
+        riccatibessely!(χ, χ′, nₘₐₓ, kr)
 
-        # Since we use Ricatti-Bessel instead of spherical Bessel functions,
+        # Since we use Riccati-Bessel instead of spherical Bessel functions,
         # we need to divide the values by an extra `kr`
         𝐉ᵈ = [@SMatrix [ψ[n]/kr 0
                         0 ψ′[n]/kr
@@ -105,18 +102,12 @@ function transition_matrix_iitm(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐ
                         0 χ′[n]/kr
                         0 a½[n] * χ[n]/(kr)^2] for n in 1:nₘₐₓ]
         𝐇ᵈ = @. 𝐉ᵈ + 1im * 𝐘ᵈ
+        𝐆ᵈ = _iitm_G_blocks(𝐉ᵈ, 𝐇ᵈ, k)
 
-        # Make diagonally balanced block diagonal matrices (𝐆 is invariant under S)
         for n in 1:nₘₐₓ
             sn = _iitm_order_scale(T, 𝐉ᵈ[n], 𝐇ᵈ[n])
             s_curr[n] = sn
             s_ratio[n] = s_prev[n] / sn
-            𝐉[(3n - 2):(3n), (2n - 1):(2n)] .= 𝐉ᵈ[n] ./ sn
-            𝐇[(3n - 2):(3n), (2n - 1):(2n)] .= 𝐇ᵈ[n] .* sn
-
-            # 𝐆 is averaged from both sides
-            𝐆[(3n - 2):(3n), (3n - 2):(3n)] .= (𝐇ᵈ[n] * transpose(𝐉ᵈ[n]) .+
-                                                𝐉ᵈ[n] * transpose(𝐇ᵈ[n])) .* (im * k / 2)
         end
 
         # Calculate for each point whether it is within the scatterer
@@ -141,8 +132,8 @@ function transition_matrix_iitm(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐ
                 end
 
                 for i in 1:Nϑ
-                    pptt = 𝜋[i, n, m] * 𝜋[i, n′, m] + τ[i, n, m] * τ[i, n′, m]
-                    pttp = 𝜋[i, n, m] * τ[i, n′, m] + τ[i, n, m] * 𝜋[i, n′, m]
+                    pptt = πₘₙ[i, n, m] * πₘₙ[i, n′, m] + τ[i, n, m] * τ[i, n′, m]
+                    pttp = πₘₙ[i, n, m] * τ[i, n′, m] + τ[i, n, m] * πₘₙ[i, n′, m]
                     dd = d[i, n, m] * d[i, n′, m]
                     ΔU = @SMatrix [c*pptt -c̃*im*pttp 0
                                    c̃*im*pttp c*pptt 0
@@ -155,48 +146,17 @@ function transition_matrix_iitm(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐ
                     (3(n′ - nₘᵢₙ + 1) - 2):(3(n′ - nₘᵢₙ + 1))) .= U
             end
 
-            𝐉ᵥ = view(𝐉, (3nₘᵢₙ - 2):(3nₘₐₓ), (2nₘᵢₙ - 1):(2nₘₐₓ))
-            𝐇ᵥ = view(𝐇, (3nₘᵢₙ - 2):(3nₘₐₓ), (2nₘᵢₙ - 1):(2nₘₐₓ))
-            𝐆ᵥ = view(𝐆, (3nₘᵢₙ - 2):(3nₘₐₓ), (3nₘᵢₙ - 2):(3nₘₐₓ))
-            𝐐 = wri * _iitm_ldiv(𝐈 - wri * 𝐔 * 𝐆ᵥ, 𝐔)
-
-            𝐐ⱼⱼ = im * k * transpose(𝐉ᵥ) * 𝐐 * 𝐉ᵥ
-            𝐐ⱼₕ = im * k * transpose(𝐉ᵥ) * 𝐐 * 𝐇ᵥ
-            𝐐ₕⱼ = im * k * transpose(𝐇ᵥ) * 𝐐 * 𝐉ᵥ
-            𝐐ₕₕ = im * k * transpose(𝐇ᵥ) * 𝐐 * 𝐇ᵥ
-
-            _iitm_rescale_axisym!(Ts[m + 1], s_ratio, nₘᵢₙ)
-
-            # Johnson (1988), Eq. (97). Note: 𝐐ⱼₕ'==𝐐ₕⱼ only holds for spheres
-            # Bi et al. (2013), Eq. (38)
-            # Doicu & Wriedt (2018), Eq. (2.40)
-            # Hu (2018), Eq. (5.71)
-            # Sun et al. (2019), Eq. (4.2.36). Note: incorrect multiplication order
-            Ts[m + 1] = 𝐐ⱼⱼ +
-                        (𝐈 + 𝐐ⱼₕ) * _iitm_ldiv(𝐈 - Ts[m + 1] * 𝐐ₕₕ, Ts[m + 1]) *
-                        (𝐈 + 𝐐ₕⱼ)
+            Ts[m + 1] = _iitm_riccati_step(CT, Ts[m + 1], 𝐔, 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ,
+                s_curr, s_ratio, degrees_list[m + 1], wri, k)
         end
 
         copyto!(s_prev, s_curr)
     end
 
-    Threads.@threads for m in 0:nₘₐₓ
-        nₘᵢₙ = max(1, m)
-        _iitm_rescale_axisym!(Ts[m + 1], s_prev, nₘᵢₙ)
-        T′ = similar(Ts[m + 1])
-        nn = nₘₐₓ - nₘᵢₙ + 1
-
-        for n in 1:nn
-            for n′ in 1:nn
-                T′[n, n′] = Ts[m + 1][2n - 1, 2n′ - 1]
-                T′[n, nn + n′] = Ts[m + 1][2n - 1, 2n′]
-                T′[nn + n, n′] = Ts[m + 1][2n, 2n′ - 1]
-                T′[nn + n, nn + n′] = Ts[m + 1][2n, 2n′]
-            end
-        end
-
-        Ts[m + 1] = T′
+    for m in 0:nₘₐₓ
+        _iitm_rescale_axisym!(Ts[m + 1], s_prev, max(1, m))
     end
+    _iitm_repack_axisym!(Ts, nₘₐₓ)
 
     return AxisymmetricTransitionMatrix{CT, nₘₐₓ, typeof(Ts), T}(Ts)
 end

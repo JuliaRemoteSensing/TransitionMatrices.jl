@@ -1,3 +1,10 @@
+# ── Analytical forward-tangent linearization for fixed-geometry IITM ─────────
+#
+# Supports axisymmetric, N-fold, and arbitrary shapes with fixed geometry
+# (differentiating with respect to wavelength and real/imaginary refractive
+# index). Propagates tangents from the inscribed-sphere Mie seed through each
+# spherical-shell resolvent `𝐐` and invariant-imbedding Riccati update.
+
 const _IITM_FIXED_GEOMETRY_LINEARIZATION_VARIABLES = (:mᵣ, :mᵢ, :λ)
 
 function _iitm_variable_list_message(canonical)
@@ -61,7 +68,7 @@ end
 
 _iitm_nonzero_derivative_indices(∂x) = [j for j in eachindex(∂x) if !iszero(∂x[j])]
 
-function _iitm_ricatti_argument_derivatives!(∂f, ∂f′, f, f′, z, ∂z)
+function _iitm_riccati_argument_derivatives!(∂f, ∂f′, f, f′, z, ∂z)
     for n in eachindex(f, f′)
         ∂f[n] = f′[n] * ∂z
         ∂f′[n] = (n * (n + 1) / z^2 - 1) * f[n] * ∂z
@@ -71,7 +78,9 @@ end
 function _iitm_fill_radial_blocks!(𝐉, 𝐇, 𝐆, ∂𝐉s, ∂𝐇s, ∂𝐆s,
         ψ, ψ′, χ, χ′, ∂ψs, ∂ψ′s, ∂χs, ∂χ′s,
         kr, ∂kr, k, ∂k, a½, nₘₐₓ,
-        wavenumber_indices = eachindex(∂k))
+        wavenumber_indices = eachindex(∂k),
+        s_curr = nothing)
+    RT = typeof(kr)
     CT = eltype(𝐉)
     fill!(𝐉, zero(CT))
     fill!(𝐇, zero(CT))
@@ -94,9 +103,10 @@ function _iitm_fill_radial_blocks!(𝐉, 𝐇, 𝐆, ∂𝐉s, ∂𝐇s, ∂𝐆
                        0 χ′[n]/kr
                        0 a½[n] * χ[n]/kr^2]
         𝐇ᵈ = 𝐉ᵈ + 1im * 𝐘ᵈ
+        sn = isnothing(s_curr) ? one(RT) : (s_curr[n] = _iitm_order_scale(RT, 𝐉ᵈ, 𝐇ᵈ))
 
-        𝐉[(3n - 2):(3n), (2n - 1):(2n)] .= 𝐉ᵈ
-        𝐇[(3n - 2):(3n), (2n - 1):(2n)] .= 𝐇ᵈ
+        𝐉[(3n - 2):(3n), (2n - 1):(2n)] .= 𝐉ᵈ ./ sn
+        𝐇[(3n - 2):(3n), (2n - 1):(2n)] .= 𝐇ᵈ .* sn
 
         𝐆ᵈ_base = 𝐇ᵈ * transpose(𝐉ᵈ) + 𝐉ᵈ * transpose(𝐇ᵈ)
         𝐆[(3n - 2):(3n), (3n - 2):(3n)] .= 𝐆ᵈ_base .* (im * k / 2)
@@ -120,8 +130,8 @@ function _iitm_fill_radial_blocks!(𝐉, 𝐇, 𝐆, ∂𝐉s, ∂𝐇s, ∂𝐆
             ∂𝐆ᵈ = ∂𝐆ᵈ_base .* (im * k / 2) .+
                   𝐆ᵈ_base .* (im * ∂k[j] / 2)
 
-            ∂𝐉s[j][(3n - 2):(3n), (2n - 1):(2n)] .= ∂𝐉ᵈ
-            ∂𝐇s[j][(3n - 2):(3n), (2n - 1):(2n)] .= ∂𝐇ᵈ
+            ∂𝐉s[j][(3n - 2):(3n), (2n - 1):(2n)] .= ∂𝐉ᵈ ./ sn
+            ∂𝐇s[j][(3n - 2):(3n), (2n - 1):(2n)] .= ∂𝐇ᵈ .* sn
             ∂𝐆s[j][(3n - 2):(3n), (3n - 2):(3n)] .= ∂𝐆ᵈ
         end
     end
@@ -129,7 +139,7 @@ function _iitm_fill_radial_blocks!(𝐉, 𝐇, 𝐆, ∂𝐉s, ∂𝐇s, ∂𝐆
     return nothing
 end
 
-function _iitm_axisymmetric_shell_u!(𝐔, ∂𝐔s, s, r, x, w, ε, within, d, 𝜋,
+function _iitm_axisymmetric_shell_u!(𝐔, ∂𝐔s, s, r, x, w, ε, within, d, πₘₙ,
         τ, a½, A, k, ∂k, m, ∂m, nₘₐₓ, m_order,
         ∂Us = nothing,
         material_indices = _iitm_nonzero_derivative_indices(∂m))
@@ -158,10 +168,10 @@ function _iitm_axisymmetric_shell_u!(𝐔, ∂𝐔s, s, r, x, w, ε, within, d, 
         end
 
         for i in eachindex(x)
-            pptt = 𝜋[i, n, m_order] * 𝜋[i, n′, m_order] +
+            pptt = πₘₙ[i, n, m_order] * πₘₙ[i, n′, m_order] +
                    τ[i, n, m_order] * τ[i, n′, m_order]
-            pttp = 𝜋[i, n, m_order] * τ[i, n′, m_order] +
-                   τ[i, n, m_order] * 𝜋[i, n′, m_order]
+            pttp = πₘₙ[i, n, m_order] * τ[i, n′, m_order] +
+                   τ[i, n, m_order] * πₘₙ[i, n′, m_order]
             dd = d[i, n, m_order] * d[i, n′, m_order]
             ΔU = @SMatrix [c*pptt -c̃*im*pttp 0
                            c̃*im*pttp c*pptt 0
@@ -199,7 +209,7 @@ function _iitm_axisymmetric_shell_u!(𝐔, ∂𝐔s, s, r, x, w, ε, within, d, 
     return 𝐔, ∂𝐔s
 end
 
-function _iitm_axisymmetric_shell_u(s, r, x, w, ε, within, d, 𝜋, τ, a½, A,
+function _iitm_axisymmetric_shell_u(s, r, x, w, ε, within, d, πₘₙ, τ, a½, A,
         k, ∂k, m, ∂m, nₘₐₓ, m_order)
     nₘᵢₙ = max(1, m_order)
     nn = nₘₐₓ - nₘᵢₙ + 1
@@ -207,7 +217,7 @@ function _iitm_axisymmetric_shell_u(s, r, x, w, ε, within, d, 𝜋, τ, a½, A,
     𝐔 = zeros(CT, 3nn, 3nn)
     ∂𝐔s = [zeros(CT, 3nn, 3nn) for _ in eachindex(∂m)]
     return _iitm_axisymmetric_shell_u!(𝐔, ∂𝐔s, s, r, x, w, ε, within, d,
-        𝜋, τ, a½, A, k, ∂k, m, ∂m, nₘₐₓ,
+        πₘₙ, τ, a½, A, k, ∂k, m, ∂m, nₘₐₓ,
         m_order)
 end
 
@@ -379,7 +389,7 @@ function _iitm_axisymmetric_fixed_geometry_linearization(input, variables)
 
     d = OffsetArray(zeros(RT, Nϑ, nₘₐₓ + 1, nₘₐₓ + 1), 1:Nϑ, 0:nₘₐₓ,
         0:nₘₐₓ)
-    𝜋 = similar(d)
+    πₘₙ = similar(d)
     τ = similar(d)
 
     Threads.@threads for (i, m_order) in collect(Iterators.product(1:Nϑ, 0:nₘₐₓ))
@@ -388,7 +398,7 @@ function _iitm_axisymmetric_fixed_geometry_linearization(input, variables)
             deriv = view(τ, i, m_order:nₘₐₓ, m_order))
 
         for n in max(m_order, 1):nₘₐₓ
-            𝜋[i, n, m_order] = pi_func(RT, m_order, n, ϑᵥ[i];
+            πₘₙ[i, n, m_order] = pi_func(RT, m_order, n, ϑᵥ[i];
                 d = d[i, n, m_order])
         end
     end
@@ -404,7 +414,7 @@ function _iitm_axisymmetric_fixed_geometry_linearization(input, variables)
     ∂𝐇s = [similar(𝐇) for _ in 1:p]
     ∂𝐆s = [similar(𝐆) for _ in 1:p]
 
-    nₑₓₜᵣₐ = estimate_ricattibesselj_extra_terms(nₘₐₓ, k * rₘₐₓ)
+    nₑₓₜᵣₐ = estimate_riccatibesselj_extra_terms(nₘₐₓ, k * rₘₐₓ)
     ψ = zeros(RT, nₘₐₓ)
     z = zeros(RT, nₘₐₓ + nₑₓₜᵣₐ)
     ψ′ = similar(ψ)
@@ -428,24 +438,32 @@ function _iitm_axisymmetric_fixed_geometry_linearization(input, variables)
     within = Vector{Bool}(undef, length(xᵥ))
     ε = Vector{CT}(undef, length(xᵥ))
     m² = m^2
+    ST = _iitm_scale_type(RT)
+    s_prev = ones(ST, nₘₐₓ)
+    s_curr = similar(s_prev)
+    s_ratio = similar(s_prev)
 
     for (r, wri) in zip(xr, wr)
         kr = k * r
-        nₑₓₜᵣₐ = estimate_ricattibesselj_extra_terms(nₘₐₓ, kr)
-        ricattibesselj!(ψ, ψ′, z, nₘₐₓ, nₑₓₜᵣₐ, kr)
-        ricattibessely!(χ, χ′, nₘₐₓ, kr)
+        nₑₓₜᵣₐ = estimate_riccatibesselj_extra_terms(nₘₐₓ, kr)
+        length(z) < nₘₐₓ + nₑₓₜᵣₐ && resize!(z, nₘₐₓ + nₑₓₜᵣₐ)
+        riccatibesselj!(ψ, ψ′, z, nₘₐₓ, nₑₓₜᵣₐ, kr)
+        riccatibessely!(χ, χ′, nₘₐₓ, kr)
 
         for j in wavenumber_indices
             ∂kr[j] = ∂k[j] * r
-            _iitm_ricatti_argument_derivatives!(∂ψs[j], ∂ψ′s[j], ψ, ψ′, kr,
+            _iitm_riccati_argument_derivatives!(∂ψs[j], ∂ψ′s[j], ψ, ψ′, kr,
                 ∂kr[j])
-            _iitm_ricatti_argument_derivatives!(∂χs[j], ∂χ′s[j], χ, χ′, kr,
+            _iitm_riccati_argument_derivatives!(∂χs[j], ∂χ′s[j], χ, χ′, kr,
                 ∂kr[j])
         end
 
         _iitm_fill_radial_blocks!(𝐉, 𝐇, 𝐆, ∂𝐉s, ∂𝐇s, ∂𝐆s, ψ, ψ′, χ, χ′,
             ∂ψs, ∂ψ′s, ∂χs, ∂χ′s, kr, ∂kr, k, ∂k,
-            a½, nₘₐₓ, wavenumber_indices)
+            a½, nₘₐₓ, wavenumber_indices, s_curr)
+        for n in 1:nₘₐₓ
+            s_ratio[n] = s_prev[n] / s_curr[n]
+        end
 
         for i in eachindex(xᵥ)
             inside = (r * sinϑᵥ[i], 0, r * xᵥ[i]) ∈ s
@@ -458,7 +476,7 @@ function _iitm_axisymmetric_fixed_geometry_linearization(input, variables)
             𝐔 = 𝐔_by_m[m_order + 1]
             ∂𝐔s = ∂𝐔s_by_m[m_order + 1]
             _iitm_axisymmetric_shell_u!(𝐔, ∂𝐔s, s, r, xᵥ, wᵥ, ε, within, d,
-                𝜋, τ, a½, A, k, ∂k, m, ∂m, nₘₐₓ,
+                πₘₙ, τ, a½, A, k, ∂k, m, ∂m, nₘₐₓ,
                 m_order, ∂Us_by_m[m_order + 1],
                 material_indices)
             𝐉ᵥ = view(𝐉, (3nₘᵢₙ - 2):(3nₘₐₓ), (2nₘᵢₙ - 1):(2nₘₐₓ))
@@ -471,12 +489,14 @@ function _iitm_axisymmetric_fixed_geometry_linearization(input, variables)
             𝐐ⱼⱼ, 𝐐ⱼₕ, 𝐐ₕⱼ, 𝐐ₕₕ, 𝐉ᵀ𝐐, 𝐇ᵀ𝐐 = _iitm_project_q_block_values(k, 𝐉ᵥ, 𝐇ᵥ, 𝐐)
 
             𝐓_old = Ts[m_order + 1]
+            _iitm_rescale_axisym!(𝐓_old, s_ratio, nₘᵢₙ)
             𝐓_next, 𝐀, 𝐂, 𝐁_factor,
             𝐗 = _iitm_transition_solve_cache(𝐓_old, 𝐐ⱼⱼ, 𝐐ⱼₕ, 𝐐ₕⱼ,
                 𝐐ₕₕ)
             Ts[m_order + 1] = 𝐓_next
 
             for j in 1:p
+                _iitm_rescale_axisym!(∂Ts_by_var[j][m_order + 1], s_ratio, nₘᵢₙ)
                 if iszero(∂k[j])
                     ∂𝐑 = -wri * (∂𝐔s[j] * 𝐆ᵥ)
                     ∂𝐐 = 𝐑_factor \ (wri * ∂𝐔s[j] - ∂𝐑 * 𝐐)
@@ -513,6 +533,15 @@ function _iitm_axisymmetric_fixed_geometry_linearization(input, variables)
                 ∂Ts_by_var[j][m_order + 1] = ∂𝐓_next
             end
         end
+        copyto!(s_prev, s_curr)
+    end
+
+    for m_order in 0:nₘₐₓ
+        nₘᵢₙ = max(1, m_order)
+        _iitm_rescale_axisym!(Ts[m_order + 1], s_prev, nₘᵢₙ)
+        for j in 1:p
+            _iitm_rescale_axisym!(∂Ts_by_var[j][m_order + 1], s_prev, nₘᵢₙ)
+        end
     end
 
     value_blocks = _iitm_repack_axisymmetric_blocks(Ts, nₘₐₓ)
@@ -544,7 +573,9 @@ function _iitm_fill_ordered_radial_blocks!(𝐉, 𝐇, 𝐆, ∂𝐉s, ∂𝐇s,
         ψ, ψ′, χ, χ′, ∂ψs, ∂ψ′s,
         ∂χs, ∂χ′s, kr, ∂kr, k, ∂k,
         a½, order_degree,
-        wavenumber_indices = eachindex(∂k))
+        wavenumber_indices = eachindex(∂k),
+        s_curr = nothing)
+    RT = typeof(kr)
     CT = eltype(𝐉)
     fill!(𝐉, zero(CT))
     fill!(𝐇, zero(CT))
@@ -567,10 +598,11 @@ function _iitm_fill_ordered_radial_blocks!(𝐉, 𝐇, 𝐆, ∂𝐉s, ∂𝐇s,
                        0 χ′[n]/kr
                        0 a½[n] * χ[n]/kr^2]
         𝐇ᵈ = 𝐉ᵈ + 1im * 𝐘ᵈ
+        sn = isnothing(s_curr) ? one(RT) : (s_curr[n] = _iitm_order_scale(RT, 𝐉ᵈ, 𝐇ᵈ))
         𝐆ᵈ_base = 𝐇ᵈ * transpose(𝐉ᵈ) + 𝐉ᵈ * transpose(𝐇ᵈ)
 
-        𝐉[(3i - 2):(3i), (2i - 1):(2i)] .= 𝐉ᵈ
-        𝐇[(3i - 2):(3i), (2i - 1):(2i)] .= 𝐇ᵈ
+        𝐉[(3i - 2):(3i), (2i - 1):(2i)] .= 𝐉ᵈ ./ sn
+        𝐇[(3i - 2):(3i), (2i - 1):(2i)] .= 𝐇ᵈ .* sn
         𝐆[(3i - 2):(3i), (3i - 2):(3i)] .= 𝐆ᵈ_base .* (im * k / 2)
 
         for j in wavenumber_indices
@@ -587,8 +619,8 @@ function _iitm_fill_ordered_radial_blocks!(𝐉, 𝐇, 𝐆, ∂𝐉s, ∂𝐇s,
             ∂𝐆ᵈ = ∂𝐆ᵈ_base .* (im * k / 2) .+
                   𝐆ᵈ_base .* (im * ∂k[j] / 2)
 
-            ∂𝐉s[j][(3i - 2):(3i), (2i - 1):(2i)] .= ∂𝐉ᵈ
-            ∂𝐇s[j][(3i - 2):(3i), (2i - 1):(2i)] .= ∂𝐇ᵈ
+            ∂𝐉s[j][(3i - 2):(3i), (2i - 1):(2i)] .= ∂𝐉ᵈ ./ sn
+            ∂𝐇s[j][(3i - 2):(3i), (2i - 1):(2i)] .= ∂𝐇ᵈ .* sn
             ∂𝐆s[j][(3i - 2):(3i), (3i - 2):(3i)] .= ∂𝐆ᵈ
         end
     end
@@ -668,7 +700,7 @@ function _iitm_ordered_shell_data(s, r, x, ϑ, xφ, m, ∂m, nₘₐₓ, wφ,
     return ε, ∂εs, fourier_coeffs, material_indices
 end
 
-function _iitm_ordered_shell_u!(𝐔, ∂𝐔s, s, r, x, w, ϑ, xφ, wφ, d, 𝜋, τ,
+function _iitm_ordered_shell_u!(𝐔, ∂𝐔s, s, r, x, w, ϑ, xφ, wφ, d, πₘₙ, τ,
         a½, A, k, ∂k, m, ∂m, nₘₐₓ, order_degree,
         scale_factor, fourier_workspace,
         fourier_modes, shell_data = nothing,
@@ -706,10 +738,10 @@ function _iitm_ordered_shell_u!(𝐔, ∂𝐔s, s, r, x, w, ϑ, xφ, wφ, d, �
             freq = m′ - m_order
 
             for i in eachindex(x)
-                pptt = 𝜋[i, n, m_order] * 𝜋[i, n′, m′] +
+                pptt = πₘₙ[i, n, m_order] * πₘₙ[i, n′, m′] +
                        τ[i, n, m_order] * τ[i, n′, m′]
-                pttp = 𝜋[i, n, m_order] * τ[i, n′, m′] +
-                       τ[i, n, m_order] * 𝜋[i, n′, m′]
+                pttp = πₘₙ[i, n, m_order] * τ[i, n′, m′] +
+                       τ[i, n, m_order] * πₘₙ[i, n′, m′]
                 dd = d[i, n, m_order] * d[i, n′, m′]
 
                 if isnothing(fourier_coeffs)
@@ -769,7 +801,7 @@ function _iitm_ordered_shell_u!(𝐔, ∂𝐔s, s, r, x, w, ϑ, xφ, wφ, d, �
     return 𝐔, ∂𝐔s
 end
 
-function _iitm_ordered_shell_u(s, r, x, w, ϑ, xφ, wφ, d, 𝜋, τ, a½, A,
+function _iitm_ordered_shell_u(s, r, x, w, ϑ, xφ, wφ, d, πₘₙ, τ, a½, A,
         k, ∂k, m, ∂m, nₘₐₓ, order_degree,
         scale_factor, fourier_workspace,
         fourier_modes)
@@ -777,7 +809,7 @@ function _iitm_ordered_shell_u(s, r, x, w, ϑ, xφ, wφ, d, 𝜋, τ, a½, A,
     L = length(order_degree)
     𝐔 = zeros(CT, 3L, 3L)
     ∂𝐔s = [zeros(CT, 3L, 3L) for _ in eachindex(∂m)]
-    return _iitm_ordered_shell_u!(𝐔, ∂𝐔s, s, r, x, w, ϑ, xφ, wφ, d, 𝜋, τ,
+    return _iitm_ordered_shell_u!(𝐔, ∂𝐔s, s, r, x, w, ϑ, xφ, wφ, d, πₘₙ, τ,
         a½, A, k, ∂k, m, ∂m, nₘₐₓ, order_degree,
         scale_factor, fourier_workspace,
         fourier_modes)
@@ -884,7 +916,7 @@ function _iitm_arbitrary_fixed_geometry_linearization(input, variables)
 
     d = OffsetArray(zeros(RT, Nϑ, nₘₐₓ + 1, 2nₘₐₓ + 1), 1:Nϑ, 0:nₘₐₓ,
         (-nₘₐₓ):nₘₐₓ)
-    𝜋 = similar(d)
+    πₘₙ = similar(d)
     τ = similar(d)
     Threads.@threads for (i, m_order) in collect(Iterators.product(1:Nϑ,
         (-nₘₐₓ):nₘₐₓ))
@@ -892,7 +924,7 @@ function _iitm_arbitrary_fixed_geometry_linearization(input, variables)
             m_order, nₘₐₓ, ϑᵥ[i];
             deriv = view(τ, i, abs(m_order):nₘₐₓ, m_order))
         for n in max(abs(m_order), 1):nₘₐₓ
-            𝜋[i, n, m_order] = pi_func(RT, m_order, n, ϑᵥ[i];
+            πₘₙ[i, n, m_order] = pi_func(RT, m_order, n, ϑᵥ[i];
                 d = d[i, n, m_order])
         end
     end
@@ -908,7 +940,7 @@ function _iitm_arbitrary_fixed_geometry_linearization(input, variables)
     ∂𝐆s = [similar(𝐆) for _ in 1:pvars]
     ∂𝐔s = [similar(𝐔) for _ in 1:pvars]
     ψ = zeros(RT, nₘₐₓ)
-    z = zeros(RT, nₘₐₓ + estimate_ricattibesselj_extra_terms(nₘₐₓ, k * rₘₐₓ))
+    z = zeros(RT, nₘₐₓ + estimate_riccatibesselj_extra_terms(nₘₐₓ, k * rₘₐₓ))
     ψ′ = similar(ψ)
     χ = similar(ψ)
     χ′ = similar(ψ)
@@ -919,33 +951,50 @@ function _iitm_arbitrary_fixed_geometry_linearization(input, variables)
     ∂kr = similar(∂k)
     𝐓_old = similar(𝐓)
     ∂Us = [zero(SMatrix{3, 3, CT}) for _ in 1:pvars]
+    degrees = [n for (_, (n, _)) in order_degree]
+    ST = _iitm_scale_type(RT)
+    s_prev = ones(ST, nₘₐₓ)
+    s_curr = similar(s_prev)
+    s_ratio = similar(s_prev)
 
     for (r, wri) in zip(xr, wr)
         kr = k * r
-        nₑₓₜᵣₐ = estimate_ricattibesselj_extra_terms(nₘₐₓ, kr)
+        nₑₓₜᵣₐ = estimate_riccatibesselj_extra_terms(nₘₐₓ, kr)
         length(z) < nₘₐₓ + nₑₓₜᵣₐ && resize!(z, nₘₐₓ + nₑₓₜᵣₐ)
-        ricattibesselj!(ψ, ψ′, z, nₘₐₓ, nₑₓₜᵣₐ, kr)
-        ricattibessely!(χ, χ′, nₘₐₓ, kr)
+        riccatibesselj!(ψ, ψ′, z, nₘₐₓ, nₑₓₜᵣₐ, kr)
+        riccatibessely!(χ, χ′, nₘₐₓ, kr)
         for j in wavenumber_indices
             ∂kr[j] = ∂k[j] * r
-            _iitm_ricatti_argument_derivatives!(∂ψs[j], ∂ψ′s[j], ψ, ψ′, kr,
+            _iitm_riccati_argument_derivatives!(∂ψs[j], ∂ψ′s[j], ψ, ψ′, kr,
                 ∂kr[j])
-            _iitm_ricatti_argument_derivatives!(∂χs[j], ∂χ′s[j], χ, χ′, kr,
+            _iitm_riccati_argument_derivatives!(∂χs[j], ∂χ′s[j], χ, χ′, kr,
                 ∂kr[j])
         end
         _iitm_fill_ordered_radial_blocks!(𝐉, 𝐇, 𝐆, ∂𝐉s, ∂𝐇s, ∂𝐆s, ψ, ψ′,
             χ, χ′, ∂ψs, ∂ψ′s, ∂χs, ∂χ′s, kr,
             ∂kr, k, ∂k, a½, order_degree,
-            wavenumber_indices)
+            wavenumber_indices, s_curr)
+        for n in 1:nₘₐₓ
+            s_ratio[n] = s_prev[n] / s_curr[n]
+        end
+        _iitm_rescale_block!(𝐓, s_ratio, degrees)
+        for ∂𝐓 in ∂𝐓s
+            _iitm_rescale_block!(∂𝐓, s_ratio, degrees)
+        end
         shell_data = _iitm_ordered_shell_data(s, r, xᵥ, ϑᵥ, xφ, m, ∂m,
             nₘₐₓ, wφ, fourier_workspace,
             fourier_modes, material_indices)
-        _iitm_ordered_shell_u!(𝐔, ∂𝐔s, s, r, xᵥ, wᵥ, ϑᵥ, xφ, wφ, d, 𝜋,
+        _iitm_ordered_shell_u!(𝐔, ∂𝐔s, s, r, xᵥ, wᵥ, ϑᵥ, xφ, wφ, d, πₘₙ,
             τ, a½, A, k, ∂k, m, ∂m, nₘₐₓ, order_degree,
             inv(2 * RT(π)), fourier_workspace,
             fourier_modes, shell_data, ∂Us)
         _iitm_update_general_block!(𝐓, ∂𝐓s, 𝐉, 𝐇, 𝐆, 𝐔, ∂𝐉s, ∂𝐇s, ∂𝐆s,
             ∂𝐔s, wri, k, ∂k, 𝐓_old)
+        copyto!(s_prev, s_curr)
+    end
+    _iitm_rescale_block!(𝐓, s_prev, degrees)
+    for ∂𝐓 in ∂𝐓s
+        _iitm_rescale_block!(∂𝐓, s_prev, degrees)
     end
 
     value_container = _iitm_repack_transition_matrix(𝐓, order_degree, nₘₐₓ)
@@ -1029,7 +1078,7 @@ function _iitm_nfold_fixed_geometry_linearization(input, variables)
 
     d = OffsetArray(zeros(RT, Nϑ, nₘₐₓ + 1, 2nₘₐₓ + 1), 1:Nϑ, 0:nₘₐₓ,
         (-nₘₐₓ):nₘₐₓ)
-    𝜋 = similar(d)
+    πₘₙ = similar(d)
     τ = similar(d)
     Threads.@threads for (i, m_order) in collect(Iterators.product(1:Nϑ,
         (-nₘₐₓ):nₘₐₓ))
@@ -1037,7 +1086,7 @@ function _iitm_nfold_fixed_geometry_linearization(input, variables)
             m_order, nₘₐₓ, ϑᵥ[i];
             deriv = view(τ, i, abs(m_order):nₘₐₓ, m_order))
         for n in max(abs(m_order), 1):nₘₐₓ
-            𝜋[i, n, m_order] = pi_func(RT, m_order, n, ϑᵥ[i];
+            πₘₙ[i, n, m_order] = pi_func(RT, m_order, n, ϑᵥ[i];
                 d = d[i, n, m_order])
         end
     end
@@ -1045,7 +1094,7 @@ function _iitm_nfold_fixed_geometry_linearization(input, variables)
     a½ = [√(RT(n * (n + 1))) for n in 1:nₘₐₓ]
     A = [√(RT(2n + 1) / (2n * (n + 1))) for n in 1:nₘₐₓ]
     ψ = zeros(RT, nₘₐₓ)
-    z = zeros(RT, nₘₐₓ + estimate_ricattibesselj_extra_terms(nₘₐₓ, k * rₘₐₓ))
+    z = zeros(RT, nₘₐₓ + estimate_riccatibesselj_extra_terms(nₘₐₓ, k * rₘₐₓ))
     ψ′ = similar(ψ)
     χ = similar(ψ)
     χ′ = similar(ψ)
@@ -1069,23 +1118,29 @@ function _iitm_nfold_fixed_geometry_linearization(input, variables)
     ∂Us_groups = [[zero(SMatrix{3, 3, CT}) for _ in 1:pvars]
                   for _ in eachindex(order_groups)]
     ∂kr = similar(∂k)
+    group_degrees = [[n for (_, (n, _)) in group] for group in order_groups]
+    ST = _iitm_scale_type(RT)
+    s_prev = ones(ST, nₘₐₓ)
+    s_curr = similar(s_prev)
+    s_ratio = similar(s_prev)
 
     for (r, wri) in zip(xr, wr)
         kr = k * r
-        nₑₓₜᵣₐ = estimate_ricattibesselj_extra_terms(nₘₐₓ, kr)
+        nₑₓₜᵣₐ = estimate_riccatibesselj_extra_terms(nₘₐₓ, kr)
         length(z) < nₘₐₓ + nₑₓₜᵣₐ && resize!(z, nₘₐₓ + nₑₓₜᵣₐ)
-        ricattibesselj!(ψ, ψ′, z, nₘₐₓ, nₑₓₜᵣₐ, kr)
-        ricattibessely!(χ, χ′, nₘₐₓ, kr)
+        riccatibesselj!(ψ, ψ′, z, nₘₐₓ, nₑₓₜᵣₐ, kr)
+        riccatibessely!(χ, χ′, nₘₐₓ, kr)
         for j in wavenumber_indices
             ∂kr[j] = ∂k[j] * r
-            _iitm_ricatti_argument_derivatives!(∂ψs[j], ∂ψ′s[j], ψ, ψ′, kr,
+            _iitm_riccati_argument_derivatives!(∂ψs[j], ∂ψ′s[j], ψ, ψ′, kr,
                 ∂kr[j])
-            _iitm_ricatti_argument_derivatives!(∂χs[j], ∂χ′s[j], χ, χ′, kr,
+            _iitm_riccati_argument_derivatives!(∂χs[j], ∂χ′s[j], χ, χ′, kr,
                 ∂kr[j])
         end
         shell_data = _iitm_ordered_shell_data(s, r, xᵥ, ϑᵥ, xφ, m, ∂m,
             nₘₐₓ, wφ, fourier_workspace,
             fourier_modes, material_indices)
+        fill!(s_curr, one(ST))
 
         for (g, group) in enumerate(order_groups)
             𝐉 = 𝐉_groups[g]
@@ -1099,14 +1154,29 @@ function _iitm_nfold_fixed_geometry_linearization(input, variables)
             _iitm_fill_ordered_radial_blocks!(𝐉, 𝐇, 𝐆, ∂𝐉s, ∂𝐇s, ∂𝐆s,
                 ψ, ψ′, χ, χ′, ∂ψs, ∂ψ′s,
                 ∂χs, ∂χ′s, kr, ∂kr, k, ∂k,
-                a½, group, wavenumber_indices)
+                a½, group, wavenumber_indices, s_curr)
+            for n in 1:nₘₐₓ
+                s_ratio[n] = s_prev[n] / s_curr[n]
+            end
+            _iitm_rescale_block!(𝐓s[g], s_ratio, group_degrees[g])
+            for ∂𝐓 in ∂𝐓s_by_group[g]
+                _iitm_rescale_block!(∂𝐓, s_ratio, group_degrees[g])
+            end
             _iitm_ordered_shell_u!(𝐔, ∂𝐔s, s, r, xᵥ, wᵥ, ϑᵥ, xφ, wφ, d,
-                𝜋, τ, a½, A, k, ∂k, m, ∂m, nₘₐₓ, group,
+                πₘₙ, τ, a½, A, k, ∂k, m, ∂m, nₘₐₓ, group,
                 RT(N) / (2 * RT(π)), fourier_workspace,
                 fourier_modes, shell_data, ∂Us_groups[g])
             _iitm_update_general_block!(𝐓s[g], ∂𝐓s_by_group[g],
                 𝐉, 𝐇, 𝐆, 𝐔, ∂𝐉s, ∂𝐇s, ∂𝐆s, ∂𝐔s,
                 wri, k, ∂k, 𝐓_old_groups[g])
+        end
+        copyto!(s_prev, s_curr)
+    end
+
+    for g in eachindex(order_groups)
+        _iitm_rescale_block!(𝐓s[g], s_prev, group_degrees[g])
+        for ∂𝐓 in ∂𝐓s_by_group[g]
+            _iitm_rescale_block!(∂𝐓, s_prev, group_degrees[g])
         end
     end
 

@@ -1,3 +1,9 @@
+# ── Analytical forward-tangent linearization for axisymmetric EBCM ───────────
+#
+# Propagates parameter tangents through the Gauss–Legendre surface quadrature,
+# Riccati–Bessel and Wigner-d tables, and `𝐏`/`𝐔` surface integrals, then
+# applies ∂𝐓 = -(∂𝐏 + 𝐓 · ∂𝐔) · 𝐔⁻¹ without finite-differencing the solver.
+
 const _EBCM_SPHEROID_LINEARIZATION_VARIABLES = (:a, :c, :mᵣ, :mᵢ, :λ)
 const _EBCM_CHEBYSHEV_LINEARIZATION_VARIABLES = (:r₀, :ε, :mᵣ, :mᵢ, :λ)
 const _EBCM_CYLINDER_LINEARIZATION_VARIABLES = (:r, :h, :mᵣ, :mᵢ, :λ)
@@ -282,7 +288,7 @@ function _ebcm_parameter_derivatives(input, variable::Symbol)
     return k, ∂k, ∂m
 end
 
-function _ebcm_ricatti_argument_derivatives!(∂f, ∂f′, f, f′, z, ∂z)
+function _ebcm_riccati_argument_derivatives!(∂f, ∂f′, f, f′, z, ∂z)
     for n in eachindex(f, f′)
         ∂f[n] = f′[n] * ∂z
         ∂f′[n] = (n * (n + 1) / z^2 - 1) * f[n] * ∂z
@@ -292,13 +298,13 @@ end
 function _ebcm_wigner_tables(::Type{T}, m::Integer, nₘₐₓ::Integer, Ng::Integer,
         ϑ, nₘᵢₙ::Integer, ∂ϑ = nothing) where {T}
     d = OffsetArray(zeros(T, Ng, nₘₐₓ - m + 1), 1:Ng, m:nₘₐₓ)
-    𝜋 = similar(d)
+    πₘₙ = similar(d)
     τ = similar(d)
     ∂d = similar(d)
-    ∂𝜋 = similar(d)
+    ∂πₘₙ = similar(d)
     ∂τ = similar(d)
     fill!(∂d, zero(T))
-    fill!(∂𝜋, zero(T))
+    fill!(∂πₘₙ, zero(T))
     fill!(∂τ, zero(T))
 
     for i in eachindex(ϑ)
@@ -309,21 +315,21 @@ function _ebcm_wigner_tables(::Type{T}, m::Integer, nₘₐₓ::Integer, Ng::Int
         cosϑ = cos(ϑ[i])
         ∂ϑᵢ = isnothing(∂ϑ) ? zero(T) : ∂ϑ[i]
         for n in nₘᵢₙ:nₘₐₓ
-            𝜋[i, n] = pi_func(T, m, n, ϑ[i]; d = d[i, n])
+            πₘₙ[i, n] = pi_func(T, m, n, ϑ[i]; d = d[i, n])
             ∂d[i, n] = τ[i, n] * ∂ϑᵢ
             d² = -cosϑ / sinϑ * τ[i, n] -
                  (n * (n + 1) - m^2 / sinϑ^2) * d[i, n]
             ∂τ[i, n] = d² * ∂ϑᵢ
-            ∂𝜋[i, n] = m * (∂d[i, n] / sinϑ -
+            ∂πₘₙ[i, n] = m * (∂d[i, n] / sinϑ -
                             d[i, n] * cosϑ * ∂ϑᵢ / sinϑ^2)
         end
     end
 
-    return d, 𝜋, τ, ∂d, ∂𝜋, ∂τ
+    return d, πₘₙ, τ, ∂d, ∂πₘₙ, ∂τ
 end
 
 function _ebcm_directional_data(input, cache, variable::Symbol)
-    x, w, r, r′, ϑ, a, A, ψ, ψ′, χ, χ′, ψₛ, ψₛ′, _, _ = cache
+    x, w, r, r′, ϑ, a, A, ψ, ψ′, χ, χ′, ψₛ, ψₛ′, _ = cache
     s = input.shape
     nₘₐₓ = input.nₘₐₓ
     ng = size(ψ, 1)
@@ -344,15 +350,15 @@ function _ebcm_directional_data(input, cache, variable::Symbol)
         ksr = s.m * k * r[i]
         ∂ksr = ∂m * k * r[i] + s.m * ∂k * r[i] + s.m * k * ∂r[i]
 
-        _ebcm_ricatti_argument_derivatives!(view(∂ψ, i, :),
+        _ebcm_riccati_argument_derivatives!(view(∂ψ, i, :),
             view(∂ψ′, i, :),
             view(ψ, i, :),
             view(ψ′, i, :), kr, ∂kr)
-        _ebcm_ricatti_argument_derivatives!(view(∂χ, i, :),
+        _ebcm_riccati_argument_derivatives!(view(∂χ, i, :),
             view(∂χ′, i, :),
             view(χ, i, :),
             view(χ′, i, :), kr, ∂kr)
-        _ebcm_ricatti_argument_derivatives!(view(∂ψₛ, i, :),
+        _ebcm_riccati_argument_derivatives!(view(∂ψₛ, i, :),
             view(∂ψₛ′, i, :),
             view(ψₛ, i, :),
             view(ψₛ′, i, :), ksr, ∂ksr)
@@ -370,7 +376,7 @@ function _ebcm_matrices_m₀_derivative(input, data)
     ng = size(data.ψ, 1)
     T = eltype(data.r)
     CT = eltype(data.ψₛ)
-    d, 𝜋, τ, ∂d, ∂𝜋, ∂τ = _ebcm_wigner_tables(T, 0, nₘₐₓ, Ng, data.ϑ, 0,
+    d, πₘₙ, τ, ∂d, ∂πₘₙ, ∂τ = _ebcm_wigner_tables(T, 0, nₘₐₓ, Ng, data.ϑ, 0,
         data.∂ϑ)
 
     ∂𝐏 = zeros(CT, 2nₘₐₓ, 2nₘₐₓ)
@@ -458,7 +464,7 @@ function _ebcm_matrices_m₀_derivative(input, data)
                 r = _ebcm_linearized(data.r[i], data.∂r[i])
                 r′ = _ebcm_linearized(data.r′[i], data.∂r′[i])
                 dn = _ebcm_linearized_entry(d, ∂d, i, n)
-                𝜋n = _ebcm_linearized_entry(𝜋, ∂𝜋, i, n)
+                πₘₙn = _ebcm_linearized_entry(πₘₙ, ∂πₘₙ, i, n)
                 τn = _ebcm_linearized_entry(τ, ∂τ, i, n)
                 ψn = _ebcm_linearized(data.ψ[i, n], data.∂ψ[i, n])
                 ψ′n = _ebcm_linearized(data.ψ′[i, n], data.∂ψ′[i, n])
@@ -468,16 +474,16 @@ function _ebcm_matrices_m₀_derivative(input, data)
                 ψₛ′n = _ebcm_linearized(data.ψₛ′[i, n], data.∂ψₛ′[i, n])
                 kr = k * r
 
-                PL̃₁ += w * (𝜋n^2 + τn^2) *
+                PL̃₁ += w * (πₘₙn^2 + τn^2) *
                         (ψ′n * ψₛn - m * ψn * ψₛ′n)
-                PL̃₂ += w * (𝜋n^2 + τn^2) *
+                PL̃₂ += w * (πₘₙn^2 + τn^2) *
                         (m * ψ′n * ψₛn - ψn * ψₛ′n)
                 PL̃₃ += w * k * r′ * τn * dn *
                         ψn * ψₛn / (m * kr^2)
 
-                UL̃₁ += w * (𝜋n^2 + τn^2) *
+                UL̃₁ += w * (πₘₙn^2 + τn^2) *
                         (χ′n * ψₛn - m * χn * ψₛ′n)
-                UL̃₂ += w * (𝜋n^2 + τn^2) *
+                UL̃₂ += w * (πₘₙn^2 + τn^2) *
                         (m * χ′n * ψₛn - χn * ψₛ′n)
                 UL̃₃ += w * k * r′ * τn * dn *
                         χn * ψₛn / (m * kr^2)
@@ -504,7 +510,7 @@ function _ebcm_matrices_m_derivative(input, data, m_order::Integer)
     ng = size(data.ψ, 1)
     T = eltype(data.r)
     CT = eltype(data.ψₛ)
-    d, 𝜋, τ, ∂d, ∂𝜋, ∂τ = _ebcm_wigner_tables(T, m_order, nₘₐₓ, Ng,
+    d, πₘₙ, τ, ∂d, ∂πₘₙ, ∂τ = _ebcm_wigner_tables(T, m_order, nₘₐₓ, Ng,
         data.ϑ, nₘᵢₙ, data.∂ϑ)
 
     ∂𝐏 = zeros(CT, 2nn, 2nn)
@@ -539,14 +545,14 @@ function _ebcm_matrices_m_derivative(input, data, m_order::Integer)
                 w = _ebcm_linearized(data.w[i], data.∂w[i])
                 r′ = _ebcm_linearized(data.r′[i], data.∂r′[i])
                 dn′ = _ebcm_linearized_entry(d, ∂d, i, n′)
-                𝜋n = _ebcm_linearized_entry(𝜋, ∂𝜋, i, n)
+                πₘₙn = _ebcm_linearized_entry(πₘₙ, ∂πₘₙ, i, n)
                 ψn = _ebcm_linearized(data.ψ[i, n], data.∂ψ[i, n])
                 ψ′n = _ebcm_linearized(data.ψ′[i, n], data.∂ψ′[i, n])
                 χn = _ebcm_linearized(data.χ[i, n], data.∂χ[i, n])
                 χ′n = _ebcm_linearized(data.χ′[i, n], data.∂χ′[i, n])
                 ψₛn′ = _ebcm_linearized(data.ψₛ[i, n′], data.∂ψₛ[i, n′])
                 ψₛ′n′ = _ebcm_linearized(data.ψₛ′[i, n′], data.∂ψₛ′[i, n′])
-                factor = w * k * r′ * 𝜋n * dn′
+                factor = w * k * r′ * πₘₙn * dn′
 
                 PK₁ += factor * ψn * ψₛ′n′
                 PK₂ += factor * ψ′n * ψₛn′
@@ -630,7 +636,7 @@ function _ebcm_matrices_m_derivative(input, data, m_order::Integer)
                     r = _ebcm_linearized(data.r[i], data.∂r[i])
                     r′ = _ebcm_linearized(data.r′[i], data.∂r′[i])
                     dn = _ebcm_linearized_entry(d, ∂d, i, n)
-                    𝜋n = _ebcm_linearized_entry(𝜋, ∂𝜋, i, n)
+                    πₘₙn = _ebcm_linearized_entry(πₘₙ, ∂πₘₙ, i, n)
                     τn = _ebcm_linearized_entry(τ, ∂τ, i, n)
                     ψn = _ebcm_linearized(data.ψ[i, n], data.∂ψ[i, n])
                     ψ′n = _ebcm_linearized(data.ψ′[i, n], data.∂ψ′[i, n])
@@ -640,16 +646,16 @@ function _ebcm_matrices_m_derivative(input, data, m_order::Integer)
                     ψₛ′n = _ebcm_linearized(data.ψₛ′[i, n], data.∂ψₛ′[i, n])
                     kr = k * r
 
-                    PL̃₁ += w * (𝜋n^2 + τn^2) *
+                    PL̃₁ += w * (πₘₙn^2 + τn^2) *
                             (ψ′n * ψₛn - m * ψn * ψₛ′n)
-                    PL̃₂ += w * (𝜋n^2 + τn^2) *
+                    PL̃₂ += w * (πₘₙn^2 + τn^2) *
                             (m * ψ′n * ψₛn - ψn * ψₛ′n)
                     PL̃₃ += w * k * r′ * τn * dn *
                             ψn * ψₛn / (m * kr^2)
 
-                    UL̃₁ += w * (𝜋n^2 + τn^2) *
+                    UL̃₁ += w * (πₘₙn^2 + τn^2) *
                             (χ′n * ψₛn - m * χn * ψₛ′n)
-                    UL̃₂ += w * (𝜋n^2 + τn^2) *
+                    UL̃₂ += w * (πₘₙn^2 + τn^2) *
                             (m * χ′n * ψₛn - χn * ψₛ′n)
                     UL̃₃ += w * k * r′ * τn * dn *
                             χn * ψₛn / (m * kr^2)

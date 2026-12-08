@@ -20,7 +20,7 @@ Keyword arguments:
 
 Returns:
 
-- `𝐓`: an `AxisymmetricTransitionMatrix` struct representing the T-Matrix.
+- `𝐓`: a `TransitionMatrix` struct representing the T-Matrix.
 """
 function transition_matrix_iitm(s::AbstractShape{T, CT}, λ, nₘₐₓ, Nr, Nϑ,
         Nφ; rₘᵢₙ = rmin(s)) where {T, CT}
@@ -53,18 +53,18 @@ function transition_matrix_iitm(s::AbstractShape{T, CT}, λ, nₘₐₓ, Nr, Nϑ
         𝐓[2i, 2i] = -a[n]
     end
 
-    # Precalculate d, 𝜋 and τ
+    # Precalculate d, πₘₙ and τ
     d = OffsetArray(zeros(T, Nϑ, nₘₐₓ + 1, 2nₘₐₓ + 1), 1:Nϑ, 0:nₘₐₓ, (-nₘₐₓ):nₘₐₓ)
-    𝜋 = similar(d)
+    πₘₙ = similar(d)
     τ = similar(d)
 
     Threads.@threads for (i, m) in collect(Iterators.product(1:Nϑ, (-nₘₐₓ):nₘₐₓ))
-        TransitionMatrices.wigner_d_recursion!(
+        wigner_d_recursion!(
             view(d, i, abs(m):nₘₐₓ, m), 0, m, nₘₐₓ, ϑ[i];
             deriv = view(τ, i, abs(m):nₘₐₓ, m))
 
         for n in max(abs(m), 1):nₘₐₓ
-            𝜋[i, n, m] = TransitionMatrices.pi_func(T, m, n, ϑ[i]; d = d[i, n, m])
+            πₘₙ[i, n, m] = pi_func(T, m, n, ϑ[i]; d = d[i, n, m])
         end
     end
 
@@ -72,12 +72,9 @@ function transition_matrix_iitm(s::AbstractShape{T, CT}, λ, nₘₐₓ, Nr, Nϑ
     a½ = [√(T(n * (n + 1))) for n in 1:nₘₐₓ]
     A = [√(T(2n + 1) / (2n * (n + 1))) for n in 1:nₘₐₓ]
 
-    𝐉 = zeros(CT, 3L, 2L)
-    𝐇 = zeros(CT, 3L, 2L)
-    𝐆 = zeros(CT, 3L, 3L)
     𝐔 = zeros(CT, 3L, 3L)
 
-    nₑₓₜᵣₐ = TransitionMatrices.estimate_ricattibesselj_extra_terms(nₘₐₓ, k * rₘₐₓ)
+    nₑₓₜᵣₐ = estimate_riccatibesselj_extra_terms(nₘₐₓ, k * rₘₐₓ)
     ψ = zeros(T, nₘₐₓ)
     z = zeros(T, nₘₐₓ + nₑₓₜᵣₐ)
     ψ′ = similar(ψ)
@@ -94,15 +91,14 @@ function transition_matrix_iitm(s::AbstractShape{T, CT}, λ, nₘₐₓ, Nr, Nϑ
     for (r, wri) in zip(xr, wr)
         @debug "Calculating layer r = $r"
 
-        # Calculate Ricatti-Bessel functions and derivatives
+        # Calculate Riccati-Bessel functions and derivatives
         kr = k * r
-        nₑₓₜᵣₐ = TransitionMatrices.estimate_ricattibesselj_extra_terms(nₘₐₓ, kr)
-        TransitionMatrices.ricattibesselj!(ψ, ψ′, z, nₘₐₓ, nₑₓₜᵣₐ, kr)
-        TransitionMatrices.ricattibessely!(χ, χ′, nₘₐₓ, kr)
+        nₑₓₜᵣₐ = estimate_riccatibesselj_extra_terms(nₘₐₓ, kr)
+        riccatibesselj!(ψ, ψ′, z, nₘₐₓ, nₑₓₜᵣₐ, kr)
+        riccatibessely!(χ, χ′, nₘₐₓ, kr)
 
-        # Since we use Ricatti-Bessel instead of spherical Bessel functions,
+        # Since we use Riccati-Bessel instead of spherical Bessel functions,
         # we need to divide the values by an extra `kr`
-
         𝐉ᵈ = [@SMatrix [ψ[n]/kr 0
                         0 ψ′[n]/kr
                         0 a½[n] * ψ[n]/(kr)^2] for n in 1:nₘₐₓ]
@@ -110,22 +106,12 @@ function transition_matrix_iitm(s::AbstractShape{T, CT}, λ, nₘₐₓ, Nr, Nϑ
                         0 χ′[n]/kr
                         0 a½[n] * χ[n]/(kr)^2] for n in 1:nₘₐₓ]
         𝐇ᵈ = @. 𝐉ᵈ + 1im * 𝐘ᵈ
+        𝐆ᵈ = _iitm_G_blocks(𝐉ᵈ, 𝐇ᵈ, k)
 
         for n in 1:nₘₐₓ
             sn = _iitm_order_scale(T, 𝐉ᵈ[n], 𝐇ᵈ[n])
             s_curr[n] = sn
             s_ratio[n] = s_prev[n] / sn
-        end
-
-        # Make diagonally balanced block diagonal matrices (𝐆 is invariant under S)
-        for (i, (n, m)) in enumerate(it)
-            sn = s_curr[n]
-            𝐉[(3i - 2):(3i), (2i - 1):(2i)] .= 𝐉ᵈ[n] ./ sn
-            𝐇[(3i - 2):(3i), (2i - 1):(2i)] .= 𝐇ᵈ[n] .* sn
-
-            # 𝐆 is averaged from both sides
-            𝐆[(3i - 2):(3i), (3i - 2):(3i)] .= (𝐇ᵈ[n] * transpose(𝐉ᵈ[n]) .+
-                                                𝐉ᵈ[n] * transpose(𝐇ᵈ[n])) .* (im * k / 2)
         end
 
         # Calculate for each point whether it is within the scatterer
@@ -152,8 +138,8 @@ function transition_matrix_iitm(s::AbstractShape{T, CT}, λ, nₘₐₓ, Nr, Nϑ
                 U = zero(SMatrix{3, 3, CT})
 
                 for i in 1:Nϑ
-                    pptt = 𝜋[i, n, m] * 𝜋[i, n′, m′] + τ[i, n, m] * τ[i, n′, m′]
-                    pttp = 𝜋[i, n, m] * τ[i, n′, m′] + τ[i, n, m] * 𝜋[i, n′, m′]
+                    pptt = πₘₙ[i, n, m] * πₘₙ[i, n′, m′] + τ[i, n, m] * τ[i, n′, m′]
+                    pttp = πₘₙ[i, n, m] * τ[i, n′, m′] + τ[i, n, m] * πₘₙ[i, n′, m′]
                     dd = d[i, n, m] * d[i, n′, m′]
 
                     if isnothing(fourier_coeffs)
@@ -179,39 +165,14 @@ function transition_matrix_iitm(s::AbstractShape{T, CT}, λ, nₘₐₓ, Nr, Nϑ
             end
         end
 
-        𝐐 = wri * _iitm_ldiv(𝐈 - wri * 𝐔 * 𝐆, 𝐔)
-        𝐐ⱼⱼ = im * k * transpose(𝐉) * 𝐐 * 𝐉
-        𝐐ⱼₕ = im * k * transpose(𝐉) * 𝐐 * 𝐇
-        𝐐ₕⱼ = im * k * transpose(𝐇) * 𝐐 * 𝐉
-        𝐐ₕₕ = im * k * transpose(𝐇) * 𝐐 * 𝐇
-
-        _iitm_rescale_block!(𝐓, s_ratio, degrees)
-
-        # Johnson (1988), Eq. (97). Note: 𝐐ⱼₕ'==𝐐ₕⱼ only holds for spheres
-        # Bi et al. (2013), Eq. (38)
-        # Doicu & Wriedt (2018), Eq. (2.40)
-        # Hu (2018), Eq. (5.71)
-        # Sun et al. (2019), Eq. (4.2.36). Note: incorrect multiplication order
-        𝐓 = 𝐐ⱼⱼ + (𝐈 + 𝐐ⱼₕ) * _iitm_ldiv(𝐈 - 𝐓 * 𝐐ₕₕ, 𝐓) * (𝐈 + 𝐐ₕⱼ)
+        𝐓 = _iitm_riccati_step(CT, 𝐓, 𝐔, 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ, s_curr, s_ratio, degrees, wri, k)
 
         copyto!(s_prev, s_curr)
     end
 
     _iitm_rescale_block!(𝐓, s_prev, degrees)
 
-    𝐓′ = OffsetArray(zeros(CT, 2nₘₐₓ + 1, nₘₐₓ, 2nₘₐₓ + 1, nₘₐₓ, 2, 2), (-nₘₐₓ):nₘₐₓ,
-        1:nₘₐₓ, (-nₘₐₓ):nₘₐₓ, 1:nₘₐₓ, 1:2, 1:2)
-
-    Threads.@threads for (j, (n′, m′)) in enumerate(it)
-        for (i, (n, m)) in enumerate(it)
-            𝐓′[m, n, m′, n′, 1, 1] = 𝐓[2i - 1, 2j - 1]
-            𝐓′[m, n, m′, n′, 1, 2] = 𝐓[2i - 1, 2j]
-            𝐓′[m, n, m′, n′, 2, 1] = 𝐓[2i, 2j - 1]
-            𝐓′[m, n, m′, n′, 2, 2] = 𝐓[2i, 2j]
-        end
-    end
-
-    return TransitionMatrix{CT, nₘₐₓ, typeof(𝐓′)}(𝐓′)
+    return _iitm_gather_general((𝐓,), (collect(enumerate(it)),), nₘₐₓ, CT)
 end
 
 @testitem "Spheroids can be solved by the arbitrary-shape solver" begin

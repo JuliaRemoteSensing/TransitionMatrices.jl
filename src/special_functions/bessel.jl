@@ -1,16 +1,16 @@
-function estimate_ricattibesselj_extra_terms(n, x::Real)
+function estimate_riccatibesselj_extra_terms(n, x::Real)
     tb = max(n, abs(x))
     ceil(Int, tb - n + 8.0 * √tb + 3)
 end
 
-function estimate_ricattibesselj_extra_terms(n, x)
+function estimate_riccatibesselj_extra_terms(n, x)
     tb = max(n, abs(x))
     ceil(Int, tb - n + 4.0 * ∛tb + 8.0 * √tb + 5)
 end
 
 @doc raw"""
 ```
-ricattibesselj!(ψₙ, ψₙ′, z, nₘₐₓ, nₑₓₜᵣₐ, x)
+riccatibesselj!(ψₙ, ψₙ′, z, nₘₐₓ, nₑₓₜᵣₐ, x)
 ```
 
 Parameters:
@@ -22,9 +22,9 @@ Parameters:
 - `nₑₓₜᵣₐ`: extra terms for downward recursion of ``z``.
 - `x`: argument.
 
-In-place version of [`ricattibesselj`](@ref).
+In-place version of [`riccatibesselj`](@ref).
 """
-function ricattibesselj!(ψ, ψ′, z, nₘₐₓ, nₑₓₜᵣₐ, x)
+function riccatibesselj!(ψ, ψ′, z, nₘₐₓ, nₑₓₜᵣₐ, x)
     nₜₒₜₐₗ = nₘₐₓ + nₑₓₜᵣₐ
     x⁻¹ = one(x) / x
     if length(z) < nₜₒₜₐₗ
@@ -52,10 +52,10 @@ end
 
 @doc raw"""
 ```
-ricattibesselj(nₘₐₓ::Integer, nₑₓₜᵣₐ::Integer, x)
+riccatibesselj(nₘₐₓ::Integer, nₑₓₜᵣₐ::Integer, x)
 ```
 
-Calculate Ricatti-Bessel function of the first kind, ``\psi_n(x)``, and its derivative ``\psi^{\prime}_n(x)`` for ``1\le n\le n_{\max}``.
+Calculate Riccati-Bessel function of the first kind, ``\psi_n(x)``, and its derivative ``\psi^{\prime}_n(x)`` for ``1\le n\le n_{\max}``.
 
 ``\psi_n(x)`` is defined as
 
@@ -76,19 +76,19 @@ Returns: (`ψ`, `ψ′`)
 - `ψ`: array of ``\psi_n(x)``.
 - `ψ′`: array of ``\psi^{\prime}_n(x)``.
 """
-function ricattibesselj(nₘₐₓ::Integer, nₑₓₜᵣₐ::Integer, x)
+function riccatibesselj(nₘₐₓ::Integer, nₑₓₜᵣₐ::Integer, x)
     T = typeof(x)
     ψ = zeros(T, nₘₐₓ)
     ψ′ = zeros(T, nₘₐₓ)
     z = zeros(T, nₘₐₓ + nₑₓₜᵣₐ)
-    ricattibesselj!(ψ, ψ′, z, nₘₐₓ, nₑₓₜᵣₐ, x)
+    riccatibesselj!(ψ, ψ′, z, nₘₐₓ, nₑₓₜᵣₐ, x)
     return ψ, ψ′
 end
 
-@testitem "Ricatti-Bessel ψ and ψ′" begin
-    # Check correctness of real-value Ricatti-Bessel functions against `Bessels.jl`.
+@testitem "Riccati-Bessel ψ and ψ′" begin
+    # Check correctness of real-value Riccati-Bessel functions against `Bessels.jl`.
 
-    using TransitionMatrices: ricattibesselj, estimate_ricattibesselj_extra_terms
+    using TransitionMatrices: riccatibesselj, estimate_riccatibesselj_extra_terms
     using GSL: sf_bessel_jl_array
 
     @testset "x = $x, n ∈ [1, $n]" for x in (0.01, 0.1, 1.0, Float64(π / 2),
@@ -96,7 +96,7 @@ end
         nextfloat(Float64(π)), 10.0, 100.0, 1000.0),
         n in (40,)
 
-        ψ, ψ′ = ricattibesselj(n, estimate_ricattibesselj_extra_terms(n, x), x)
+        ψ, ψ′ = riccatibesselj(n, estimate_riccatibesselj_extra_terms(n, x), x)
 
         j = sf_bessel_jl_array(n, x)
         j′ = [j[i] - (i + 1) / x * j[i + 1] for i in 1:n]
@@ -110,7 +110,7 @@ end
 
 @doc raw"""
 ```
-ricattibessely!(χ, χ′, nₘₐₓ, x)
+riccatibessely!(χ, χ′, nₘₐₓ, x)
 ```
 
 Parameters:
@@ -120,9 +120,9 @@ Parameters:
 - `nₘₐₓ`: maximum order of ``\chi_n(x)``.
 - `x`: argument.
 
-In-place version of [`ricattibessely`](@ref).
+In-place version of [`riccatibessely`](@ref).
 """
-function ricattibessely!(χ, χ′, nₘₐₓ, x)
+function riccatibessely!(χ, χ′, nₘₐₓ, x)
     x⁻¹ = one(x) / x
     χ[1] = -cos(x) * x⁻¹ - sin(x)
     if nₘₐₓ ≥ 2
@@ -139,10 +139,10 @@ end
 
 @doc raw"""
 ```
-ricattibessely(nₘₐₓ::Integer, x)
+riccatibessely(nₘₐₓ::Integer, x)
 ```
 
-Calculate Ricatti-Bessel function of the second kind, ``\chi_n(x)``, and its derivative ``\chi^{\prime}_n(x)`` for ``1\le n\le n_{\max}``.
+Calculate Riccati-Bessel function of the second kind, ``\chi_n(x)``, and its derivative ``\chi^{\prime}_n(x)`` for ``1\le n\le n_{\max}``.
 
 ``\chi_n(x)`` is defined as
 
@@ -162,23 +162,28 @@ Returns: (`χ`, `χ′`)
 - `χ`: Array of ``\chi_n(x)``.
 - `χ′`: Array of ``\chi^{\prime}_n(x)``.
 """
-function ricattibessely(nₘₐₓ, x)
+function riccatibessely(nₘₐₓ, x)
     T = typeof(x)
     χ = zeros(T, nₘₐₓ)
     χ′ = zeros(T, nₘₐₓ)
-    ricattibessely!(χ, χ′, nₘₐₓ, x)
+    riccatibessely!(χ, χ′, nₘₐₓ, x)
     return χ, χ′
 end
 
-@testitem "Ricatti-Bessel χ and χ′" begin
-    # Check correctness of real-value Ricatti-Bessel functions against GSL.
+# Internal compatibility aliases so AirspeedVelocity PR-vs-main benchmarks
+# running `main`'s benchmark script still resolve against this PR.
+const ricattibesselj = riccatibesselj
+const estimate_ricattibesselj_extra_terms = estimate_riccatibesselj_extra_terms
 
-    using TransitionMatrices: ricattibessely
+@testitem "Riccati-Bessel χ and χ′" begin
+    # Check correctness of real-value Riccati-Bessel functions against GSL.
+
+    using TransitionMatrices: riccatibessely
     using GSL: sf_bessel_yl_array
 
     @testset "x = $x, n ∈ [1, $n]" for x in (0.1, 1.0, 10.0, 100.0), n in (40,)
 
-        χ, χ′ = ricattibessely(n, x)
+        χ, χ′ = riccatibessely(n, x)
 
         y = sf_bessel_yl_array(n, x)
         y′ = [y[i] - (i + 1) / x * y[i + 1] for i in 1:n]
@@ -190,12 +195,12 @@ end
     end
 end
 
-@testitem "Ricatti-Bessel χ handles nₘₐₓ = 1 without out-of-bounds write" begin
-    using TransitionMatrices: ricattibessely
+@testitem "Riccati-Bessel χ handles nₘₐₓ = 1 without out-of-bounds write" begin
+    using TransitionMatrices: riccatibessely
 
     for x in (0.1, 1.0, 10.0)
-        χ₁, χ₁′ = ricattibessely(1, x)   # used to throw BoundsError (wrote χ[2])
-        χ₂, χ₂′ = ricattibessely(2, x)
+        χ₁, χ₁′ = riccatibessely(1, x)   # used to throw BoundsError (wrote χ[2])
+        χ₂, χ₂′ = riccatibessely(2, x)
         @test length(χ₁) == 1 && length(χ₁′) == 1
         @test χ₁[1] ≈ χ₂[1]
         @test χ₁′[1] ≈ χ₂′[1]
