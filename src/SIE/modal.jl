@@ -268,9 +268,13 @@ function _sie_build_and_factor(s::AbstractShape, λ::Real;
         cross_order::Int = 10, near_factor::Float64 = 1.6,
         linear_solver::Symbol = :lu, mlfma_depth::Int = 3, mlfma_digits::Int = 6,
         backend::AbstractComputeBackend = CPUBackend())
-    if backend isa KABackend && linear_solver !== :gmres
+    if backend isa KABackend && linear_solver !== :gmres && linear_solver !== :mlfma
         throw(ArgumentError(
-            "KABackend currently supports `linear_solver = :gmres` only (got `:$linear_solver`); pass `linear_solver = :gmres` or `backend = CPUBackend()`"))
+            "KABackend currently supports `linear_solver = :gmres` or `:mlfma` (got `:$linear_solver`); pass `linear_solver = :gmres`/`:mlfma` or `backend = CPUBackend()`"))
+    end
+    if backend isa KABackend && linear_solver === :mlfma && backend_precision(backend) !== Float64
+        throw(ArgumentError(
+            "Diagonal plane-wave MLFMA (`:mlfma`) requires `Float64` precision on GPU backends due to Rokhlin Hankel cancellation (got `$(backend_precision(backend))`); use `linear_solver = :gmres` on Float32 GPUs (e.g. Metal), or run `:mlfma` on a Float64 GPU (CUDA/AMDGPU) or `CPUBackend()`"))
     end
     k = 2π / Float64(λ)
     if s isa CoreShellShape
@@ -340,9 +344,16 @@ function _sie_build_and_factor(s::AbstractShape, λ::Real;
                 return mesh, m_in, cpu_op, d0, d0, k
             end
         else
-            op = _sie_build_mlfma(mesh, k, one(ComplexF64), m_in;
+            cpu_op = _sie_build_mlfma(mesh, k, one(ComplexF64), m_in;
                 public_order, near_order, near_factor, mlfma_depth, mlfma_digits)
-            return mesh, m_in, op, d0, d0, k
+            if backend isa KABackend
+                op = cpu_op isa _SIEMLFMAAction ?
+                     _ka_build_mlfma_action(backend, cpu_op) :
+                     _ka_build_sie_action(backend, cpu_op)
+                return mesh, m_in, op, d0, d0, k
+            else
+                return mesh, m_in, cpu_op, d0, d0, k
+            end
         end
     end
 end
@@ -356,11 +367,15 @@ function _sie_validate_gmres_opts(linear_solver::Symbol,
      linear_solver === :gmres || linear_solver === :mlfma) ||
         throw(ArgumentError(
             "linear_solver must be :lu, :mixed_lu, :gmres, or :mlfma, got :$linear_solver"))
-    if backend isa KABackend && linear_solver !== :gmres
+    if backend isa KABackend && linear_solver !== :gmres && linear_solver !== :mlfma
         throw(ArgumentError(
-            "KABackend currently supports `linear_solver = :gmres` only (got `:$linear_solver`); pass `linear_solver = :gmres` or `backend = CPUBackend()`"))
+            "KABackend currently supports `linear_solver = :gmres` or `:mlfma` (got `:$linear_solver`); pass `linear_solver = :gmres`/`:mlfma` or `backend = CPUBackend()`"))
     end
     is_fp32 = backend_precision(backend) === Float32
+    if backend isa KABackend && linear_solver === :mlfma && is_fp32
+        throw(ArgumentError(
+            "Diagonal plane-wave MLFMA (`:mlfma`) requires `Float64` precision on GPU backends due to Rokhlin Hankel cancellation (got `Float32`); use `linear_solver = :gmres` on Float32 GPUs (e.g. Metal), or run `:mlfma` on a Float64 GPU (CUDA/AMDGPU) or `CPUBackend()`"))
+    end
     eff_tol = if gmres_tol === nothing
         linear_solver === :mixed_lu ? 1e-12 : (is_fp32 ? 1e-5 : 1e-8)
     else

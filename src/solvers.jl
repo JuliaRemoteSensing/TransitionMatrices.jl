@@ -123,10 +123,13 @@ projects surface traces onto Mishchenko VSWFs to return a `TransitionMatrix`.
   preconditioner + rank-deflated Block-GMRES (supports `backend = gpu_backend(...)`
   via `KernelAbstractions.jl` on CUDA, AMDGPU, Metal, and CPU);
 - `:mlfma`: octree Multilevel Fast Multipole Algorithm (`O(N log N)` far-field
-  action) + Patch-Jacobi + Block-GMRES. Requires a single-interface scatterer
-  with strictly positive real refractive index (`real(m) > 0, imag(m) == 0`),
-  `2 ≤ mlfma_depth ≤ 8`, and `3 ≤ mlfma_digits ≤ 10` (automatically falls back
-  to the exact direct regional action in the subwavelength low-frequency regime).
+  action) + Patch-Jacobi + Block-GMRES (supports `Float64` `KABackend` GPUs
+  such as CUDA and AMDGPU via `KernelAbstractions.jl`; on `Float32`-only GPUs
+  such as Metal, use `linear_solver = :gmres`). Requires a single-interface
+  scatterer with strictly positive real refractive index (`real(m) > 0,
+  imag(m) == 0`), `2 ≤ mlfma_depth ≤ 8`, and `3 ≤ mlfma_digits ≤ 10`
+  (automatically falls back to the exact direct regional action in the
+  subwavelength low-frequency regime).
 
 When `gmres_tol = nothing` (default), automatically selects `1e-8` on `Float64`
 backends, `1e-5` on `Float32` backends (e.g. Metal), and `1e-12` for `:mixed_lu`.
@@ -192,7 +195,8 @@ Adaptive modal-order high-order normalized Müller SIE T-matrix solver.
 Prepares the surface operator once (dense LU with `linear_solver = :lu`,
 mixed-precision LU with `:mixed_lu`, matrix-free direct with `:gmres`, or octree
 MLFMA with `:mlfma`, which requires a single-interface scatterer with strictly
-positive real refractive index, `2 ≤ mlfma_depth ≤ 8`, and `3 ≤ mlfma_digits ≤ 10`)
+positive real refractive index, `2 ≤ mlfma_depth ≤ 8`, `3 ≤ mlfma_digits ≤ 10`,
+and a `Float64` backend when used with `KABackend`)
 and incrementally extends the modal order `nₛₜₐᵣₜ, nₛₜₐᵣₜ + step, …, nₘₐₓ`,
 reusing all previously solved surface response columns and lower-order `𝐓`
 blocks until `Csca`, `Cext`, and `g` converge within `(rtol_Csca, rtol_Cext, atol_g)`.
@@ -297,8 +301,9 @@ modal orders without rebuilding the mesh or re-uploading GPU buffers.
 function prepare_sie(s::AbstractShape, λ,
         slv::Union{SurfaceIntegral, AdaptiveSurfaceIntegral};
         backend::AbstractComputeBackend = CPUBackend())
-    eff_tol = _sie_validate_gmres_opts(slv.linear_solver, slv.gmres_tol, slv.gmres_restart,
-        slv.gmres_maxiter, slv.block_size, slv.mlfma_depth, slv.mlfma_digits, backend)
+    eff_tol = _sie_validate_gmres_opts(slv.linear_solver, slv.gmres_tol,
+        slv.gmres_restart, slv.gmres_maxiter, slv.block_size, slv.mlfma_depth,
+        slv.mlfma_digits, backend)
     outer_mesh, m_shell, solver_op, d_out, d_tot, k = _sie_build_and_factor(s, λ;
         subdivisions = slv.subdivisions,
         inner_subdivisions = slv.inner_subdivisions,

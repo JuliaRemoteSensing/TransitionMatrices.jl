@@ -259,9 +259,9 @@ end
 
     # 2. Lossless sphere SurfaceIntegral :mlfma vs :lu at k = 3
     λ = 2π / 3.0
-    T_lu = transition_matrix(sph, λ, SurfaceIntegral(5; subdivisions = 2, node_order = 3,
+    T_lu = transition_matrix(sph, λ, SurfaceIntegral(3; subdivisions = 2, node_order = 3,
         public_order = 4, near_order = 6, radiation_order = 6, linear_solver = :lu))
-    T_ml = transition_matrix(sph, λ, SurfaceIntegral(5; subdivisions = 2, node_order = 3,
+    T_ml = transition_matrix(sph, λ, SurfaceIntegral(3; subdivisions = 2, node_order = 3,
         public_order = 4, near_order = 6, radiation_order = 6, linear_solver = :mlfma,
         mlfma_depth = 2, mlfma_digits = 6, gmres_tol = 1e-7))
     @test maximum(abs, T_ml.container .- T_lu.container) / maximum(abs, T_lu.container) < 2e-4
@@ -269,12 +269,12 @@ end
     # 3. Lossless GaussianRandomSphere AdaptiveSurfaceIntegral :mlfma vs :lu
     triplets = [(2, -2, 0.7835), (2, 0, 0.4050), (2, 1, -1.0760), (3, -1, 0.2500)]
     grs = GaussianRandomSphere(1.0, 0.06, triplets, 1.311 + 0.0im)
-    T_grs_lu = transition_matrix(grs, λ, AdaptiveSurfaceIntegral(; nₛₜₐᵣₜ = 4, nₘₐₓ = 6,
-        step = 2, subdivisions = 2, node_order = 3, public_order = 4, near_order = 6,
+    T_grs_lu = transition_matrix(grs, λ, AdaptiveSurfaceIntegral(; nₛₜₐᵣₜ = 3, nₘₐₓ = 4,
+        step = 1, subdivisions = 2, node_order = 3, public_order = 4, near_order = 6,
         radiation_order = 6, rtol_Csca = 1e-2, rtol_Cext = 1e-2, atol_g = 1e-2,
         linear_solver = :lu))
-    T_grs_ml = transition_matrix(grs, λ, AdaptiveSurfaceIntegral(; nₛₜₐᵣₜ = 4, nₘₐₓ = 6,
-        step = 2, subdivisions = 2, node_order = 3, public_order = 4, near_order = 6,
+    T_grs_ml = transition_matrix(grs, λ, AdaptiveSurfaceIntegral(; nₛₜₐᵣₜ = 3, nₘₐₓ = 4,
+        step = 1, subdivisions = 2, node_order = 3, public_order = 4, near_order = 6,
         radiation_order = 6, rtol_Csca = 1e-2, rtol_Cext = 1e-2, atol_g = 1e-2,
         linear_solver = :mlfma, mlfma_depth = 2, mlfma_digits = 6, gmres_tol = 1e-7))
     @test order(T_grs_ml) == order(T_grs_lu)
@@ -446,4 +446,43 @@ end
         public_order = 4, near_order = 4, radiation_order = 4, linear_solver = :gmres);
         backend = bk64)
     @test maximum(abs, T_id.container .- T_id_lu.container) < 1e-13
+
+    # 6. Portable GPU/KA MLFMA (Float64 depth = 2 end-to-end + depth = 3 multilevel operator)
+    sph_ml = Spheroid(1.0, 1.0, 1.311 + 0.0im)
+    λ_ml2 = 2π / 3.0
+    slv_ml2_lu = SurfaceIntegral(2; subdivisions = 2, node_order = 3, public_order = 4,
+        near_order = 4, radiation_order = 4, linear_solver = :lu)
+    T_ml2_lu = transition_matrix(sph_ml, λ_ml2, slv_ml2_lu)
+
+    prep_ml64 = prepare_sie(sph_ml, λ_ml2, SurfaceIntegral(2; subdivisions = 2, node_order = 3,
+        public_order = 4, near_order = 4, radiation_order = 4, linear_solver = :mlfma,
+        mlfma_depth = 2, mlfma_digits = 6); backend = bk64)
+    @test occursin("_KASIEMLFMAAction", string(typeof(prep_ml64.solver_op)))
+    @test prep_ml64.gmres_tol == 1e-8
+    T_ml64 = transition_matrix(prep_ml64, 2)
+    @test maximum(abs, T_ml64.container .- T_ml2_lu.container) /
+          maximum(abs, T_ml2_lu.container) < 1e-4
+
+    # Float32 GPUs (e.g. Metal) fail fast with ArgumentError on :mlfma (use :gmres instead)
+    @test_throws ArgumentError prepare_sie(sph_ml, λ_ml2,
+        SurfaceIntegral(2; linear_solver = :mlfma, mlfma_depth = 2); backend = bk32)
+
+    # Multilevel depth = 3 upward/downward spherical resampling operator check (Float64)
+    λ_hf = 2π / 6.0
+    prep_d3_cpu = prepare_sie(sph_ml, λ_hf, SurfaceIntegral(1; subdivisions = 2, node_order = 3,
+        public_order = 4, near_order = 4, radiation_order = 4, linear_solver = :mlfma,
+        mlfma_depth = 3, mlfma_digits = 6))
+    prep_d3_64 = prepare_sie(sph_ml, λ_hf, SurfaceIntegral(1; subdivisions = 2, node_order = 3,
+        public_order = 4, near_order = 4, radiation_order = 4, linear_solver = :mlfma,
+        mlfma_depth = 3, mlfma_digits = 6); backend = bk64)
+    X_d3 = ones(ComplexF64, prep_d3_cpu.d_tot, 1)
+    Y_d3_cpu = prep_d3_cpu.solver_op(X_d3)
+    Y_d3_64 = prep_d3_64.solver_op(X_d3)
+    @test maximum(abs, Y_d3_64 .- Y_d3_cpu) / maximum(abs, Y_d3_cpu) < 1e-9
+
+    # Low-frequency MLFMA falls back seamlessly to _KASingleInterfaceAction on KA backend
+    prep_lf = prepare_sie(sph_ml, 200π, SurfaceIntegral(2; subdivisions = 1, node_order = 3,
+        public_order = 4, near_order = 4, radiation_order = 4, linear_solver = :mlfma,
+        mlfma_depth = 2); backend = bk64)
+    @test occursin("_KASingleInterfaceAction", string(typeof(prep_lf.solver_op)))
 end

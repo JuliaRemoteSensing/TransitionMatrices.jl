@@ -5,7 +5,7 @@ using KernelAbstractions: @kernel, @index, @inbounds, allocate, synchronize
 using LinearAlgebra: I, inv, lu!, norm, mul!
 using TransitionMatrices
 using TransitionMatrices: KABackend, _SIESingleInterfaceAction, _SIEPublicRule,
-                          _sie_block_gmres
+                          _SIEMLFMAAction, _sie_block_gmres
 
 # ── gpu_backend constructor ──────────────────────────────────────────────────
 
@@ -677,24 +677,6 @@ function (op::_KATwoInterfaceAction{B, FT})(X_host::AbstractMatrix{ComplexF64}) 
     return Y_host
 end
 
-function TransitionMatrices._sie_solve_rhs(
-        op::Union{_KASingleInterfaceAction{B, FT}, _KATwoInterfaceAction{B, FT}},
-        rhs::Matrix{ComplexF64};
-        gmres_tol::Float64 = FT === Float32 ? 1e-5 : 1e-8,
-        gmres_restart::Int = 40, gmres_maxiter::Int = 200,
-        block_size::Int = 16) where {B, FT}
-    rows, ncols = size(rhs)
-    sol = Matrix{ComplexF64}(undef, rows, ncols)
-    for first in 1:block_size:ncols
-        last = min(first + block_size - 1, ncols)
-        blk = Matrix{ComplexF64}(view(rhs, :, first:last))
-        X_blk, _, _ = _sie_block_gmres(op, blk; precond = op.precond,
-            restart = gmres_restart, maxiter = gmres_maxiter, tol = gmres_tol)
-        sol[:, first:last] .= X_blk
-    end
-    return sol
-end
-
 # ── GPU / KA Acceleration for IITM (U-matrix assembly + Single-LU Riccati step) ─
 
 # 1. Assemble 3L × 3L shell matrix 𝐔_dev on GPU from pre-uploaded angular tables
@@ -1093,6 +1075,846 @@ function TransitionMatrices._ka_mobius_download_T(state::_KAMobiusBlockState,
         ::Type{CT}) where {CT}
     synchronize(state.ka_backend)
     return CT.(Array(state.T_dev))
+end
+
+# ── GPU / KA Acceleration for Octree MLFMA (linear_solver = :mlfma) ──────────
+
+# 1. Leaf-near regional Müller kernel over octree leaf-neighbor sources only.
+@kernel function _ka_mlfma_leaf_near_kernel!(Y, @Const(X), @Const(Je), @Const(Jh),
+        @Const(pos_t), @Const(norm_t), @Const(t1_t), @Const(t2_t),
+        @Const(pos_s), @Const(norm_s),
+        @Const(node_near_grp), @Const(near_src_offs), @Const(near_src_ids),
+        k::FT, m_out::Complex{FT}, m_in::Complex{FT},
+        c_e1::Complex{FT}, c_e2::Complex{FT}, c_h1::Complex{FT},
+        r_cut::FT, inv4pi::FT) where {FT <: AbstractFloat}
+    ti, rhs = @index(Global, NTuple)
+    CT = Complex{FT}
+    @inbounds begin
+        g = node_near_grp[ti]
+        xtx = pos_t[ti, 1]; xty = pos_t[ti, 2]; xtz = pos_t[ti, 3]
+        ntx = norm_t[ti, 1]; nty = norm_t[ti, 2]; ntz = norm_t[ti, 3]
+        t1x = t1_t[ti, 1]; t1y = t1_t[ti, 2]; t1z = t1_t[ti, 3]
+        t2x = t2_t[ti, 1]; t2y = t2_t[ti, 2]; t2z = t2_t[ti, 3]
+        a1 = zero(CT); a2 = zero(CT); a3 = zero(CT); a4 = zero(CT)
+        if g > Int32(0)
+            lo = near_src_offs[g]
+            hi = near_src_offs[g + Int32(1)] - Int32(1)
+            for idx in lo:hi
+                sidx = near_src_ids[idx]
+                dx_r = xtx - pos_s[sidx, 1]
+                dy_r = xty - pos_s[sidx, 2]
+                dz_r = xtz - pos_s[sidx, 3]
+                r = sqrt(dx_r * dx_r + dy_r * dy_r + dz_r * dz_r)
+                if r > r_cut
+                    inv_r = inv(r)
+                    dx = dx_r * inv_r; dy = dy_r * inv_r; dz = dz_r * inv_r
+                    nsx = norm_s[sidx, 1]; nsy = norm_s[sidx, 2]; nsz = norm_s[sidx, 3]
+
+                    gw, gd, qid, qrad = _ka_regional_radial_factors(r, k, m_out, m_in, inv4pi)
+
+                    nt_d = ntx * dx + nty * dy + ntz * dz
+                    t1_d = t1x * dx + t1y * dy + t1z * dz
+                    t2_d = t2x * dx + t2y * dy + t2z * dz
+
+                    m1x = t1_d * ntx - nt_d * t1x
+                    m1y = t1_d * nty - nt_d * t1y
+                    m1z = t1_d * ntz - nt_d * t1z
+                    m1_ns = m1x * nsx + m1y * nsy + m1z * nsz
+                    m1x -= m1_ns * nsx; m1y -= m1_ns * nsy; m1z -= m1_ns * nsz
+
+                    m2x = t2_d * ntx - nt_d * t2x
+                    m2y = t2_d * nty - nt_d * t2y
+                    m2z = t2_d * ntz - nt_d * t2z
+                    m2_ns = m2x * nsx + m2y * nsy + m2z * nsz
+                    m2x -= m2_ns * nsx; m2y -= m2_ns * nsy; m2z -= m2_ns * nsz
+
+                    q1x = -(qid * t2x + (qrad * t2_d) * dx)
+                    q1y = -(qid * t2y + (qrad * t2_d) * dy)
+                    q1z = -(qid * t2z + (qrad * t2_d) * dz)
+                    q1_ns = q1x * nsx + q1y * nsy + q1z * nsz
+                    q1x -= q1_ns * nsx; q1y -= q1_ns * nsy; q1z -= q1_ns * nsz
+
+                    q2x = qid * t1x + (qrad * t1_d) * dx
+                    q2y = qid * t1y + (qrad * t1_d) * dy
+                    q2z = qid * t1z + (qrad * t1_d) * dz
+                    q2_ns = q2x * nsx + q2y * nsy + q2z * nsz
+                    q2x -= q2_ns * nsx; q2y -= q2_ns * nsy; q2z -= q2_ns * nsz
+
+                    jex = Je[sidx, 1, rhs]; jey = Je[sidx, 2, rhs]; jez = Je[sidx, 3, rhs]
+                    jhx = Jh[sidx, 1, rhs]; jhy = Jh[sidx, 2, rhs]; jhz = Jh[sidx, 3, rhs]
+
+                    m1_je = m1x * jex + m1y * jey + m1z * jez
+                    m2_je = m2x * jex + m2y * jey + m2z * jez
+                    m1_jh = m1x * jhx + m1y * jhy + m1z * jhz
+                    m2_jh = m2x * jhx + m2y * jhy + m2z * jhz
+                    q1_je = q1x * jex + q1y * jey + q1z * jez
+                    q2_je = q2x * jex + q2y * jey + q2z * jez
+                    q1_jh = q1x * jhx + q1y * jhy + q1z * jhz
+                    q2_jh = q2x * jhx + q2y * jhy + q2z * jhz
+
+                    a1 += c_e1 * (gw * m1_je) + c_e2 * q1_jh
+                    a2 += c_e1 * (gw * m2_je) + c_e2 * q2_jh
+                    a3 += c_h1 * q1_je + gd * m1_jh
+                    a4 += c_h1 * q2_je + gd * m2_jh
+                end
+            end
+        end
+        r1 = Int32(4) * ti - Int32(3)
+        Y[r1, rhs] = X[r1, rhs] + a1
+        Y[r1 + Int32(1), rhs] = X[r1 + Int32(1), rhs] + a2
+        Y[r1 + Int32(2), rhs] = X[r1 + Int32(2), rhs] + a3
+        Y[r1 + Int32(3), rhs] = X[r1 + Int32(3), rhs] + a4
+    end
+end
+
+# 2. Leaf aggregation into 2-component transverse outgoing spectra (projects Je/Jh
+#    onto source tangent plane on the fly; cols 1:nrhs = Je, (nrhs+1):2nrhs = Jh).
+@kernel function _ka_mlfma_leaf_agg_kernel!(spec_leaf, @Const(Je), @Const(Jh),
+        @Const(pos_s), @Const(norm_s), @Const(leaf_ctrs),
+        @Const(leaf_src_offs), @Const(leaf_src_ids),
+        @Const(dirs), @Const(e1s), @Const(e2s),
+        wave::FT, nrhs::Int32) where {FT <: AbstractFloat}
+    q, b, c = @index(Global, NTuple)
+    CT = Complex{FT}
+    @inbounds begin
+        dx_d = dirs[q, 1]; dy_d = dirs[q, 2]; dz_d = dirs[q, 3]
+        cx = leaf_ctrs[b, 1]; cy = leaf_ctrs[b, 2]; cz = leaf_ctrs[b, 3]
+        lo = leaf_src_offs[b]
+        hi = leaf_src_offs[b + Int32(1)] - Int32(1)
+        is_h = c > nrhs
+        rhs = is_h ? (c - nrhs) : c
+        vx = zero(CT); vy = zero(CT); vz = zero(CT)
+        for idx in lo:hi
+            si = leaf_src_ids[idx]
+            ang = -wave * (dx_d * (pos_s[si, 1] - cx) +
+                           dy_d * (pos_s[si, 2] - cy) +
+                           dz_d * (pos_s[si, 3] - cz))
+            ph = Complex{FT}(cos(ang), sin(ang))
+            nsx = norm_s[si, 1]; nsy = norm_s[si, 2]; nsz = norm_s[si, 3]
+            jx = is_h ? Jh[si, 1, rhs] : Je[si, 1, rhs]
+            jy = is_h ? Jh[si, 2, rhs] : Je[si, 2, rhs]
+            jz = is_h ? Jh[si, 3, rhs] : Je[si, 3, rhs]
+            jn = jx * nsx + jy * nsy + jz * nsz
+            vx += ph * (jx - jn * nsx)
+            vy += ph * (jy - jn * nsy)
+            vz += ph * (jz - jn * nsz)
+        end
+        c2 = Int32(2) * (c - Int32(1))
+        spec_leaf[q, c2 + Int32(1), b] = e1s[q, 1] * vx + e1s[q, 2] * vy + e1s[q, 3] * vz
+        spec_leaf[q, c2 + Int32(2), b] = e2s[q, 1] * vx + e2s[q, 2] * vy + e2s[q, 3] * vz
+    end
+end
+
+# 3. Target-CSR Rokhlin diagonal translation kernel (ndrange = (n_q, n_boxes, trans_ch)).
+@kernel function _ka_mlfma_translate_kernel!(inc_lvl, @Const(cur_spec),
+        @Const(transfers), @Const(tr_offs), @Const(tr_sids), @Const(tr_rows))
+    q, tid, ch = @index(Global, NTuple)
+    CT = eltype(inc_lvl)
+    @inbounds begin
+        lo = tr_offs[tid]
+        hi = tr_offs[tid + Int32(1)] - Int32(1)
+        acc = zero(CT)
+        for idx in lo:hi
+            acc += cur_spec[q, ch, tr_sids[idx]] * transfers[q, tr_rows[idx]]
+        end
+        inc_lvl[q, ch, tid] = acc
+    end
+end
+
+# 4a. Separable spherical resampling Stage 1: lift 2-comp transverse -> 3-comp
+#     Cartesian (+ optional conj shift on downward) + forward azimuthal DFT.
+@kernel function _ka_mlfma_phi_fwd_kernel!(buf_fin, @Const(src_spec),
+        @Const(se1), @Const(se2), @Const(F_fwd), @Const(phases),
+        @Const(box_src_id), @Const(box_rel_id),
+        as::Int32, c_off::Int32, transpose_op::Bool)
+    mi, jp, bi, c = @index(Global, NTuple)
+    CT = eltype(buf_fin)
+    @inbounds begin
+        sb = box_src_id[bi]
+        ridx = box_rel_id[bi]
+        c2 = Int32(2) * (c_off + c - Int32(1))
+        q0 = (jp - Int32(1)) * as
+        s1 = zero(CT); s2 = zero(CT); s3 = zero(CT)
+        for ja in Int32(1):as
+            q = q0 + ja
+            f = F_fwd[mi, ja]
+            v1 = src_spec[q, c2 + Int32(1), sb]
+            v2 = src_spec[q, c2 + Int32(2), sb]
+            if transpose_op
+                phc = conj(phases[q, ridx])
+                v1 *= phc
+                v2 *= phc
+            end
+            s1 += f * (se1[q, 1] * v1 + se2[q, 1] * v2)
+            s2 += f * (se1[q, 2] * v1 + se2[q, 2] * v2)
+            s3 += f * (se1[q, 3] * v1 + se2[q, 3] * v2)
+        end
+        buf_fin[mi, jp, 1, bi, c] = s1
+        buf_fin[mi, jp, 2, bi, c] = s2
+        buf_fin[mi, jp, 3, bi, c] = s3
+    end
+end
+
+# 4b. Separable spherical resampling Stage 2: polar Legendre projection.
+@kernel function _ka_mlfma_theta_proj_kernel!(buf_fout, @Const(buf_fin),
+        @Const(mats), ps::Int32)
+    mi, ip, bi, c = @index(Global, NTuple)
+    CT = eltype(buf_fout)
+    @inbounds begin
+        s1 = zero(CT); s2 = zero(CT); s3 = zero(CT)
+        for jp in Int32(1):ps
+            mval = mats[ip, jp, mi]
+            s1 += mval * buf_fin[mi, jp, 1, bi, c]
+            s2 += mval * buf_fin[mi, jp, 2, bi, c]
+            s3 += mval * buf_fin[mi, jp, 3, bi, c]
+        end
+        buf_fout[mi, ip, 1, bi, c] = s1
+        buf_fout[mi, ip, 2, bi, c] = s2
+        buf_fout[mi, ip, 3, bi, c] = s3
+    end
+end
+
+# 4c. Separable spherical resampling Stage 3: inverse azimuthal DFT + optional
+#     upward shift + transverse frame projection + scatter-free accumulation.
+@kernel function _ka_mlfma_phi_inv_accum_kernel!(dst_spec, @Const(buf_fout),
+        @Const(de1), @Const(de2), @Const(F_inv), @Const(phases),
+        @Const(dst_offs), @Const(dst_work_ids), @Const(dst_rel_ids),
+        ad::Int32, n_modes::Int32, c_off::Int32, transpose_op::Bool)
+    ja, ip, db, c = @index(Global, NTuple)
+    CT = eltype(dst_spec)
+    @inbounds begin
+        q = (ip - Int32(1)) * ad + ja
+        e1x = de1[q, 1]; e1y = de1[q, 2]; e1z = de1[q, 3]
+        e2x = de2[q, 1]; e2y = de2[q, 2]; e2z = de2[q, 3]
+        lo = dst_offs[db]
+        hi = dst_offs[db + Int32(1)] - Int32(1)
+        a1 = zero(CT); a2 = zero(CT)
+        for idx in lo:hi
+            bi = dst_work_ids[idx]
+            vx = zero(CT); vy = zero(CT); vz = zero(CT)
+            for mi in Int32(1):n_modes
+                f = F_inv[ja, mi]
+                vx += f * buf_fout[mi, ip, 1, bi, c]
+                vy += f * buf_fout[mi, ip, 2, bi, c]
+                vz += f * buf_fout[mi, ip, 3, bi, c]
+            end
+            if !transpose_op
+                ph = phases[q, dst_rel_ids[idx]]
+                vx *= ph; vy *= ph; vz *= ph
+            end
+            a1 += e1x * vx + e1y * vy + e1z * vz
+            a2 += e2x * vx + e2y * vy + e2z * vz
+        end
+        c2 = Int32(2) * (c_off + c - Int32(1))
+        if transpose_op
+            dst_spec[q, c2 + Int32(1), db] += a1
+            dst_spec[q, c2 + Int32(2), db] += a2
+        else
+            dst_spec[q, c2 + Int32(1), db] = a1
+            dst_spec[q, c2 + Int32(2), db] = a2
+        end
+    end
+end
+
+# 5. Fused leaf disaggregation + normalized Müller far-field combination into Y_dev.
+@kernel function _ka_mlfma_disagg_combine_kernel!(Y,
+        @Const(inc_out), @Const(inc_in),
+        @Const(pos_t), @Const(t1_t), @Const(t2_t),
+        @Const(node_leaf), @Const(leaf_ctrs),
+        @Const(dirs_out), @Const(e1_out), @Const(e2_out),
+        @Const(dirs_in), @Const(e1_in), @Const(e2_in),
+        wave_out::FT, wave_in::FT, k::FT,
+        m_out2::Complex{FT}, m_in2::Complex{FT},
+        c_e1::Complex{FT}, c_e2::Complex{FT}, c_h1::Complex{FT},
+        q_out::Int32, q_in::Int32, nrhs::Int32) where {FT <: AbstractFloat}
+    ti, rhs = @index(Global, NTuple)
+    CT = Complex{FT}
+    @inbounds begin
+        b = node_leaf[ti]
+        dx_t = pos_t[ti, 1] - leaf_ctrs[b, 1]
+        dy_t = pos_t[ti, 2] - leaf_ctrs[b, 2]
+        dz_t = pos_t[ti, 3] - leaf_ctrs[b, 3]
+        ce = Int32(2) * (rhs - Int32(1))
+        ch = Int32(2) * (rhs + nrhs - Int32(1))
+
+        # Exterior medium leaf disaggregation (for Je and Jh)
+        iwo = Complex{FT}(zero(FT), wave_out)
+        n2o = (wave_out / k) * (wave_out / k)
+        coe_x = zero(CT); coe_y = zero(CT); coe_z = zero(CT)
+        coh_x = zero(CT); coh_y = zero(CT); coh_z = zero(CT)
+        toe_x = zero(CT); toe_y = zero(CT); toe_z = zero(CT)
+        toh_x = zero(CT); toh_y = zero(CT); toh_z = zero(CT)
+        for q in Int32(1):q_out
+            ang = wave_out * (dx_t * dirs_out[q, 1] + dy_t * dirs_out[q, 2] + dz_t * dirs_out[q, 3])
+            ph = Complex{FT}(cos(ang), sin(ang))
+            e1x = e1_out[q, 1]; e1y = e1_out[q, 2]; e1z = e1_out[q, 3]
+            e2x = e2_out[q, 1]; e2y = e2_out[q, 2]; e2z = e2_out[q, 3]
+
+            v1e = inc_out[q, ce + Int32(1), b] * ph
+            v2e = inc_out[q, ce + Int32(2), b] * ph
+            c1e = -iwo * v2e; c2e = iwo * v1e
+            coe_x += c1e * e1x + c2e * e2x
+            coe_y += c1e * e1y + c2e * e2y
+            coe_z += c1e * e1z + c2e * e2z
+            toe_x += n2o * (v1e * e1x + v2e * e2x)
+            toe_y += n2o * (v1e * e1y + v2e * e2y)
+            toe_z += n2o * (v1e * e1z + v2e * e2z)
+
+            v1h = inc_out[q, ch + Int32(1), b] * ph
+            v2h = inc_out[q, ch + Int32(2), b] * ph
+            c1h = -iwo * v2h; c2h = iwo * v1h
+            coh_x += c1h * e1x + c2h * e2x
+            coh_y += c1h * e1y + c2h * e2y
+            coh_z += c1h * e1z + c2h * e2z
+            toh_x += n2o * (v1h * e1x + v2h * e2x)
+            toh_y += n2o * (v1h * e1y + v2h * e2y)
+            toh_z += n2o * (v1h * e1z + v2h * e2z)
+        end
+
+        # Interior medium leaf disaggregation (for Je and Jh)
+        iwi = Complex{FT}(zero(FT), wave_in)
+        n2i = (wave_in / k) * (wave_in / k)
+        cie_x = zero(CT); cie_y = zero(CT); cie_z = zero(CT)
+        cih_x = zero(CT); cih_y = zero(CT); cih_z = zero(CT)
+        tie_x = zero(CT); tie_y = zero(CT); tie_z = zero(CT)
+        tih_x = zero(CT); tih_y = zero(CT); tih_z = zero(CT)
+        for q in Int32(1):q_in
+            ang = wave_in * (dx_t * dirs_in[q, 1] + dy_t * dirs_in[q, 2] + dz_t * dirs_in[q, 3])
+            ph = Complex{FT}(cos(ang), sin(ang))
+            e1x = e1_in[q, 1]; e1y = e1_in[q, 2]; e1z = e1_in[q, 3]
+            e2x = e2_in[q, 1]; e2y = e2_in[q, 2]; e2z = e2_in[q, 3]
+
+            v1e = inc_in[q, ce + Int32(1), b] * ph
+            v2e = inc_in[q, ce + Int32(2), b] * ph
+            c1e = -iwi * v2e; c2e = iwi * v1e
+            cie_x += c1e * e1x + c2e * e2x
+            cie_y += c1e * e1y + c2e * e2y
+            cie_z += c1e * e1z + c2e * e2z
+            tie_x += n2i * (v1e * e1x + v2e * e2x)
+            tie_y += n2i * (v1e * e1y + v2e * e2y)
+            tie_z += n2i * (v1e * e1z + v2e * e2z)
+
+            v1h = inc_in[q, ch + Int32(1), b] * ph
+            v2h = inc_in[q, ch + Int32(2), b] * ph
+            c1h = -iwi * v2h; c2h = iwi * v1h
+            cih_x += c1h * e1x + c2h * e2x
+            cih_y += c1h * e1y + c2h * e2y
+            cih_z += c1h * e1z + c2h * e2z
+            tih_x += n2i * (v1h * e1x + v2h * e2x)
+            tih_y += n2i * (v1h * e1y + v2h * e2y)
+            tih_z += n2i * (v1h * e1z + v2h * e2z)
+        end
+
+        vex = c_e1 * (m_in2 * cie_x - m_out2 * coe_x) + c_e2 * (tih_x - toh_x)
+        vey = c_e1 * (m_in2 * cie_y - m_out2 * coe_y) + c_e2 * (tih_y - toh_y)
+        vez = c_e1 * (m_in2 * cie_z - m_out2 * coe_z) + c_e2 * (tih_z - toh_z)
+
+        vhx = c_h1 * (tie_x - toe_x) + (cih_x - coh_x)
+        vhy = c_h1 * (tie_y - toe_y) + (cih_y - coh_y)
+        vhz = c_h1 * (tie_z - toe_z) + (cih_z - coh_z)
+
+        t1x = t1_t[ti, 1]; t1y = t1_t[ti, 2]; t1z = t1_t[ti, 3]
+        t2x = t2_t[ti, 1]; t2y = t2_t[ti, 2]; t2z = t2_t[ti, 3]
+
+        r1 = Int32(4) * ti - Int32(3)
+        Y[r1, rhs] += -(t2x * vex + t2y * vey + t2z * vez)
+        Y[r1 + Int32(1), rhs] += t1x * vex + t1y * vey + t1z * vez
+        Y[r1 + Int32(2), rhs] += -(t2x * vhx + t2y * vhy + t2z * vhz)
+        Y[r1 + Int32(3), rhs] += t1x * vhx + t1y * vhy + t1z * vhz
+    end
+end
+
+# ── GPU MLFMA Plan & Action Structs ──────────────────────────────────────────
+
+struct _KAMLFMALevel{FT, AR, AC, AI}
+    polar::Int
+    azimuth::Int
+    n_q::Int
+    n_boxes::Int
+    dirs::AR        # n_q × 3 FT
+    e1s::AR         # n_q × 3 FT
+    e2s::AR         # n_q × 3 FT
+    transfers::AC   # n_q × n_tr Complex{FT}
+    tr_offs::AI     # (n_boxes + 1) Int32
+    tr_sids::AI     # total_tr Int32
+    tr_rows::AI     # total_tr Int32
+end
+
+struct _KAMLFMAResample{AC, A3, AI}
+    n_modes::Int
+    n_child::Int
+    n_parent::Int
+    F_fwd_up::AC        # n_modes × a_child
+    F_inv_up::AC        # a_parent × n_modes
+    mats_up::A3         # p_parent × p_child × n_modes
+    F_fwd_dn::AC        # n_modes × a_parent
+    F_inv_dn::AC        # a_child × n_modes
+    mats_dn::A3         # p_child × p_parent × n_modes
+    phases::AC          # q_parent × n_rels
+    up_src_id::AI       # n_child -> cid (1:n_child)
+    up_rel_id::AI       # n_child -> rel_idx
+    up_dst_offs::AI     # (n_parent + 1) CSR offsets into children
+    up_dst_work::AI     # child work indices per parent
+    up_dst_rel::AI      # rel_idx per child in parent CSR
+    dn_src_id::AI       # n_child -> pid
+    dn_rel_id::AI       # n_child -> rel_idx
+    dn_dst_offs::AI     # (n_child + 1) trivial 1:(n_child+1)
+    dn_dst_work::AI     # 1:n_child
+    dn_dst_rel::AI      # n_child -> rel_idx
+end
+
+struct _KAMLFMAPlan{FT, L, R}
+    wave::FT
+    depth::Int
+    levels::Dict{Int, L}
+    resamples::Dict{Int, R}
+end
+
+function _ka_upload_mlfma_plan(ka::KernelAbstractions.Backend, ::Type{FT},
+        plan) where {FT <: AbstractFloat}
+    CT = Complex{FT}
+    depth = plan.tree.depth
+    levels_pairs = Pair{Int, Any}[]
+    res_pairs = Pair{Int, Any}[]
+
+    for lvl in 2:depth
+        g = plan.levels[lvl]
+        n_q = length(g.dirs)
+        n_b = length(g.tgt_translations)
+        n_tr = length(g.transfers)
+        tr_mat = zeros(CT, n_q, max(1, n_tr))
+        for j in 1:n_tr
+            tr_mat[:, j] .= CT.(g.transfers[j])
+        end
+        tot = sum(length, g.tgt_translations)
+        offs = Vector{Int32}(undef, n_b + 1)
+        sids = Vector{Int32}(undef, max(1, tot))
+        rows = Vector{Int32}(undef, max(1, tot))
+        cur = Int32(1)
+        for tid in 1:n_b
+            offs[tid] = cur
+            for (sid, r_idx) in g.tgt_translations[tid]
+                sids[cur] = Int32(sid)
+                rows[cur] = Int32(r_idx)
+                cur += Int32(1)
+            end
+        end
+        offs[n_b + 1] = cur
+
+        dirs_d = _ka_upload(ka, _ka_pack_vec3(FT, g.dirs))
+        e1_d = _ka_upload(ka, _ka_pack_vec3(FT, g.e1s))
+        e2_d = _ka_upload(ka, _ka_pack_vec3(FT, g.e2s))
+        tr_d = _ka_upload(ka, tr_mat)
+        offs_d = _ka_upload(ka, offs)
+        sids_d = _ka_upload(ka, sids)
+        rows_d = _ka_upload(ka, rows)
+        push!(levels_pairs, lvl => _KAMLFMALevel{FT, typeof(dirs_d), typeof(tr_d), typeof(offs_d)}(
+            g.polar, g.azimuth, n_q, n_b, dirs_d, e1_d, e2_d, tr_d, offs_d, sids_d, rows_d))
+    end
+
+    for lvl in 3:depth
+        cg = plan.levels[lvl]
+        pg = plan.levels[lvl - 1]
+        modes = plan.interp_modes[lvl]
+        nm = length(modes)
+        ac, pc = cg.azimuth, cg.polar
+        ap, pp = pg.azimuth, pg.polar
+
+        # Separable DFT matrices (upward net scale = 1/ac; downward net scale = 1/ac too!)
+        F_fwd_up = Matrix{CT}(undef, nm, ac)
+        F_inv_up = Matrix{CT}(undef, ap, nm)
+        F_fwd_dn = Matrix{CT}(undef, nm, ap)
+        F_inv_dn = Matrix{CT}(undef, ac, nm)
+        @inbounds for (mi, m) in enumerate(modes)
+            for ja in 1:ac
+                ang = -2π * m * (ja - 1) / ac
+                F_fwd_up[mi, ja] = CT(cos(ang), sin(ang))
+                ang_i = 2π * m * (ja - 1) / ac
+                F_inv_dn[ja, mi] = CT(cos(ang_i) / ac, sin(ang_i) / ac)
+            end
+            for ja in 1:ap
+                ang = -2π * m * (ja - 1) / ap
+                F_fwd_dn[mi, ja] = CT(cos(ang), sin(ang))
+                ang_i = 2π * m * (ja - 1) / ap
+                F_inv_up[ja, mi] = CT(cos(ang_i) / ac, sin(ang_i) / ac)
+            end
+        end
+
+        mats_up_h = Array{CT, 3}(undef, pp, pc, nm)
+        mats_dn_h = Array{CT, 3}(undef, pc, pp, nm)
+        for mi in 1:nm
+            mats_up_h[:, :, mi] .= CT.(plan.interp_mats[lvl][mi])
+            mats_dn_h[:, :, mi] .= CT.(plan.interp_mats_t[lvl][mi])
+        end
+
+        rels = plan.shifts[lvl]
+        n_rels = length(rels)
+        qp = length(pg.dirs)
+        ph_mat = Matrix{CT}(undef, qp, n_rels)
+        for ridx in 1:n_rels
+            ph_mat[:, ridx] .= CT.(rels[ridx].phase)
+        end
+
+        poc = plan.parent_of_child[lvl]
+        cop = plan.children_of_parent[lvl]
+        nc = length(poc)
+        np = length(cop)
+        up_src = Int32[cid for cid in 1:nc]
+        up_rel = Int32[poc[cid][2] for cid in 1:nc]
+        dn_src = Int32[poc[cid][1] for cid in 1:nc]
+        dn_rel = up_rel
+
+        up_offs = Vector{Int32}(undef, np + 1)
+        up_work = Vector{Int32}(undef, nc)
+        up_drel = Vector{Int32}(undef, nc)
+        cur = Int32(1)
+        for pid in 1:np
+            up_offs[pid] = cur
+            for (cid, ridx) in cop[pid]
+                up_work[cur] = Int32(cid)
+                up_drel[cur] = Int32(ridx)
+                cur += Int32(1)
+            end
+        end
+        up_offs[np + 1] = cur
+
+        dn_offs = Int32[i for i in 1:(nc + 1)]
+        dn_work = Int32[i for i in 1:nc]
+
+        ffu_d = _ka_upload(ka, F_fwd_up)
+        mu_d = _ka_upload(ka, mats_up_h)
+        us_d = _ka_upload(ka, up_src)
+        push!(res_pairs, lvl => _KAMLFMAResample{typeof(ffu_d), typeof(mu_d), typeof(us_d)}(
+            nm, nc, np,
+            ffu_d, _ka_upload(ka, F_inv_up), mu_d,
+            _ka_upload(ka, F_fwd_dn), _ka_upload(ka, F_inv_dn), _ka_upload(ka, mats_dn_h),
+            _ka_upload(ka, ph_mat),
+            us_d, _ka_upload(ka, up_rel),
+            _ka_upload(ka, up_offs), _ka_upload(ka, up_work), _ka_upload(ka, up_drel),
+            _ka_upload(ka, dn_src), _ka_upload(ka, dn_rel),
+            _ka_upload(ka, dn_offs), _ka_upload(ka, dn_work), _ka_upload(ka, dn_rel)))
+    end
+
+    Ltype = typeof(levels_pairs[1].second)
+    levels_dev = Dict{Int, Ltype}(k => v::Ltype for (k, v) in levels_pairs)
+    Rtype = isempty(res_pairs) ? Nothing : typeof(res_pairs[1].second)
+    res_dev = isempty(res_pairs) ? Dict{Int, Rtype}() :
+              Dict{Int, Rtype}(k => v::Rtype for (k, v) in res_pairs)
+    return _KAMLFMAPlan{FT, Ltype, Rtype}(FT(plan.wave), depth, levels_dev, res_dev)
+end
+
+struct _KASIEMLFMAAction{B, FT, AM, AV, AI, AB, P, MP}
+    ka_backend::B
+    n_nodes::Int
+    n_pub::Int
+    p2::Int
+    q2::Int
+    w_patch::Int
+    k::FT
+    m_out::Complex{FT}
+    m_in::Complex{FT}
+    m_out2::Complex{FT}
+    m_in2::Complex{FT}
+    c_e1::Complex{FT}
+    c_e2::Complex{FT}
+    c_h1::Complex{FT}
+    scale_radius::FT
+    pos_t::AM
+    norm_t::AM
+    t1_t::AM
+    t2_t::AM
+    pos_s::AM
+    norm_s::AM
+    weights_s::AV
+    basis::AM
+    near_offsets::AI
+    near_patches::AI
+    near_blocks::AB
+    leaf_ctrs::AM
+    leaf_src_offs::AI
+    leaf_src_ids::AI
+    node_leaf::AI
+    node_near_grp::AI
+    near_src_offs::AI
+    near_src_ids::AI
+    out_plan::MP
+    in_plan::MP
+    precond::P
+end
+
+function TransitionMatrices._ka_build_mlfma_action(bk::KABackend{B, FT},
+        cpu_op::_SIEMLFMAAction) where {B <: KernelAbstractions.Backend, FT <: AbstractFloat}
+    ka = bk.backend
+    CT = Complex{FT}
+    mesh = cpu_op.mesh
+    pub = cpu_op.pub
+    tree = cpu_op.tree
+    n_nodes = length(mesh.positions)
+    n_pub = length(pub.positions)
+    p2 = mesh.order^2
+    q2 = pub.order^2
+    w_patch = 4 * p2
+    n_patches = length(mesh.patches)
+
+    pos_t = _ka_upload(ka, _ka_pack_vec3(FT, mesh.positions))
+    norm_t = _ka_upload(ka, _ka_pack_vec3(FT, mesh.normals))
+    t1_t = _ka_upload(ka, _ka_pack_vec3(FT, mesh.t1))
+    t2_t = _ka_upload(ka, _ka_pack_vec3(FT, mesh.t2))
+    pos_s = _ka_upload(ka, _ka_pack_vec3(FT, pub.positions))
+    norm_s = _ka_upload(ka, _ka_pack_vec3(FT, pub.normals))
+    weights_s = _ka_upload(ka, FT.(pub.weights))
+    basis = _ka_upload(ka, FT.(pub.basis))
+
+    # Sparse Duffy near-patch difference corrections
+    n_near = sum(length, cpu_op.near_corrs)
+    offs = Vector{Int32}(undef, n_nodes + 1)
+    patches = Vector{Int32}(undef, max(1, n_near))
+    blocks = zeros(CT, 4, w_patch, max(1, n_near))
+    cur = Int32(1)
+    for ti in 1:n_nodes
+        offs[ti] = cur
+        for corr in cpu_op.near_corrs[ti]
+            patches[cur] = Int32(corr.patch_idx)
+            @inbounds for j in 1:w_patch, r in 1:4
+                blocks[r, j, cur] = CT(corr.block[r, j])
+            end
+            cur += Int32(1)
+        end
+    end
+    offs[n_nodes + 1] = cur
+
+    # Octree leaf source CSR & node -> leaf map
+    leaf = tree.levels[tree.depth]
+    nb_leaf = length(leaf.coords)
+    leaf_ctrs = _ka_upload(ka, _ka_pack_vec3(FT, leaf.centers))
+    tot_ls = sum(length, leaf.source_groups)
+    ls_offs = Vector{Int32}(undef, nb_leaf + 1)
+    ls_ids = Vector{Int32}(undef, max(1, tot_ls))
+    cur = Int32(1)
+    for b in 1:nb_leaf
+        ls_offs[b] = cur
+        for si in leaf.source_groups[b]
+            ls_ids[cur] = Int32(si)
+            cur += Int32(1)
+        end
+    end
+    ls_offs[nb_leaf + 1] = cur
+
+    node_leaf = zeros(Int32, n_nodes)
+    for b in 1:nb_leaf
+        for ti in leaf.target_groups[b]
+            node_leaf[ti] = Int32(b)
+        end
+    end
+
+    # Octree leaf-near source CSR & node -> near group map
+    n_grp = length(tree.near)
+    node_ngrp = zeros(Int32, n_nodes)
+    tot_ns = sum(p -> length(p[2]), tree.near; init = 0)
+    ns_offs = Vector{Int32}(undef, n_grp + 1)
+    ns_ids = Vector{Int32}(undef, max(1, tot_ns))
+    cur = Int32(1)
+    for g in 1:n_grp
+        tids, sids = tree.near[g]
+        ns_offs[g] = cur
+        for ti in tids
+            node_ngrp[ti] = Int32(g)
+        end
+        for si in sids
+            ns_ids[cur] = Int32(si)
+            cur += Int32(1)
+        end
+    end
+    ns_offs[n_grp + 1] = cur
+
+    # Normalized Müller coefficients in ComplexF64 on host -> verify finiteness in FT
+    m_out2_64 = cpu_op.m_out * cpu_op.m_out
+    m_in2_64 = cpu_op.m_in * cpu_op.m_in
+    denom64 = m_out2_64 + m_in2_64
+    c_e1 = CT(2.0 / denom64)
+    c_e2 = CT((2.0im * cpu_op.k) / denom64)
+    c_h1 = CT(-im * cpu_op.k)
+    all(isfinite, (c_e1, c_e2, c_h1)) ||
+        throw(ArgumentError("Normalized Müller coefficients overflowed device precision $FT"))
+
+    # Pre-invert Patch-Jacobi diagonal blocks once
+    inv_host = Array{CT, 3}(undef, w_patch, w_patch, n_patches)
+    eye_w = Matrix{ComplexF64}(I, w_patch, w_patch)
+    for pi in 1:n_patches
+        inv_host[:, :, pi] .= CT.(cpu_op.precond.patch_lu[pi] \ eye_w)
+    end
+    patch_inv_dev = _ka_upload(ka, inv_host)
+    precond = _KAPatchJacobi{B, FT, typeof(patch_inv_dev)}(
+        ka, patch_inv_dev, n_patches, w_patch)
+
+    out_plan_d = _ka_upload_mlfma_plan(ka, FT, cpu_op.out_plan)
+    in_plan_d = _ka_upload_mlfma_plan(ka, FT, cpu_op.in_plan)
+
+    return _KASIEMLFMAAction(
+        ka, n_nodes, n_pub, p2, q2, w_patch,
+        FT(cpu_op.k), CT(cpu_op.m_out), CT(cpu_op.m_in), CT(m_out2_64), CT(m_in2_64),
+        c_e1, c_e2, c_h1, FT(mesh.scale_radius),
+        pos_t, norm_t, t1_t, t2_t, pos_s, norm_s, weights_s, basis,
+        _ka_upload(ka, offs), _ka_upload(ka, patches), _ka_upload(ka, blocks),
+        leaf_ctrs, _ka_upload(ka, ls_offs), _ka_upload(ka, ls_ids),
+        _ka_upload(ka, node_leaf), _ka_upload(ka, node_ngrp),
+        _ka_upload(ka, ns_offs), _ka_upload(ka, ns_ids),
+        out_plan_d, in_plan_d, precond)
+end
+
+function _ka_mlfma_sweep_dev(ka::KernelAbstractions.Backend, ::Type{FT},
+        plan::_KAMLFMAPlan{FT}, Je, Jh, pos_s, norm_s, leaf_ctrs,
+        leaf_src_offs, leaf_src_ids, nrhs::Int) where {FT <: AbstractFloat}
+    CT = Complex{FT}
+    depth = plan.depth
+    ncol = 2 * nrhs
+    trans_ch = 2 * ncol
+
+    # 1. Leaf aggregation
+    lleaf = plan.levels[depth]
+    spec_leaf = allocate(ka, CT, lleaf.n_q, trans_ch, lleaf.n_boxes)
+    _ka_mlfma_leaf_agg_kernel!(ka)(spec_leaf, Je, Jh, pos_s, norm_s, leaf_ctrs,
+        leaf_src_offs, leaf_src_ids, lleaf.dirs, lleaf.e1s, lleaf.e2s,
+        plan.wave, Int32(nrhs); ndrange = (lleaf.n_q, lleaf.n_boxes, ncol))
+
+    spectra = Dict{Int, typeof(spec_leaf)}(depth => spec_leaf)
+    incoming = Dict{Int, typeof(spec_leaf)}()
+
+    # 2. Upward resampling (channel-tiled to cap scratch VRAM <= 64 MiB) + translations
+    for lvl in depth:-1:2
+        cur_spec = spectra[lvl]
+        gl = plan.levels[lvl]
+        if lvl > 2
+            pl = plan.levels[lvl - 1]
+            res = plan.resamples[lvl]
+            p_spec = allocate(ka, CT, pl.n_q, trans_ch, pl.n_boxes)
+            bytes_per_col = sizeof(CT) * 3 * res.n_modes * (gl.polar + pl.polar) * res.n_child
+            c_tile = clamp(fld(64 * 1024 * 1024, max(1, bytes_per_col)), 1, ncol)
+            buf_fin = allocate(ka, CT, res.n_modes, gl.polar, 3, res.n_child, c_tile)
+            buf_fout = allocate(ka, CT, res.n_modes, pl.polar, 3, res.n_child, c_tile)
+            for c_first in 1:c_tile:ncol
+                nc = min(c_tile, ncol - c_first + 1)
+                c_off = Int32(c_first - 1)
+                _ka_mlfma_phi_fwd_kernel!(ka)(buf_fin, cur_spec, gl.e1s, gl.e2s,
+                    res.F_fwd_up, res.phases, res.up_src_id, res.up_rel_id,
+                    Int32(gl.azimuth), c_off, false;
+                    ndrange = (res.n_modes, gl.polar, res.n_child, nc))
+                _ka_mlfma_theta_proj_kernel!(ka)(buf_fout, buf_fin, res.mats_up,
+                    Int32(gl.polar);
+                    ndrange = (res.n_modes, pl.polar, res.n_child, nc))
+                _ka_mlfma_phi_inv_accum_kernel!(ka)(p_spec, buf_fout, pl.e1s, pl.e2s,
+                    res.F_inv_up, res.phases, res.up_dst_offs, res.up_dst_work,
+                    res.up_dst_rel, Int32(pl.azimuth), Int32(res.n_modes), c_off, false;
+                    ndrange = (pl.azimuth, pl.polar, pl.n_boxes, nc))
+            end
+            spectra[lvl - 1] = p_spec
+        end
+
+        inc_lvl = allocate(ka, CT, gl.n_q, trans_ch, gl.n_boxes)
+        _ka_mlfma_translate_kernel!(ka)(inc_lvl, cur_spec, gl.transfers,
+            gl.tr_offs, gl.tr_sids, gl.tr_rows;
+            ndrange = (gl.n_q, gl.n_boxes, trans_ch))
+        incoming[lvl] = inc_lvl
+        delete!(spectra, lvl)
+    end
+
+    # 3. Downward anterpolation (channel-tiled to cap scratch VRAM <= 64 MiB)
+    for lvl in 3:depth
+        pl = plan.levels[lvl - 1]
+        cl = plan.levels[lvl]
+        res = plan.resamples[lvl]
+        p_inc = incoming[lvl - 1]
+        c_inc = incoming[lvl]
+
+        bytes_per_col = sizeof(CT) * 3 * res.n_modes * (pl.polar + cl.polar) * res.n_child
+        c_tile = clamp(fld(64 * 1024 * 1024, max(1, bytes_per_col)), 1, ncol)
+        buf_fin = allocate(ka, CT, res.n_modes, pl.polar, 3, res.n_child, c_tile)
+        buf_fout = allocate(ka, CT, res.n_modes, cl.polar, 3, res.n_child, c_tile)
+        for c_first in 1:c_tile:ncol
+            nc = min(c_tile, ncol - c_first + 1)
+            c_off = Int32(c_first - 1)
+            _ka_mlfma_phi_fwd_kernel!(ka)(buf_fin, p_inc, pl.e1s, pl.e2s,
+                res.F_fwd_dn, res.phases, res.dn_src_id, res.dn_rel_id,
+                Int32(pl.azimuth), c_off, true;
+                ndrange = (res.n_modes, pl.polar, res.n_child, nc))
+            _ka_mlfma_theta_proj_kernel!(ka)(buf_fout, buf_fin, res.mats_dn,
+                Int32(pl.polar);
+                ndrange = (res.n_modes, cl.polar, res.n_child, nc))
+            _ka_mlfma_phi_inv_accum_kernel!(ka)(c_inc, buf_fout, cl.e1s, cl.e2s,
+                res.F_inv_dn, res.phases, res.dn_dst_offs, res.dn_dst_work,
+                res.dn_dst_rel, Int32(cl.azimuth), Int32(res.n_modes), c_off, true;
+                ndrange = (cl.azimuth, cl.polar, cl.n_boxes, nc))
+        end
+        delete!(incoming, lvl - 1)
+    end
+
+    return incoming[depth]
+end
+
+function (op::_KASIEMLFMAAction{B, FT})(X_host::AbstractMatrix{ComplexF64}) where {B, FT}
+    ka = op.ka_backend
+    CT = Complex{FT}
+    nrhs = size(X_host, 2)
+    X_dev = _ka_upload(ka, CT.(X_host))
+    Y_dev = allocate(ka, CT, size(X_dev))
+    Je = allocate(ka, CT, op.n_pub, 3, nrhs)
+    Jh = allocate(ka, CT, op.n_pub, 3, nrhs)
+
+    # 1. Interpolate weighted surface densities on GPU
+    _ka_interp_densities_kernel!(ka)(Je, Jh, X_dev, op.t1_t, op.t2_t, op.basis,
+        op.weights_s, Int32(op.p2), Int32(op.q2); ndrange = (op.n_pub, nrhs))
+
+    # 2. Octree leaf-near regional interaction + identity term + sparse Duffy correction
+    r_cut = FT(1e-14) * op.scale_radius
+    inv4pi = inv(FT(4) * FT(π))
+    _ka_mlfma_leaf_near_kernel!(ka)(Y_dev, X_dev, Je, Jh,
+        op.pos_t, op.norm_t, op.t1_t, op.t2_t, op.pos_s, op.norm_s,
+        op.node_near_grp, op.near_src_offs, op.near_src_ids,
+        op.k, op.m_out, op.m_in, op.c_e1, op.c_e2, op.c_h1, r_cut, inv4pi;
+        ndrange = (op.n_nodes, nrhs))
+    _ka_near_corr_kernel!(ka)(Y_dev, X_dev,
+        op.near_offsets, op.near_patches, op.near_blocks, Int32(op.w_patch);
+        ndrange = (op.n_nodes, nrhs))
+
+    # 3. Two-medium MLFMA upward -> translation -> downward sweeps on GPU
+    inc_out = _ka_mlfma_sweep_dev(ka, FT, op.out_plan, Je, Jh, op.pos_s, op.norm_s,
+        op.leaf_ctrs, op.leaf_src_offs, op.leaf_src_ids, nrhs)
+    inc_in = _ka_mlfma_sweep_dev(ka, FT, op.in_plan, Je, Jh, op.pos_s, op.norm_s,
+        op.leaf_ctrs, op.leaf_src_offs, op.leaf_src_ids, nrhs)
+
+    # 4. Fused leaf disaggregation + normalized Müller far-field combination on GPU
+    lo_lvl = op.out_plan.levels[op.out_plan.depth]
+    li_lvl = op.in_plan.levels[op.in_plan.depth]
+    _ka_mlfma_disagg_combine_kernel!(ka)(Y_dev, inc_out, inc_in,
+        op.pos_t, op.t1_t, op.t2_t, op.node_leaf, op.leaf_ctrs,
+        lo_lvl.dirs, lo_lvl.e1s, lo_lvl.e2s,
+        li_lvl.dirs, li_lvl.e1s, li_lvl.e2s,
+        op.out_plan.wave, op.in_plan.wave, op.k,
+        op.m_out2, op.m_in2, op.c_e1, op.c_e2, op.c_h1,
+        Int32(lo_lvl.n_q), Int32(li_lvl.n_q), Int32(nrhs);
+        ndrange = (op.n_nodes, nrhs))
+
+    synchronize(ka)
+    return ComplexF64.(Array(Y_dev))
+end
+
+function TransitionMatrices._sie_solve_rhs(
+        op::Union{_KASingleInterfaceAction{B, FT}, _KATwoInterfaceAction{B, FT},
+            _KASIEMLFMAAction{B, FT}},
+        rhs::Matrix{ComplexF64};
+        gmres_tol::Float64 = FT === Float32 ? 1e-5 : 1e-8,
+        gmres_restart::Int = 40, gmres_maxiter::Int = 200,
+        block_size::Int = 16) where {B, FT}
+    rows, ncols = size(rhs)
+    sol = Matrix{ComplexF64}(undef, rows, ncols)
+    for first in 1:block_size:ncols
+        last = min(first + block_size - 1, ncols)
+        blk = Matrix{ComplexF64}(view(rhs, :, first:last))
+        X_blk, _, _ = _sie_block_gmres(op, blk; precond = op.precond,
+            restart = gmres_restart, maxiter = gmres_maxiter, tol = gmres_tol)
+        sol[:, first:last] .= X_blk
+    end
+    return sol
 end
 
 end # module TransitionMatricesKAExt
