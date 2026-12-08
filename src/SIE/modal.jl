@@ -239,9 +239,6 @@ function _sie_build_and_factor(s::AbstractShape, λ::Real;
         node_order::Int = 5, public_order::Int = 8, near_order::Int = 10,
         cross_order::Int = 10, near_factor::Float64 = 1.6,
         linear_solver::Symbol = :lu, mlfma_depth::Int = 3, mlfma_digits::Int = 6)
-    (linear_solver === :lu || linear_solver === :gmres || linear_solver === :mlfma) ||
-        throw(ArgumentError(
-            "linear_solver must be :lu, :gmres, or :mlfma, got :$linear_solver"))
     k = 2π / Float64(λ)
     if s isa CoreShellShape
         outer_mesh = _sie_build_mesh(s.outer, subdivisions, node_order)

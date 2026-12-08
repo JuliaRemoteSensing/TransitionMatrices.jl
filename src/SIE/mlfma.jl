@@ -706,7 +706,6 @@ end
 
 function (op::_SIEMLFMAAction)(X::AbstractMatrix{ComplexF64})
     Y = Matrix{ComplexF64}(X)
-    op.m_out == op.m_in && return Y
 
     mesh = op.mesh
     pub = op.pub

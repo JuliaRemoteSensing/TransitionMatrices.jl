@@ -234,10 +234,12 @@ end
 end
 
 @testitem "CPU Octree MLFMA (:mlfma) matches dense Müller operator and LU T-matrices" begin
+    using HDF5
     using TransitionMatrices: Spheroid, GaussianRandomSphere, CoreShellShape,
                               SurfaceIntegral, AdaptiveSurfaceIntegral, transition_matrix,
-                              order, _sie_build_mesh, _sie_assemble_self_block,
-                              _sie_build_mlfma, LinearAlgebra
+                              export_tmatrix, load_tmatrix, order, _sie_build_mesh,
+                              _sie_assemble_self_block, _sie_build_mlfma,
+                              _mlfma_spherical_hankel, LinearAlgebra
 
     # 1. Multilevel operator accuracy at k = 10 (depth = 2 and depth = 3)
     sph = Spheroid(1.0, 1.0, 1.311 + 0.0im)
@@ -309,4 +311,29 @@ end
     op_matched = _sie_build_mlfma(mesh_lf, 1000.0, 1.0 + 0.0im, 1.0 + 0.0im;
         public_order = 2, near_order = 4, mlfma_depth = 3, mlfma_digits = 6)
     @test op_matched(X_lf) == X_lf
+
+    # 6. Order-0 Hankel base case and .tmat.h5 metadata export for :mlfma
+    h0 = _mlfma_spherical_hankel(0, 1.0)
+    @test isapprox(h0[1], ComplexF64(sin(1.0), -cos(1.0)); atol = 1e-15)
+    mktempdir() do dir
+        p1 = joinpath(dir, "mlfma.tmat.h5")
+        slv1 = SurfaceIntegral(5; subdivisions = 2, node_order = 3, public_order = 4,
+            near_order = 6, radiation_order = 6, linear_solver = :mlfma,
+            mlfma_depth = 2, mlfma_digits = 6)
+        export_tmatrix(p1, T_ml, λ; shape = sph, solver = slv1)
+        _, meta1 = load_tmatrix(p1)
+        @test meta1.computation["method_parameters"]["linear_solver"] == "mlfma"
+        @test meta1.computation["method_parameters"]["mlfma_depth"] == 2
+        @test meta1.computation["method_parameters"]["mlfma_digits"] == 6
+
+        p2 = joinpath(dir, "amlfma.tmat.h5")
+        slv2 = AdaptiveSurfaceIntegral(; nₛₜₐᵣₜ = 4, nₘₐₓ = 6, step = 2,
+            subdivisions = 2, node_order = 3, public_order = 4, near_order = 6,
+            radiation_order = 6, linear_solver = :mlfma, mlfma_depth = 2, mlfma_digits = 6)
+        export_tmatrix(p2, T_grs_ml, λ; shape = grs, solver = slv2)
+        _, meta2 = load_tmatrix(p2)
+        @test meta2.computation["method_parameters"]["linear_solver"] == "mlfma"
+        @test meta2.computation["method_parameters"]["mlfma_depth"] == 2
+        @test meta2.computation["method_parameters"]["mlfma_digits"] == 6
+    end
 end
