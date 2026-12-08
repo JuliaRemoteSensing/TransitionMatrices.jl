@@ -387,6 +387,8 @@ function transition_matrix(s::AbstractShape, λ, slv::IITM;
     if slv.Nφ === nothing
         return transition_matrix_iitm(s, λ, slv.nₘₐₓ, slv.Nr, slv.Nϑ; rₘᵢₙ, backend, dist)
     else
+        dist_size(dist) == 1 || throw(ArgumentError(
+            "Distributed execution (`dist_size(dist) > 1`) for IITM currently supports axisymmetric shapes only; pass `SerialDistribution()` for nfold/arbitrary IITM"))
         return transition_matrix_iitm(s, λ, slv.nₘₐₓ, slv.Nr, slv.Nϑ, slv.Nφ; rₘᵢₙ, backend)
     end
 end

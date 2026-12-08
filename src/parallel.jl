@@ -130,6 +130,35 @@ function dist_allgather_cols!(dst::Matrix{T}, src::Matrix{T},
     return dst
 end
 
+# Pack a collection of matrix blocks (zeroing unowned entries), perform ONE
+# batched `dist_allreduce!`, and unpack back in place (avoids N separate MPI
+# round-trips for axisymmetric m-mode blocks).
+function dist_allreduce_blocks!(blocks::AbstractVector{Matrix{T}},
+        owned::AbstractSet{Int}, indices::AbstractVector{Int},
+        d::AbstractDistribution) where {T}
+    dist_size(d) == 1 && return blocks
+    total = sum(length(blocks[idx]) for idx in indices; init = 0)
+    flat = zeros(T, total)
+    pos = 1
+    for idx in indices
+        blk = blocks[idx]
+        n = length(blk)
+        if idx in owned
+            copyto!(flat, pos, blk, 1, n)
+        end
+        pos += n
+    end
+    dist_allreduce!(flat, +, d)
+    pos = 1
+    for idx in indices
+        blk = blocks[idx]
+        n = length(blk)
+        copyto!(blk, 1, flat, pos, n)
+        pos += n
+    end
+    return blocks
+end
+
 @testitem "Distributed MPI abstraction: partition helpers and real 3-rank MPI.mpiexec verification" begin
     using MPI
     using TransitionMatrices: SerialDistribution, MPIDistribution, mpi_distribution,
@@ -227,7 +256,10 @@ end
         path = joinpath(dir, "test_mpi_3ranks.jl")
         write(path, script)
         proj = dirname(Base.active_project())
-        cmd = `$(MPI.mpiexec()) -n 3 $(Base.julia_cmd()) --startup-file=no --project=$proj $path`
+        cov_opt = Base.JLOptions().code_coverage
+        cov_flag = cov_opt == 1 ? "--code-coverage=user" :
+                   cov_opt == 2 ? "--code-coverage=all" : "--code-coverage=none"
+        cmd = `$(MPI.mpiexec()) -n 3 $(Base.julia_cmd()) --startup-file=no $cov_flag --project=$proj $path`
         @test success(run(cmd))
     end
 
@@ -257,13 +289,15 @@ end
     @test dist_cyclic_indices(0:4, md1_mock) == [1, 3]
 
     # Exercise multi-rank solver dispatch paths in-process (EBCM, IITM, SIE, Adaptive SIE)
-    using TransitionMatrices: Spheroid, EBCM, IITM, SurfaceIntegral,
+    using TransitionMatrices: Spheroid, Prism, EBCM, IITM, SurfaceIntegral,
                               AdaptiveSurfaceIntegral, transition_matrix, prepare_sie
     sph_m = Spheroid(1.0, 1.5, 1.4 + 0.01im)
     @test transition_matrix(sph_m, 2π, EBCM(3, 24); dist = md0) isa
           TransitionMatrices.AxisymmetricTransitionMatrix
     @test transition_matrix(sph_m, 2π, IITM(3, 8, 16); dist = md0) isa
           TransitionMatrices.AxisymmetricTransitionMatrix
+    @test_throws ArgumentError transition_matrix(Prism(4, 1.0, 1.5, 1.4 + 0.01im), 2π,
+        IITM(3, 6, 12, 12); dist = md0)
     prep_m = prepare_sie(sph_m, 2π, SurfaceIntegral(2; subdivisions = 1, node_order = 3,
         public_order = 4, near_order = 4, radiation_order = 4, linear_solver = :lu))
     @test transition_matrix(prep_m, 2; dist = md0) isa TransitionMatrices.TransitionMatrix

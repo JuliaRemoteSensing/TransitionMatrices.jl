@@ -214,12 +214,8 @@ function transition_matrix_iitm(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐ
     end
 
     if my_m_set !== nothing
-        for m in 0:nₘₐₓ
-            if !(m in my_m_set)
-                fill!(Ts[m + 1], zero(CT))
-            end
-            dist_allreduce!(Ts[m + 1], +, dist)
-        end
+        owned_slots = Set(m + 1 for m in my_m_set)
+        dist_allreduce_blocks!(Ts, owned_slots, collect(1:(nₘₐₓ + 1)), dist)
     end
 
     for m in 0:nₘₐₓ
