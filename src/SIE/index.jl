@@ -10,6 +10,7 @@
 include("mesh.jl")
 include("kernels.jl")
 include("assembly.jl")
+include("iterative.jl")
 include("modal.jl")
 
 @testitem "SurfaceIntegral matches bhmie, bhcoat, EBCM spheroid, and GaussianRandomSphere IITM" begin
@@ -161,4 +162,72 @@ end
               "SIE, Adaptive Normalized Müller Surface Integral Equation"
         @test meta2.computation["method_parameters"]["requested_nmax"] == 4
     end
+end
+
+@testitem "Matrix-free SIE + Patch-Jacobi + Block-GMRES matches dense LU" begin
+    using TransitionMatrices: Spheroid, GaussianRandomSphere, CoreShellShape,
+                              SurfaceIntegral, AdaptiveSurfaceIntegral, transition_matrix,
+                              order, _sie_build_mesh, _sie_assemble_self_block,
+                              _sie_build_matrix_free, _sie_block_gmres, LinearAlgebra
+
+    λ = 2π
+    sph = Spheroid(1.0, 1.0, 1.5 + 0.02im)
+
+    # 1. Exact operator identity: matrix-free op(X) == dense A * X to machine epsilon
+    mesh = _sie_build_mesh(sph, 1, 3)
+    A = _sie_assemble_self_block(mesh, 1.0, 1.0 + 0.0im, 1.5 + 0.02im;
+        public_order = 4, near_order = 6)
+    op = _sie_build_matrix_free(mesh, 1.0, 1.0 + 0.0im, 1.5 + 0.02im;
+        public_order = 4, near_order = 6)
+    X_test = [ComplexF64(sin(i + 0.3j), cos(0.7i - j)) for i in 1:size(A, 1), j in 1:4]
+    @test LinearAlgebra.norm(op(X_test) - A * X_test) / LinearAlgebra.norm(A * X_test) < 1e-13
+
+    # 2. Rank-deflated Block-GMRES handles dependent and zero RHS columns cleanly
+    b1 = A * X_test[:, 1]
+    B_dep = hcat(b1, 2.0 .* b1, zeros(ComplexF64, size(A, 1)))
+    X_dep, _, rel_dep = _sie_block_gmres(op, B_dep; precond = op.precond, tol = 1e-9)
+    @test rel_dep ≤ 1e-9
+    @test LinearAlgebra.norm(X_dep[:, 1] - X_test[:, 1]) / LinearAlgebra.norm(X_test[:, 1]) < 1e-8
+    @test LinearAlgebra.norm(X_dep[:, 2] - 2.0 .* X_test[:, 1]) / LinearAlgebra.norm(2.0 .* X_test[:, 1]) < 1e-8
+    @test LinearAlgebra.norm(X_dep[:, 3]) < 1e-9
+
+    # 3. Single-interface sphere: :gmres matches :lu
+    T_lu = transition_matrix(sph, λ, SurfaceIntegral(4; subdivisions = 1, node_order = 3,
+        public_order = 4, near_order = 6, radiation_order = 6, linear_solver = :lu))
+    T_gm = transition_matrix(sph, λ, SurfaceIntegral(4; subdivisions = 1, node_order = 3,
+        public_order = 4, near_order = 6, radiation_order = 6, linear_solver = :gmres,
+        gmres_tol = 1e-9))
+    @test maximum(abs, T_gm.container .- T_lu.container) / maximum(abs, T_lu.container) < 1e-7
+
+    # 4. Two-interface CoreShellShape: :gmres matches :lu
+    cs = CoreShellShape(Spheroid(1.0, 1.0, 1.311 + 0.0im), 0.4, 1.6 + 0.02im)
+    T_cs_lu = transition_matrix(cs, λ, SurfaceIntegral(4; subdivisions = 1,
+        inner_subdivisions = 1, node_order = 3, public_order = 4, near_order = 6,
+        cross_order = 6, radiation_order = 6, linear_solver = :lu))
+    T_cs_gm = transition_matrix(cs, λ, SurfaceIntegral(4; subdivisions = 1,
+        inner_subdivisions = 1, node_order = 3, public_order = 4, near_order = 6,
+        cross_order = 6, radiation_order = 6, linear_solver = :gmres, gmres_tol = 1e-9))
+    @test maximum(abs, T_cs_gm.container .- T_cs_lu.container) / maximum(abs, T_cs_lu.container) < 1e-7
+
+    # 5. AdaptiveSurfaceIntegral with :gmres matches :lu on GaussianRandomSphere
+    triplets = [(2, -2, 0.7835), (2, 0, 0.4050), (2, 1, -1.0760), (3, -1, 0.2500)]
+    grs = GaussianRandomSphere(1.0, 0.06, triplets, 1.311 + 0.01im)
+    T_grs_lu = transition_matrix(grs, λ, AdaptiveSurfaceIntegral(; nₛₜₐᵣₜ = 3, nₘₐₓ = 5,
+        step = 2, subdivisions = 1, node_order = 3, public_order = 4, near_order = 6,
+        radiation_order = 6, rtol_Csca = 1e-2, rtol_Cext = 1e-2, atol_g = 1e-2,
+        linear_solver = :lu))
+    T_grs_gm = transition_matrix(grs, λ, AdaptiveSurfaceIntegral(; nₛₜₐᵣₜ = 3, nₘₐₓ = 5,
+        step = 2, subdivisions = 1, node_order = 3, public_order = 4, near_order = 6,
+        radiation_order = 6, rtol_Csca = 1e-2, rtol_Cext = 1e-2, atol_g = 1e-2,
+        linear_solver = :gmres, gmres_tol = 1e-9))
+    @test order(T_grs_gm) == order(T_grs_lu)
+    @test maximum(abs, T_grs_gm.container .- T_grs_lu.container) / maximum(abs, T_grs_lu.container) < 1e-7
+
+    # 6. Validation of linear_solver and GMRES parameters
+    @test_throws ArgumentError transition_matrix(sph, λ,
+        SurfaceIntegral(2; linear_solver = :unknown))
+    @test_throws ArgumentError transition_matrix(sph, λ,
+        SurfaceIntegral(2; linear_solver = :gmres, gmres_tol = 0.0))
+    @test_throws ArgumentError transition_matrix(sph, λ,
+        SurfaceIntegral(2; linear_solver = :gmres, block_size = 0))
 end

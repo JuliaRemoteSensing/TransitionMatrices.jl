@@ -287,7 +287,8 @@ function _solver_computation_spec(slv::SurfaceIntegral, ::AbstractTransitionMatr
         "node_order" => Int64(slv.node_order),
         "public_order" => Int64(slv.public_order),
         "near_order" => Int64(slv.near_order),
-        "radiation_order" => Int64(slv.radiation_order)
+        "radiation_order" => Int64(slv.radiation_order),
+        "linear_solver" => String(slv.linear_solver)
     ]
     return (; method = "SIE, Normalized Müller Surface Integral Equation", params)
 end
@@ -299,7 +300,8 @@ function _solver_computation_spec(slv::AdaptiveSurfaceIntegral, 𝐓::AbstractTr
         "node_order" => Int64(slv.node_order),
         "public_order" => Int64(slv.public_order),
         "near_order" => Int64(slv.near_order),
-        "radiation_order" => Int64(slv.radiation_order)
+        "radiation_order" => Int64(slv.radiation_order),
+        "linear_solver" => String(slv.linear_solver)
     ]
     slv.nₘₐₓ > 0 && push!(params, "requested_nmax" => Int64(slv.nₘₐₓ))
     return (; method = "SIE, Adaptive Normalized Müller Surface Integral Equation", params)
