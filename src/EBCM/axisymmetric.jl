@@ -890,3 +890,16 @@ end
         end
     end
 end
+
+@testitem "EBCM stable = true works on extended-precision Double64 spheroids" begin
+    using DoubleFloats: Double64
+    using TransitionMatrices: Spheroid, transition_matrix
+
+    s = Spheroid(Double64(1.0), Double64(2.0), Complex{Double64}(Double64(1.5), Double64(0.01)))
+    λ = 2 * Double64(π)
+    T_std = transition_matrix(s, λ, 4, 24; stable = false)
+    T_st = transition_matrix(s, λ, 4, 24; stable = true)
+    for m in 0:4
+        @test all(isapprox.(T_st.𝐓[m + 1], T_std.𝐓[m + 1]; rtol = 1e-12, atol = 1e-14))
+    end
+end
