@@ -198,6 +198,7 @@ end
     @test dist_size(md1) == 1
     @test dist_allreduce!(buf, +, md1) === buf
     @test dist_allgather_cols!(dst, src, [2], md1) == src
+    @test_throws DimensionMismatch dist_allgather_cols!(zeros(3, 2), src, [2], md1)
 
     # 3. Real 3-process MPI end-to-end verification against SerialDistribution
     script = """
@@ -320,5 +321,9 @@ end
     @test transition_matrix(sph_m, 2π, AdaptiveSurfaceIntegral(; nₛₜₐᵣₜ = 1, nₘₐₓ = 2,
         step = 1, subdivisions = 1, node_order = 3, public_order = 4, near_order = 4,
         radiation_order = 4, linear_solver = :lu); dist = md0) isa
+          TransitionMatrices.TransitionMatrix
+    @test transition_matrix(sph_m, 2π, AdaptiveSurfaceIntegral(; nₛₜₐᵣₜ = 1, nₘₐₓ = 2,
+        step = 1, subdivisions = 1, node_order = 3, public_order = 4, near_order = 4,
+        radiation_order = 4, linear_solver = :lu); dist = _MockDist(3, 4)) isa
           TransitionMatrices.TransitionMatrix
 end
