@@ -377,17 +377,26 @@ end
     bk64 = gpu_backend(KernelAbstractions.CPU())
     @test bk64 isa KABackend && backend_precision(bk64) === Float64
     @test_throws ArgumentError gpu_backend(KernelAbstractions.CPU(); precision = Int)
+    @test_throws ArgumentError gpu_backend(KernelAbstractions.CPU(); precision = Float16)
+    @test_throws ArgumentError gpu_backend(KernelAbstractions.CPU(); precision = 32)
+    @test_throws ArgumentError prepare_sie(sph, λ, SurfaceIntegral(2); backend = bk64)
+    @test_throws ArgumentError transition_matrix(sph, λ,
+        SurfaceIntegral(2; linear_solver = :mixed_lu, gmres_tol = NaN))
 
     prep_ka64 = prepare_sie(sph, λ, SurfaceIntegral(4; subdivisions = 1, node_order = 3,
         public_order = 4, near_order = 6, radiation_order = 6, linear_solver = :gmres,
         gmres_tol = 1e-9); backend = bk64)
+    @test occursin("_KASingleInterfaceAction", string(typeof(prep_ka64.solver_op)))
+    @test prep_ka64.solver_op.k isa Float64
     T_ka64 = transition_matrix(prep_ka64, 4)
     @test maximum(abs, T_ka64.container .- T_lu.container) / maximum(abs, T_lu.container) < 1e-7
 
-    T_cs_ka64 = transition_matrix(cs, λ, SurfaceIntegral(4; subdivisions = 1,
+    prep_cs64 = prepare_sie(cs, λ, SurfaceIntegral(4; subdivisions = 1,
         inner_subdivisions = 1, node_order = 3, public_order = 4, near_order = 6,
         cross_order = 6, radiation_order = 6, linear_solver = :gmres, gmres_tol = 1e-9);
         backend = bk64)
+    @test occursin("_KATwoInterfaceAction", string(typeof(prep_cs64.solver_op)))
+    T_cs_ka64 = transition_matrix(prep_cs64, 4)
     @test maximum(abs, T_cs_ka64.container .- T_cs_lu.container) /
           maximum(abs, T_cs_lu.container) < 1e-7
 
@@ -408,14 +417,24 @@ end
     # 4. KernelAbstractions Float32 path (exercises Metal-compatible pure-Float32 kernels)
     bk32 = gpu_backend(KernelAbstractions.CPU(); precision = Float32)
     @test backend_precision(bk32) === Float32
-    T_ka32 = transition_matrix(sph, λ, SurfaceIntegral(4; subdivisions = 1, node_order = 3,
-        public_order = 4, near_order = 6, radiation_order = 6, linear_solver = :gmres);
-        backend = bk32)
+    prep_ka32 = prepare_sie(sph, λ, SurfaceIntegral(4; subdivisions = 1, node_order = 3,
+        public_order = 4, near_order = 6, radiation_order = 6, linear_solver = :gmres,
+        gmres_tol = 1e-5); backend = bk32)
+    @test occursin("_KASingleInterfaceAction", string(typeof(prep_ka32.solver_op)))
+    @test prep_ka32.solver_op.k isa Float32
+    T_ka32 = transition_matrix(prep_ka32, 4)
     @test maximum(abs, T_ka32.container .- T_lu.container) / maximum(abs, T_lu.container) < 2e-4
+
+    # Tighter-than-1e-5 gmres_tol on Float32 emits a warning
+    @test_logs (:warn, r"Float32 KA backend relaxing gmres_tol") transition_matrix(sph, λ,
+        SurfaceIntegral(2; subdivisions = 1, node_order = 3, public_order = 4,
+            near_order = 4, radiation_order = 4, linear_solver = :gmres, gmres_tol = 1e-8);
+        backend = bk32)
 
     T_cs_ka32 = transition_matrix(cs, λ, SurfaceIntegral(4; subdivisions = 1,
         inner_subdivisions = 1, node_order = 3, public_order = 4, near_order = 6,
-        cross_order = 6, radiation_order = 6, linear_solver = :gmres); backend = bk32)
+        cross_order = 6, radiation_order = 6, linear_solver = :gmres, gmres_tol = 1e-5);
+        backend = bk32)
     @test maximum(abs, T_cs_ka32.container .- T_cs_lu.container) /
           maximum(abs, T_cs_lu.container) < 2e-4
 

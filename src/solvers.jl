@@ -121,7 +121,8 @@ projects surface traces onto Mishchenko VSWFs to return a `TransitionMatrix`.
   iterative refinement (half the factorization memory, full `Float64` accuracy);
 - `:gmres`: matrix-free direct far-field action + Patch-Jacobi right
   preconditioner + rank-deflated Block-GMRES (supports `backend = gpu_backend(...)`
-  via `KernelAbstractions.jl` on CUDA, AMDGPU, Metal, and CPU);
+  via `KernelAbstractions.jl` on CUDA, AMDGPU, Metal, and CPU; on `Float32`
+  backends such as Metal, `gmres_tol` is floored at `1e-5`);
 - `:mlfma`: octree Multilevel Fast Multipole Algorithm (`O(N log N)` far-field
   action) + Patch-Jacobi + Block-GMRES. Requires a single-interface scatterer
   with strictly positive real refractive index (`real(m) > 0, imag(m) == 0`),
@@ -288,7 +289,7 @@ function prepare_sie(s::AbstractShape, λ,
         slv::Union{SurfaceIntegral, AdaptiveSurfaceIntegral};
         backend::AbstractComputeBackend = CPUBackend())
     _sie_validate_gmres_opts(slv.linear_solver, slv.gmres_tol, slv.gmres_restart,
-        slv.gmres_maxiter, slv.block_size, slv.mlfma_depth, slv.mlfma_digits)
+        slv.gmres_maxiter, slv.block_size, slv.mlfma_depth, slv.mlfma_digits, backend)
     outer_mesh, m_shell, solver_op, d_out, d_tot, k = _sie_build_and_factor(s, λ;
         subdivisions = slv.subdivisions,
         inner_subdivisions = slv.inner_subdivisions,

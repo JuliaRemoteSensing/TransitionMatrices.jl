@@ -49,7 +49,10 @@ Wrap any `KernelAbstractions.Backend` (e.g. `Metal.MetalBackend()`,
 
 When `precision === nothing`, automatically selects `Float64` if the device
 supports 64-bit floating-point arithmetic (`KernelAbstractions.supports_float64`),
-and `Float32` otherwise (for example, Apple Silicon `MetalBackend()`).
+and `Float32` otherwise (for example, Apple Silicon `MetalBackend()`). Only
+`Float32` and `Float64` are supported; on `Float32` backends, iterative SIE
+solves enforce an effective GMRES tolerance floor of `1e-5` (emitting a warning
+if a tighter `gmres_tol` is requested).
 
 Requires `using KernelAbstractions` to load `TransitionMatricesKAExt`.
 """

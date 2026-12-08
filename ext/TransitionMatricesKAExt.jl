@@ -14,8 +14,8 @@ function TransitionMatrices.gpu_backend(ka_backend::KernelAbstractions.Backend;
     FT = if precision === nothing
         KernelAbstractions.supports_float64(ka_backend) ? Float64 : Float32
     else
-        precision <: AbstractFloat ||
-            throw(ArgumentError("precision must be a floating-point type (e.g. Float32 or Float64)"))
+        (precision === Float32 || precision === Float64) ||
+            throw(ArgumentError("precision must be Float32 or Float64, got $(repr(precision))"))
         if precision === Float64 && !KernelAbstractions.supports_float64(ka_backend)
             throw(ArgumentError(
                 "Backend $(typeof(ka_backend)) does not support Float64; pass `precision = Float32` or omit `precision`"))
@@ -125,7 +125,7 @@ end
     first = e_4π * (im_u * phase - one(FT))
     second = e_4π * (FT(3) - FT(3) * im_u * phase - phase * phase)
     inv_r2 = inv(r * r)
-    inv_ks2r3 = _ka_cinv(ks * ks * (r * r * r))
+    inv_ks2r3 = _ka_cinv(phase * phase) / r
     grad_w = first * inv_r2
     q_id = e_4π / r + first * inv_ks2r3
     q_rad = second * inv_ks2r3
@@ -414,6 +414,9 @@ struct _KASingleInterfaceAction{B, FT, AM, AV, AI, AB, P}
     k::FT
     m_out::Complex{FT}
     m_in::Complex{FT}
+    c_e1::Complex{FT}
+    c_e2::Complex{FT}
+    c_h1::Complex{FT}
     scale_radius::FT
     pos_t::AM
     norm_t::AM
@@ -481,18 +484,28 @@ function TransitionMatrices._ka_build_sie_action(bk::KABackend{B, FT},
     end
     offs[n_nodes + 1] = cur
 
-    # Pre-invert diagonal patch LU blocks on CPU once, upload to device
+    # Compute normalized Müller coefficients in ComplexF64 on host and verify finiteness in FT
+    denom64 = cpu_op.m_out * cpu_op.m_out + cpu_op.m_in * cpu_op.m_in
+    c_e1 = CT(2.0 / denom64)
+    c_e2 = CT((2.0im * cpu_op.k) / denom64)
+    c_h1 = CT(-im * cpu_op.k)
+    all(isfinite, (c_e1, c_e2, c_h1)) ||
+        throw(ArgumentError("Normalized Müller coefficients overflowed device precision $FT"))
+
+    # Pre-invert diagonal patch LU blocks on CPU once, upload to device once
     inv_host = Array{CT, 3}(undef, w_patch, w_patch, n_patches)
     eye_w = Matrix{ComplexF64}(I, w_patch, w_patch)
     for pi in 1:n_patches
         inv_host[:, :, pi] .= CT.(cpu_op.precond.patch_lu[pi] \ eye_w)
     end
-    precond = _KAPatchJacobi{B, FT, typeof(_ka_upload(ka, inv_host))}(
-        ka, _ka_upload(ka, inv_host), n_patches, w_patch)
+    patch_inv_dev = _ka_upload(ka, inv_host)
+    precond = _KAPatchJacobi{B, FT, typeof(patch_inv_dev)}(
+        ka, patch_inv_dev, n_patches, w_patch)
 
     return _KASingleInterfaceAction(
         ka, n_nodes, n_pub, p2, q2, w_patch,
-        FT(cpu_op.k), CT(cpu_op.m_out), CT(cpu_op.m_in), FT(mesh.scale_radius),
+        FT(cpu_op.k), CT(cpu_op.m_out), CT(cpu_op.m_in), c_e1, c_e2, c_h1,
+        FT(mesh.scale_radius),
         pos_t, norm_t, t1_t, t2_t, pos_s, norm_s, weights_s, basis,
         _ka_upload(ka, offs), _ka_upload(ka, patches), _ka_upload(ka, blocks),
         precond)
@@ -512,17 +525,13 @@ function _ka_apply_single_dev!(Y_dev, X_dev, op::_KASingleInterfaceAction{B, FT}
     _ka_interp_densities_kernel!(ka)(Je, Jh, X_dev, op.t1_t, op.t2_t, op.basis,
         op.weights_s, Int32(op.p2), Int32(op.q2); ndrange = (op.n_pub, nrhs))
 
-    denom = op.m_out * op.m_out + op.m_in * op.m_in
-    c_e1 = CT(FT(2)) / denom
-    c_e2 = (Complex{FT}(zero(FT), FT(2) * op.k)) / denom
-    c_h1 = Complex{FT}(zero(FT), -op.k)
-    r_cut = (FT === Float32 ? FT(1e-6) : FT(1e-14)) * op.scale_radius
+    r_cut = FT(1e-14) * op.scale_radius
     inv4pi = inv(FT(4) * FT(π))
 
     _ka_regional_far_kernel!(ka)(Y_dev, X_dev, Je, Jh,
         op.pos_t, op.norm_t, op.t1_t, op.t2_t, op.pos_s, op.norm_s,
-        op.k, op.m_out, op.m_in, c_e1, c_e2, c_h1, r_cut, inv4pi, Int32(op.n_pub);
-        ndrange = (op.n_nodes, nrhs))
+        op.k, op.m_out, op.m_in, op.c_e1, op.c_e2, op.c_h1, r_cut, inv4pi,
+        Int32(op.n_pub); ndrange = (op.n_nodes, nrhs))
 
     _ka_near_corr_kernel!(ka)(Y_dev, X_dev,
         op.near_offsets, op.near_patches, op.near_blocks, Int32(op.w_patch);
@@ -571,7 +580,12 @@ struct _KATwoInterfaceAction{B, FT, O1, O2, AM, AV, P}
     in_q2_c::Int
     k::FT
     m_shell::Complex{FT}
-    m_core::Complex{FT}
+    c_e1_o::Complex{FT}
+    c_e2_o::Complex{FT}
+    c_h1_o::Complex{FT}
+    c_e1_i::Complex{FT}
+    c_e2_i::Complex{FT}
+    c_h1_i::Complex{FT}
     d0::Int
     precond::P
 end
@@ -583,6 +597,18 @@ function TransitionMatrices._ka_build_sie_two_interface_action(bk::KABackend{B, 
         d0::Int) where {B <: KernelAbstractions.Backend, FT <: AbstractFloat}
     ka = bk.backend
     CT = Complex{FT}
+    ms2_64 = m_shell * m_shell
+    scale_o64 = 2.0 * ms2_64 / (one(ComplexF64) + ms2_64)
+    scale_i64 = 2.0 * ms2_64 / (ms2_64 + m_core * m_core)
+    c_e1_o = CT(-scale_o64)
+    c_e2_o = CT(-scale_o64 * (im * k))
+    c_h1_o = CT(im * k * ms2_64)
+    c_e1_i = CT(scale_i64)
+    c_e2_i = CT(scale_i64 * (im * k))
+    c_h1_i = CT(-im * k * ms2_64)
+    all(isfinite, (c_e1_o, c_e2_o, c_h1_o, c_e1_i, c_e2_i, c_h1_i)) ||
+        throw(ArgumentError("Cross-interface Müller coefficients overflowed device precision $FT"))
+
     out_op = TransitionMatrices._ka_build_sie_action(bk, out_cpu)
     in_op = TransitionMatrices._ka_build_sie_action(bk, in_cpu)
     precond = _KATwoInterfacePrecond(out_op.precond, in_op.precond, d0)
@@ -598,7 +624,7 @@ function TransitionMatrices._ka_build_sie_two_interface_action(bk::KABackend{B, 
         _ka_upload(ka, FT.(in_cross.weights)),
         _ka_upload(ka, FT.(in_cross.basis)),
         in_cross.order^2,
-        FT(k), CT(m_shell), CT(m_core), d0, precond)
+        FT(k), CT(m_shell), c_e1_o, c_e2_o, c_h1_o, c_e1_i, c_e2_i, c_h1_i, d0, precond)
 end
 
 function (op::_KATwoInterfaceAction{B, FT})(X_host::AbstractMatrix{ComplexF64}) where {B, FT}
@@ -617,8 +643,6 @@ function (op::_KATwoInterfaceAction{B, FT})(X_host::AbstractMatrix{ComplexF64}) 
     _ka_apply_single_dev!(Y_in, X_in, op.in_op)
 
     inv4pi = inv(FT(4) * FT(π))
-    im_u = Complex{FT}(zero(FT), one(FT))
-    ms2 = op.m_shell * op.m_shell
 
     # Cross outer <- inner (sgn = -1)
     n_in_c = length(op.in_w_c)
@@ -627,12 +651,10 @@ function (op::_KATwoInterfaceAction{B, FT})(X_host::AbstractMatrix{ComplexF64}) 
     _ka_interp_densities_kernel!(ka)(Je_in, Jh_in, X_in, op.in_op.t1_t, op.in_op.t2_t,
         op.in_basis_c, op.in_w_c, Int32(op.in_op.p2), Int32(op.in_q2_c);
         ndrange = (n_in_c, nrhs))
-    denom_o = one(CT) + ms2
-    scale_o = FT(2) * ms2 / denom_o
     _ka_cross_kernel!(ka)(Y_out, Je_in, Jh_in,
         op.out_op.pos_t, op.out_op.norm_t, op.out_op.t1_t, op.out_op.t2_t,
         op.in_pos_c, op.in_norm_c, op.k, op.m_shell,
-        -scale_o, -scale_o * (im_u * op.k), im_u * op.k * ms2, -one(CT),
+        op.c_e1_o, op.c_e2_o, op.c_h1_o, -one(CT),
         inv4pi, Int32(n_in_c); ndrange = (op.out_op.n_nodes, nrhs))
 
     # Cross inner <- outer (sgn = +1)
@@ -642,12 +664,10 @@ function (op::_KATwoInterfaceAction{B, FT})(X_host::AbstractMatrix{ComplexF64}) 
     _ka_interp_densities_kernel!(ka)(Je_out, Jh_out, X_out, op.out_op.t1_t, op.out_op.t2_t,
         op.out_basis_c, op.out_w_c, Int32(op.out_op.p2), Int32(op.out_q2_c);
         ndrange = (n_out_c, nrhs))
-    denom_i = ms2 + op.m_core * op.m_core
-    scale_i = FT(2) * ms2 / denom_i
     _ka_cross_kernel!(ka)(Y_in, Je_out, Jh_out,
         op.in_op.pos_t, op.in_op.norm_t, op.in_op.t1_t, op.in_op.t2_t,
         op.out_pos_c, op.out_norm_c, op.k, op.m_shell,
-        scale_i, scale_i * (im_u * op.k), -im_u * op.k * ms2, one(CT),
+        op.c_e1_i, op.c_e2_i, op.c_h1_i, one(CT),
         inv4pi, Int32(n_out_c); ndrange = (op.in_op.n_nodes, nrhs))
 
     synchronize(ka)
@@ -665,7 +685,7 @@ function TransitionMatrices._sie_solve_rhs(
         gmres_maxiter::Int = 200, block_size::Int = 16) where {B, FT}
     eff_tol = FT === Float32 ? max(gmres_tol, 1e-5) : gmres_tol
     if eff_tol > gmres_tol
-        @debug "Float32 KA backend clamping gmres_tol from $gmres_tol to $eff_tol"
+        @warn "Float32 KA backend relaxing gmres_tol from $gmres_tol to $eff_tol (Float32 hardware precision floor)"
     end
     rows, ncols = size(rhs)
     sol = Matrix{ComplexF64}(undef, rows, ncols)

@@ -268,6 +268,10 @@ function _sie_build_and_factor(s::AbstractShape, λ::Real;
         cross_order::Int = 10, near_factor::Float64 = 1.6,
         linear_solver::Symbol = :lu, mlfma_depth::Int = 3, mlfma_digits::Int = 6,
         backend::AbstractComputeBackend = CPUBackend())
+    if backend isa KABackend && linear_solver !== :gmres
+        throw(ArgumentError(
+            "KABackend currently supports `linear_solver = :gmres` only (got `:$linear_solver`); pass `linear_solver = :gmres` or `backend = CPUBackend()`"))
+    end
     k = 2π / Float64(λ)
     if s isa CoreShellShape
         outer_mesh = _sie_build_mesh(s.outer, subdivisions, node_order)
@@ -345,14 +349,21 @@ end
 
 function _sie_validate_gmres_opts(linear_solver::Symbol, gmres_tol::Float64,
         gmres_restart::Int, gmres_maxiter::Int, block_size::Int,
-        mlfma_depth::Int, mlfma_digits::Int)
+        mlfma_depth::Int, mlfma_digits::Int,
+        backend::AbstractComputeBackend = CPUBackend())
     (linear_solver === :lu || linear_solver === :mixed_lu ||
      linear_solver === :gmres || linear_solver === :mlfma) ||
         throw(ArgumentError(
             "linear_solver must be :lu, :mixed_lu, :gmres, or :mlfma, got :$linear_solver"))
-    if linear_solver === :gmres || linear_solver === :mlfma
+    if backend isa KABackend && linear_solver !== :gmres
+        throw(ArgumentError(
+            "KABackend currently supports `linear_solver = :gmres` only (got `:$linear_solver`); pass `linear_solver = :gmres` or `backend = CPUBackend()`"))
+    end
+    if linear_solver === :mixed_lu || linear_solver === :gmres || linear_solver === :mlfma
         (isfinite(gmres_tol) && 0.0 < gmres_tol < 1.0) ||
             throw(ArgumentError("gmres_tol must satisfy 0 < gmres_tol < 1"))
+    end
+    if linear_solver === :gmres || linear_solver === :mlfma
         gmres_restart ≥ 1 || throw(ArgumentError("gmres_restart must be ≥ 1"))
         gmres_maxiter ≥ 1 || throw(ArgumentError("gmres_maxiter must be ≥ 1"))
         block_size ≥ 1 || throw(ArgumentError("block_size must be ≥ 1"))
@@ -389,7 +400,7 @@ function transition_matrix_sie(s::AbstractShape, λ::Real, nₘₐₓ::Int;
         backend::AbstractComputeBackend = CPUBackend())
     nₘₐₓ ≥ 1 || throw(ArgumentError("nₘₐₓ must be ≥ 1"))
     _sie_validate_gmres_opts(linear_solver, gmres_tol, gmres_restart, gmres_maxiter,
-        block_size, mlfma_depth, mlfma_digits)
+        block_size, mlfma_depth, mlfma_digits, backend)
     outer_mesh, m_shell, solver_op, d_out, d_tot, k = _sie_build_and_factor(s, λ;
         subdivisions, inner_subdivisions, node_order, public_order, near_order,
         cross_order, near_factor, linear_solver, mlfma_depth, mlfma_digits, backend)
@@ -422,7 +433,7 @@ function transition_matrix_sie_adaptive(s::AbstractShape, λ::Real;
         throw(ArgumentError("nₛₜₐᵣₜ ($nₛₜₐᵣₜ) must not exceed nₘₐₓ ($nₘₐₓ)"))
     end
     _sie_validate_gmres_opts(linear_solver, gmres_tol, gmres_restart, gmres_maxiter,
-        block_size, mlfma_depth, mlfma_digits)
+        block_size, mlfma_depth, mlfma_digits, backend)
 
     k = 2π / Float64(λ)
     kr = k * Float64(rmax(s))
