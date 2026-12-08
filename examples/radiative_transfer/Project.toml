@@ -6,5 +6,5 @@ TransitionMatrices = "057c4241-e127-4181-840e-6b4b92e6eef5"
 [compat]
 NCDatasets = "0.14"
 SpecialFunctions = "2"
-TransitionMatrices = "0.6"
+TransitionMatrices = "0.7"
 julia = "1.10"

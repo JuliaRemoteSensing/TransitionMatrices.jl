@@ -78,6 +78,16 @@ which is the authoritative copy.)
 - S. Hu (胡帅), *Research on the Numerical Computational Models and Application of
   the Scattering Properties of Nonspherical Atmospheric Particles*, PhD
   dissertation, National University of Defense Technology (2018) — Eq. (5.71).
+- Z. Wu & Y. Xiong, *Boundary-conformal integration for the invariant-imbedding
+  T-matrix method: high-order convergence for faceted particles*,
+  [arXiv:2606.21063](https://arxiv.org/abs/2606.21063) (2026) — the
+  `ConformalIITM` angular/radial quadrature and 4th-order Möbius radial march.
+
+**Standard HDF5 T-matrix data format** (`export_tmatrix`, `load_tmatrix`)
+
+- N. Asadova et al., *T-matrix representation of optical scattering response:
+  Suggestion for a data format*, JQSRT **333**, 109310 (2025),
+  [arXiv:2408.10727v3](https://arxiv.org/abs/2408.10727).
 
 **Far-field observables & orientation averaging**
 

@@ -6,12 +6,82 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-08
+
 ### Added
 
+- **Standard HDF5 `.tmat.h5` T-matrix I/O** (`export_tmatrix`, `load_tmatrix`)
+  via a zero-core-cost `HDF5.jl` weak dependency and package extension
+  (`TransitionMatricesHDF5Ext`), implementing the community-standard v1 format
+  (Asadova et al., JQSRT 333, 109310 (2025); arXiv:2408.10727v3) for both
+  single-frequency and spectral-sweep T-matrices, with optional `euler_angles`,
+  per-sweep 3D `/computation/analytical_zeros`, mode metadata, and reciprocity /
+  constitutive-parameter validation.
+- **Boundary-conformal IITM solver (`ConformalIITM`) and `Bullet` shape**:
+  upstreams the boundary-conformal angular/radial quadrature and 4th-order
+  Möbius RK4 radial march (Wu & Xiong, arXiv:2606.21063) for `Spheroid`,
+  `Cylinder`, `Prism`, and the new `N`-fold pyramid-capped `Bullet` shape.
 - Citation for the accompanying paper, Y. Xiong and Z. Wu, *Comput. Phys.
   Commun.* 110439 (2026),
   [doi:10.1016/j.cpc.2026.110439](https://doi.org/10.1016/j.cpc.2026.110439),
   in `CITATION.bib`, the README, and the documentation.
+- Export `calc_g` alongside the other `calc_*` short aliases, and add complete
+  docstrings for the `AbstractShape` interface, `variables`, `rebuild`, and
+  `SuperSpheroid`/`SuperEllipsoid`/`SuperSpheroidRevolved` in the API reference.
+- `AGENTS.md` documenting repository verification commands and Unicode math
+  coding conventions.
+
+### Changed
+
+- **(Breaking)** Unified `Prism{4}` containment (`abs(x) ≤ a/√2 - abs(y)`) with
+  the documented `φ = 0` lateral-edge convention shared by generic `Prism{N}`
+  and `Bullet{N}` (rotates `Prism{4}` by `π/4` relative to `v0.6.0` so
+  `Bullet(N, a, Lc, 0, m) ≡ Prism(N, a, Lc, m)` holds for every `N`).
+- **(Breaking)** Unified public Unicode math naming: `ShPreparation.nₘₐₓ`
+  (formerly `nmax`), `internal_coefficients` / `internal_field` keyword `nₘₐₓ`
+  (formerly `nmax`), and internal `riccatibessel*` spelling (formerly
+  `ricattibessel*`).
+- **Performance**:
+  - Reduced `rotate` from `O(N⁶)` to `O(N⁵)` via two-step BLAS contractions
+    (~46× faster on `orientation_average_numerical`).
+  - Reduced IITM and `IITMLinearization` `𝐈 - wri·𝐔·𝐆`, `𝐉ᵀ·𝐐·𝐉/𝐇`, and
+    Möbius generator assembly from dense `O(L³)` to sparse `O(L²)` block-diagonal
+    kernels (1.3–1.4× faster IITM), plus per-block RK4 workspace reuse in
+    `ConformalIITM`.
+  - BLAS-accelerated `Float32`/`Float64` EBCM `𝐏`/`𝐔` off-diagonal surface
+    integrals via real GEMMs (~5× faster on high-aspect `nₘₐₓ = 24` spheroids),
+    computed Wigner-d tables over the symmetric half-hemisphere `1:ng`, and
+    removed unused `χₛ`/`χₛ′` evaluation from `ebcm_matrices_m₀`.
+  - Tightened Clebsch–Gordan bounds and fused inner loops in
+    `expansion_coefficients`, exploited `(n, n′)` symmetry for `D₀₀`/`D₀₋₀` in
+    the axisymmetric path, precomputed 1D `cis` tables in `amplitude_matrix`,
+    and switched `_F⁺_coeffs` `γ`/`β` tables to `O(qmax)` recurrence (~1.3×
+    faster stabilized EBCM).
+- **Dependencies & CI**: require `GenericLinearAlgebra >= 0.4.2` (fixing
+  Julia 1.13 precompilation), expand CI matrix to Julia 1.10 (LTS), 1.12, 1
+  (1.13 stable across Linux/macOS/Windows), and nightly, watch `ext/**` in CI
+  and Benchmark workflows, and document `BLAS.set_num_threads(1)` for
+  multi-threaded IITM/ConformalIITM runs.
+- Clarified scattering conventions in docstrings and docs: forward vs exact
+  backscattering spherical angles (`ϑₛ = π - ϑᵢ`, `φₛ = mod(φᵢ + π, 2π)`),
+  `amplitude_matrix` length scaling and polarized channel backscattering cross
+  section `σ_back,pq = 4π|S_pq|²`, the `exp(-iωt)` (`Im(m) >= 0`) sign
+  convention, and solver recommendations for plasmonic nanoparticles.
+
+### Fixed
+
+- Added overflow-safe per-order diagonal balancing (`_iitm_order_scale`) across
+  all IITM solvers (`axisymmetric`, `nfold`, `arbitrary`, `ConformalIITM`) and
+  `IITMLinearization`, fixing `Float64` breakdown at small `kr` and high `nₘₐₓ`.
+- Switched `bhmie`, `bhcoat`, and `_bhmie_linearized` from unstable upward `ψₙ`
+  recursion to downward `riccatibesselj!` + `riccatibessely!` with properly
+  sized downward `Dₙ` arrays (`max(nₘₐₓ, |mx|) + 15`) and zero-order /
+  zero-size guards.
+- Fixed `riccatibesselj!` seed singularities at both `x = Float64(π/2)` and
+  multiples of `π`.
+- Fixed detached `derivative` docstring in `src/linearization.jl`, stale return
+  types in IITM docstrings, sign-convention docstring in `stabilization.jl`,
+  and LaTeX typos across docstrings.
 
 ## [0.6.0] - 2026-06-10
 
@@ -120,7 +190,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Initial release.
 
-[Unreleased]: https://github.com/JuliaRemoteSensing/TransitionMatrices.jl/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/JuliaRemoteSensing/TransitionMatrices.jl/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/JuliaRemoteSensing/TransitionMatrices.jl/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/JuliaRemoteSensing/TransitionMatrices.jl/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/JuliaRemoteSensing/TransitionMatrices.jl/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/JuliaRemoteSensing/TransitionMatrices.jl/compare/v0.3.1...v0.4.0
