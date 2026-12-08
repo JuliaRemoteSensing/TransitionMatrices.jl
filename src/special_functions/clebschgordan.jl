@@ -1,3 +1,7 @@
+# Process-wide lock serializing Wigxjpf's global table init/use/free lifecycle
+# so concurrent calls to `expansion_coefficients` cannot free each other's tables.
+const _WIGXJPF_LOCK = ReentrantLock()
+
 function clebschgordan(j₁, m₁, j₂, m₂, j₃, m₃ = m₁ + m₂)
     if !(j₃ <= j₁ + j₂ && j₁ <= j₂ + j₃ && j₂ <= j₃ + j₁)
         return 0.0

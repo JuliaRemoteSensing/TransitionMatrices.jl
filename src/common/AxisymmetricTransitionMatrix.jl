@@ -160,10 +160,14 @@ function expansion_coefficients(𝐓::AxisymmetricTransitionMatrix{CT, N, V, T},
     B2 = OffsetArray(zeros(ComplexF64, 2N + 1, 2N + 1, N), 0:(2N), (-N):N, 1:N)
 
     tid_offset = VERSION >= v"1.11" ? Threads.nthreads(:interactive) : 0
-    wig_table_init(4N, 3)
-    @sync for i in 1:Threads.nthreads()
-        StableTasks.@spawnat i + tid_offset wig_thread_temp_init(4N)
-    end
+    nthreads = Threads.nthreads()
+
+    return lock(_WIGXJPF_LOCK) do
+        wig_table_init(4N, 3)
+        @sync for i in 1:nthreads
+            StableTasks.@spawnat i + tid_offset wig_thread_temp_init(4N)
+        end
+        try
 
     @debug "Calculating B..."
     Threads.@threads for n in 1:N
@@ -324,12 +328,14 @@ function expansion_coefficients(𝐓::AxisymmetricTransitionMatrix{CT, N, V, T},
     β₁ = 2real.(g₀₂)
     β₂ = 2imag.(g₀₂)
 
-    @sync for i in 1:Threads.nthreads()
-        StableTasks.@spawnat i + tid_offset wig_temp_free()
+        return α₁, α₂, α₃, α₄, β₁, β₂
+        finally
+            @sync for i in 1:nthreads
+                StableTasks.@spawnat i + tid_offset wig_temp_free()
+            end
+            wig_table_free()
+        end
     end
-    wig_table_free()
-
-    return α₁, α₂, α₃, α₄, β₁, β₂
 end
 
 @testitem "Can calculate scattering matrix from axisymmetric T-Matrix" begin

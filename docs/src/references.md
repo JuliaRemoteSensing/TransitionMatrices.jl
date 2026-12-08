@@ -83,6 +83,20 @@ which is the authoritative copy.)
   [arXiv:2606.21063](https://arxiv.org/abs/2606.21063) (2026) — the
   `ConformalIITM` angular/radial quadrature and 4th-order Möbius radial march.
 
+**Surface-Integral T-Matrix (SIE)** (`SurfaceIntegral`, `AdaptiveSurfaceIntegral`)
+
+- C. Müller, *Foundations of the Mathematical Theory of Electromagnetic Waves*,
+  Springer (1969) — the second-kind Müller surface integral equation.
+- G. Xu, *Adaptive surface-integral T-matrix programs for irregular and
+  internally inhomogeneous dielectric particles* (companion to *An adaptive
+  surface-integral T-matrix method for light scattering by irregular dielectric
+  particles*), Zenodo (2026),
+  [doi:10.5281/zenodo.24000896](https://doi.org/10.5281/zenodo.24000896)
+  (MIT License, Copyright (c) 2026 Guanglang Xu) — the high-order cubed-sphere
+  normalized Müller SIE solver, Duffy singular quadrature, two-interface
+  coupling, incremental adaptive T-matrix construction, single-LU IITM feedback
+  elimination, and streaming analytical orientation-averaging contractions.
+
 **Standard HDF5 T-matrix data format** (`export_tmatrix`, `load_tmatrix`)
 
 - N. Asadova et al., *T-matrix representation of optical scattering response:
@@ -104,6 +118,11 @@ which is the authoritative copy.)
 - A. Mugnai & W. J. Wiscombe, *Scattering from nonspherical Chebyshev particles. 1*,
   [Appl. Opt. **25**, 1235 (1986)](https://opg.optica.org/ao/abstract.cfm?uri=ao-25-7-1235)
   — the Chebyshev-particle definition `r(ϑ) = r₀(1 + ε·Tₙ(cos ϑ))`.
+- K. Muinonen, T. Nousiainen, P. Fast, K. Lumme & J. I. Peltoniemi, *Light
+  scattering by Gaussian random particles: Ray optics approximation*, JQSRT
+  **55**, 577–601 (1996),
+  [doi:10.1016/0022-4073(96)00003-9](https://doi.org/10.1016/0022-4073(96)00003-9)
+  — the log-Gaussian random sphere (`GaussianRandomSphere`).
 
 **Linearization & Jacobians**
 

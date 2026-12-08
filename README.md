@@ -48,8 +48,8 @@ g    = asymmetry_parameter(𝐓, 2π)
   - Homogeneous spheres (via `bhmie`) and coated spheres (via `bhcoat`)
   - Homogeneous axisymmetric shapes (via EBCM, stabilized `F⁺` EBCM, Sh-matrix, IITM, and `ConformalIITM`)
     - Spheroids, Cylinders, Chebyshev particles, and revolved super-spheroids (`SuperSpheroidRevolved`)
-  - Non-axisymmetric and faceted shapes (via IITM and boundary-conformal `ConformalIITM`)
-    - Regular `N`-fold prisms (`Prism`), pyramid-capped bullets (`Bullet`), `SuperSpheroid`, and `SuperEllipsoid`
+  - Non-axisymmetric, faceted, and internally inhomogeneous shapes (via IITM, `ConformalIITM`, `SurfaceIntegral`, and `AdaptiveSurfaceIntegral`)
+    - Regular `N`-fold prisms (`Prism`), pyramid-capped bullets (`Bullet`), `SuperSpheroid`, `SuperEllipsoid`, `GaussianRandomSphere`, and two-interface `CoreShellShape`
 - Calculate far-field scattering properties and near-field maps using the T-Matrix
   - Cross sections, single scattering albedo (SSA), and asymmetry parameter
   - Amplitude, phase (Mueller), and orientation-averaged scattering matrices
@@ -181,6 +181,20 @@ in-source docstrings and comments point to the specific equations used.
   [arXiv:2606.21063](https://arxiv.org/abs/2606.21063) (2026) — the
   `ConformalIITM` angular/radial quadrature and 4th-order Möbius radial march.
 
+**Surface-Integral T-Matrix (SIE)** (`SurfaceIntegral`, `AdaptiveSurfaceIntegral`)
+
+- C. Müller, *Foundations of the Mathematical Theory of Electromagnetic Waves*,
+  Springer (1969) — the second-kind Müller surface integral equation.
+- G. Xu, *Adaptive surface-integral T-matrix programs for irregular and
+  internally inhomogeneous dielectric particles* (companion to *An adaptive
+  surface-integral T-matrix method for light scattering by irregular dielectric
+  particles*), Zenodo (2026),
+  [doi:10.5281/zenodo.24000896](https://doi.org/10.5281/zenodo.24000896)
+  (MIT License, Copyright (c) 2026 Guanglang Xu) — the high-order cubed-sphere
+  normalized Müller SIE solver, Duffy singular quadrature, two-interface
+  coupling, incremental adaptive T-matrix construction, single-LU IITM feedback
+  elimination, and streaming analytical orientation-averaging contractions.
+
 **Standard HDF5 T-matrix data format** (`export_tmatrix`, `load_tmatrix`)
 
 - N. Asadova, K. Achouri, K. Arjas, B. Auguié, R. Aydin, A. Baron,
@@ -208,6 +222,11 @@ in-source docstrings and comments point to the specific equations used.
 - A. Mugnai & W. J. Wiscombe, *Scattering from nonspherical Chebyshev particles. 1*,
   [Appl. Opt. **25**, 1235 (1986)](https://opg.optica.org/ao/abstract.cfm?uri=ao-25-7-1235)
   — the Chebyshev-particle definition `r(ϑ) = r₀(1 + ε·Tₙ(cos ϑ))`.
+- K. Muinonen, T. Nousiainen, P. Fast, K. Lumme & J. I. Peltoniemi, *Light
+  scattering by Gaussian random particles: Ray optics approximation*, JQSRT
+  **55**, 577–601 (1996),
+  [doi:10.1016/0022-4073(96)00003-9](https://doi.org/10.1016/0022-4073(96)00003-9)
+  — the log-Gaussian random sphere (`GaussianRandomSphere`).
 
 **Linearization & Jacobians**
 

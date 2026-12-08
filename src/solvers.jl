@@ -99,6 +99,108 @@ function ConformalIITM(nₘₐₓ::Integer, Nr::Integer, Nϑ::Integer;
 end
 
 """
+    SurfaceIntegral(nₘₐₓ; subdivisions = 2, inner_subdivisions = subdivisions,
+                    node_order = 5, public_order = 8, near_order = 10,
+                    cross_order = 10, radiation_order = max(public_order, 10),
+                    near_factor = 1.6)
+
+Fixed-discretization high-order normalized Müller Surface Integral Equation
+(SIE) T-matrix solver (adapted from Guanglang Xu (2026), MIT License).
+
+Discretizes smooth star-shaped surfaces (`Spheroid`, `Chebyshev`,
+`GaussianRandomSphere`, and two-interface `CoreShellShape`) using 6-face
+cubed-sphere high-order Chebyshev patches with Duffy polar-graded self/near
+singular quadrature, solves the second-kind normalized Müller system, and
+projects surface traces onto Mishchenko VSWFs to return a `TransitionMatrix`.
+"""
+struct SurfaceIntegral <: AbstractFixedSolver
+    nₘₐₓ::Int
+    subdivisions::Int
+    inner_subdivisions::Int
+    node_order::Int
+    public_order::Int
+    near_order::Int
+    cross_order::Int
+    radiation_order::Int
+    near_factor::Float64
+end
+
+function SurfaceIntegral(nₘₐₓ::Integer;
+        subdivisions::Integer = 2,
+        inner_subdivisions::Integer = subdivisions,
+        node_order::Integer = 5,
+        public_order::Integer = 8,
+        near_order::Integer = 10,
+        cross_order::Integer = 10,
+        radiation_order::Integer = max(Int(public_order), 10),
+        near_factor::Real = 1.6)
+    return SurfaceIntegral(Int(nₘₐₓ), Int(subdivisions), Int(inner_subdivisions),
+        Int(node_order), Int(public_order), Int(near_order), Int(cross_order),
+        Int(radiation_order), Float64(near_factor))
+end
+
+"""
+    AdaptiveSurfaceIntegral(; nₛₜₐᵣₜ = 0, nₘₐₓ = 0, step = 2,
+                            subdivisions = 2, inner_subdivisions = subdivisions,
+                            node_order = 5, public_order = 8, near_order = 10,
+                            cross_order = 10, radiation_order = max(public_order, 10),
+                            near_factor = 1.6,
+                            rtol_Csca = 1e-4, rtol_Cext = 1e-4, atol_g = 1e-4,
+                            strict = false)
+
+Adaptive modal-order high-order normalized Müller SIE T-matrix solver.
+Factorizes the surface operator once and incrementally extends the modal order
+`nₛₜₐᵣₜ, nₛₜₐᵣₜ + step, …, nₘₐₓ`, reusing all previously solved surface response
+columns and lower-order `𝐓` blocks until `Csca`, `Cext`, and `g` converge
+within `(rtol_Csca, rtol_Cext, atol_g)`.
+
+If the modal order budget `nₘₐₓ` is exhausted without verifying convergence
+(including single-stage `nₛₜₐᵣₜ == nₘₐₓ`), emits a warning and returns the
+highest-order T-matrix when `strict = false`, or throws an error when
+`strict = true`.
+"""
+struct AdaptiveSurfaceIntegral <: AbstractSolver
+    nₛₜₐᵣₜ::Int
+    nₘₐₓ::Int
+    step::Int
+    subdivisions::Int
+    inner_subdivisions::Int
+    node_order::Int
+    public_order::Int
+    near_order::Int
+    cross_order::Int
+    radiation_order::Int
+    near_factor::Float64
+    rtol_Csca::Float64
+    rtol_Cext::Float64
+    atol_g::Float64
+    strict::Bool
+end
+
+function AdaptiveSurfaceIntegral(;
+        nₛₜₐᵣₜ::Integer = 0,
+        nₘₐₓ::Integer = 0,
+        step::Integer = 2,
+        subdivisions::Integer = 2,
+        inner_subdivisions::Integer = subdivisions,
+        node_order::Integer = 5,
+        public_order::Integer = 8,
+        near_order::Integer = 10,
+        cross_order::Integer = 10,
+        radiation_order::Integer = max(Int(public_order), 10),
+        near_factor::Real = 1.6,
+        rtol_Csca::Real = 1e-4,
+        rtol_Cext::Real = 1e-4,
+        atol_g::Real = 1e-4,
+        strict::Bool = false)
+    return AdaptiveSurfaceIntegral(Int(nₛₜₐᵣₜ), Int(nₘₐₓ), Int(step),
+        Int(subdivisions), Int(inner_subdivisions), Int(node_order),
+        Int(public_order), Int(near_order), Int(cross_order),
+        Int(radiation_order), Float64(near_factor), Float64(rtol_Csca),
+        Float64(rtol_Cext), Float64(atol_g), strict)
+end
+
+"""
     ShMatrix(nₘₐₓ, Ng; B = nothing, momtype = nothing, store = nothing)
 
 Fixed-discretization Sh-matrix (moment-separation) solver. `B` is the number of
@@ -120,6 +222,37 @@ function ShMatrix(nₘₐₓ::Integer, Ng::Integer; B = nothing, momtype = nothi
 end
 
 # ── Fixed dispatch (thin shims over the existing implementations) ─────────────
+function transition_matrix(s::AbstractShape, λ, slv::SurfaceIntegral)
+    return transition_matrix_sie(s, λ, slv.nₘₐₓ;
+        subdivisions = slv.subdivisions,
+        inner_subdivisions = slv.inner_subdivisions,
+        node_order = slv.node_order,
+        public_order = slv.public_order,
+        near_order = slv.near_order,
+        cross_order = slv.cross_order,
+        radiation_order = slv.radiation_order,
+        near_factor = slv.near_factor)
+end
+
+function transition_matrix(s::AbstractShape, λ, slv::AdaptiveSurfaceIntegral)
+    return transition_matrix_sie_adaptive(s, λ;
+        nₛₜₐᵣₜ = slv.nₛₜₐᵣₜ,
+        nₘₐₓ = slv.nₘₐₓ,
+        step = slv.step,
+        subdivisions = slv.subdivisions,
+        inner_subdivisions = slv.inner_subdivisions,
+        node_order = slv.node_order,
+        public_order = slv.public_order,
+        near_order = slv.near_order,
+        cross_order = slv.cross_order,
+        radiation_order = slv.radiation_order,
+        near_factor = slv.near_factor,
+        rtol_Csca = slv.rtol_Csca,
+        rtol_Cext = slv.rtol_Cext,
+        atol_g = slv.atol_g,
+        strict = slv.strict)
+end
+
 function transition_matrix(s::AbstractAxisymmetricShape, λ, slv::EBCM)
     return transition_matrix(s, λ, slv.nₘₐₓ, slv.Ng; stable = slv.stable)
 end

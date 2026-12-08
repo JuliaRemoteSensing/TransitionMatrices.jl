@@ -1,0 +1,399 @@
+# ── VSWF Incident Traces, Surface-to-T Projection & Adaptive SIE Solver ──────
+#
+# Uses TransitionMatrices.jl's exact Mishchenko (2002) Eqs. (5.16)–(5.17) VSWF
+# basis (`vswf_regular` convention) so the resulting TransitionMatrix matches
+# bhmie, bhcoat, EBCM, and IITM entry-by-entry.
+
+# Evaluate Mishchenko regular VSWFs (𝐌ₘₙ⁽¹⁾, 𝐍ₘₙ⁽¹⁾) at a batch of Cartesian
+# points for all modes (n, m) with n ∈ n_range, m ∈ (-n):n.
+function _sie_vswf_regular_batch(positions::Vector{SVector{3, Float64}},
+        nₘₐₓ::Int, k::Float64, modes::Vector{Tuple{Int, Int}})
+    n_pts = length(positions)
+    n_modes = length(modes)
+    M_arr = Matrix{SVector{3, ComplexF64}}(undef, n_pts, n_modes)
+    N_arr = Matrix{SVector{3, ComplexF64}}(undef, n_pts, n_modes)
+
+    # Precompute γₘₙ = (-1)^m √[(2n+1) / (4π n(n+1))]
+    γ = OffsetArray(Matrix{Float64}(undef, 2nₘₐₓ + 1, nₘₐₓ), (-nₘₐₓ):nₘₐₓ, 1:nₘₐₓ)
+    for n in 1:nₘₐₓ
+        base = sqrt((2n + 1) / (4π * n * (n + 1)))
+        for m in (-n):n
+            γ[m, n] = isodd(m) ? -base : base
+        end
+    end
+
+    Threads.@threads for i in 1:n_pts
+        x = positions[i]
+        r = _sie_norm3(x)
+        kr = k * r
+        cϑ = clamp(x[3] / r, -1.0, 1.0)
+        ϑ = acos(cϑ)
+        φ = atan(x[2], x[1])
+        r̂, ϑ̂, φ̂ = _sph_unit_vectors(ϑ, φ)
+
+        # Radial Riccati-Bessel j_n(kr) = ψ_n(kr)/(kr) and [kr j_n(kr)]'/(kr) = ψ'_n(kr)/(kr)
+        nₑₓₜᵣₐ = estimate_riccatibesselj_extra_terms(nₘₐₓ, kr)
+        ψ = zeros(Float64, nₘₐₓ)
+        ψ′ = zeros(Float64, nₘₐₓ)
+        z = zeros(Float64, nₘₐₓ + nₑₓₜᵣₐ)
+        riccatibesselj!(ψ, ψ′, z, nₘₐₓ, nₑₓₜᵣₐ, kr)
+        inv_kr = inv(kr)
+        jn = ψ .* inv_kr
+        djn = ψ′ .* inv_kr
+
+        # Wigner d^n_{0m}(ϑ), πₘₙ, τₘₙ for m ∈ 0:nₘₐₓ (negative m via (-1)^m symmetry)
+        d_tab = zeros(Float64, nₘₐₓ + 1, nₘₐₓ + 1)
+        τ_tab = zeros(Float64, nₘₐₓ + 1, nₘₐₓ + 1)
+        π_tab = zeros(Float64, nₘₐₓ + 1, nₘₐₓ + 1)
+        for m in 0:nₘₐₓ
+            d_buf = zeros(Float64, nₘₐₓ - m + 1)
+            τ_buf = zeros(Float64, nₘₐₓ - m + 1)
+            wigner_d_recursion!(d_buf, 0, m, nₘₐₓ, ϑ; deriv = τ_buf)
+            @inbounds for n in max(1, m):nₘₐₓ
+                idx = n - m + 1
+                dn = d_buf[idx]
+                d_tab[n, m + 1] = dn
+                τ_tab[n, m + 1] = τ_buf[idx]
+                π_tab[n, m + 1] = pi_func(Float64, m, n, ϑ; d = dn)
+            end
+        end
+
+        eimφ = [cis(m * φ) for m in 0:nₘₐₓ]
+
+        @inbounds for (col, (n, m)) in enumerate(modes)
+            ma = abs(m)
+            sgn_m = (m < 0 && isodd(ma)) ? -1.0 : 1.0
+            d_val = sgn_m * d_tab[n, ma + 1]
+            τ_val = sgn_m * τ_tab[n, ma + 1]
+            π_val = (m < 0 ? -sgn_m : 1.0) * π_tab[n, ma + 1]
+            phase = m ≥ 0 ? eimφ[ma + 1] : conj(eimφ[ma + 1])
+            pref = γ[m, n] * phase
+
+            # 𝐌ₘₙ = pref * jₙ * (i π ϑ̂ - τ φ̂)
+            cM = pref * jn[n]
+            M_arr[i, col] = cM * (im * π_val * ϑ̂ - τ_val * φ̂)
+
+            # 𝐍ₘₙ = pref * [ n(n+1)/(kr) jₙ d r̂ + djn * (τ ϑ̂ + i π φ̂) ]
+            cNr = pref * (n * (n + 1) * inv_kr * jn[n] * d_val)
+            cNt = pref * djn[n]
+            N_arr[i, col] = cNr * r̂ + cNt * (τ_val * ϑ̂ + im * π_val * φ̂)
+        end
+    end
+    return M_arr, N_arr
+end
+
+# Build incident normalized-Müller RHS columns for the given modal list:
+# Each (n, m) produces 2 columns: p=1 (TE / 𝐌 incident) and p=2 (TM / 𝐍 incident).
+function _sie_incident_rhs(outer_mesh::_SIEMesh, nₘₐₓ::Int, k::Float64,
+        m_shell::ComplexF64, modes::Vector{Tuple{Int, Int}}, total_dim::Int)
+    n_out = length(outer_mesh.positions)
+    n_modes = length(modes)
+    M_arr, N_arr = _sie_vswf_regular_batch(outer_mesh.positions, nₘₐₓ, k, modes)
+    rhs = zeros(ComplexF64, total_dim, 2 * n_modes)
+    e_scale = 2.0 / (one(ComplexF64) + m_shell * m_shell)
+
+    @inbounds for (j, _) in enumerate(modes)
+        col1 = 2j - 1
+        col2 = 2j
+        for i in 1:n_out
+            n̂ = outer_mesh.normals[i]
+            t1 = outer_mesh.t1[i]
+            t2 = outer_mesh.t2[i]
+            Mv = M_arr[i, j]
+            Nv = N_arr[i, j]
+            # p = 1: E_inc = M, Z₀ H_inc = -i N
+            e1 = _sie_cross3(n̂, Mv)
+            h1 = _sie_cross3(n̂, -im * Nv)
+            # p = 2: E_inc = N, Z₀ H_inc = -i M
+            e2 = _sie_cross3(n̂, Nv)
+            h2 = _sie_cross3(n̂, -im * Mv)
+
+            r1, r2, r3, r4 = 4i - 3, 4i - 2, 4i - 1, 4i
+            rhs[r1, col1] = e_scale * _sie_dot3(t1, e1)
+            rhs[r2, col1] = e_scale * _sie_dot3(t2, e1)
+            rhs[r3, col1] = _sie_dot3(t1, h1)
+            rhs[r4, col1] = _sie_dot3(t2, h1)
+
+            rhs[r1, col2] = e_scale * _sie_dot3(t1, e2)
+            rhs[r2, col2] = e_scale * _sie_dot3(t2, e2)
+            rhs[r3, col2] = _sie_dot3(t1, h2)
+            rhs[r4, col2] = _sie_dot3(t2, h2)
+        end
+    end
+    return rhs
+end
+
+# Build the (2 n_modes × 4 N_out) surface-to-VSWF projection matrix mapping solved
+# outer surface traces (e_t, h_t) directly to scattered VSWF coefficients (p, q).
+function _sie_projection_matrix(outer_mesh::_SIEMesh, nₘₐₓ::Int, k::Float64,
+        modes::Vector{Tuple{Int, Int}}; radiation_order::Int = 10)
+    pub = _sie_public_rule(outer_mesh, radiation_order)
+    n_modes = length(modes)
+    n_out = length(outer_mesh.positions)
+    n_patches = length(outer_mesh.patches)
+    p = outer_mesh.order
+    p2 = p * p
+    q2 = radiation_order * radiation_order
+    basis = pub.basis
+
+    M_arr, N_arr = _sie_vswf_regular_batch(pub.positions, nₘₐₓ, k, modes)
+    P = Matrix{ComplexF64}(undef, 2 * n_modes, 4 * n_out)
+    k2 = k * k
+
+    Threads.@threads for j in 1:n_modes
+        row1 = 2j - 1
+        row2 = 2j
+        z3 = zero(SVector{3, ComplexF64})
+        acc_M = Vector{SVector{3, ComplexF64}}(undef, p2)
+        acc_N = Vector{SVector{3, ComplexF64}}(undef, p2)
+
+        for pi in 1:n_patches
+            fill!(acc_M, z3)
+            fill!(acc_N, z3)
+            base_q = (pi - 1) * q2
+            @inbounds for qi in 1:q2
+                sidx = base_q + qi
+                ns = pub.normals[sidx]
+                ws = pub.weights[sidx]
+                # Tangential parts of M and N weighted by surface area measure
+                Mv = M_arr[sidx, j]
+                Nv = N_arr[sidx, j]
+                Mt = (Mv - _sie_dot3(Mv, ns) * ns) * ws
+                Nt = (Nv - _sie_dot3(Nv, ns) * ns) * ws
+                for lj in 1:p2
+                    b = basis[qi, lj]
+                    acc_M[lj] += b * Mt
+                    acc_N[lj] += b * Nt
+                end
+            end
+
+            base_node = (pi - 1) * p2
+            @inbounds for lj in 1:p2
+                sj = base_node + lj
+                t1 = outer_mesh.t1[sj]
+                t2 = outer_mesh.t2[sj]
+                # Conjugated nodal projections onto source tangent frame
+                m1 = conj(_sie_dot3(acc_M[lj], t1))
+                m2 = conj(_sie_dot3(acc_M[lj], t2))
+                n1 = conj(_sie_dot3(acc_N[lj], t1))
+                n2 = conj(_sie_dot3(acc_N[lj], t2))
+
+                c1, c2, c3, c4 = 4 * sj - 3, 4 * sj - 2, 4 * sj - 1, 4 * sj
+                # p_mn = k² ∫ [ i N* · e_t - M* · h_t ] dS
+                P[row1, c1] = k2 * (im * n1)
+                P[row1, c2] = k2 * (im * n2)
+                P[row1, c3] = k2 * (-m1)
+                P[row1, c4] = k2 * (-m2)
+                # q_mn = k² ∫ [ i M* · e_t - N* · h_t ] dS
+                P[row2, c1] = k2 * (im * m1)
+                P[row2, c2] = k2 * (im * m2)
+                P[row2, c3] = k2 * (-n1)
+                P[row2, c4] = k2 * (-n2)
+            end
+        end
+    end
+    return P
+end
+
+function _sie_pack_tmatrix(T_dense::Matrix{ComplexF64}, modes::Vector{Tuple{Int, Int}},
+        nₘₐₓ::Int)
+    𝐓′ = OffsetArray(zeros(ComplexF64, 2nₘₐₓ + 1, nₘₐₓ, 2nₘₐₓ + 1, nₘₐₓ, 2, 2),
+        (-nₘₐₓ):nₘₐₓ, 1:nₘₐₓ, (-nₘₐₓ):nₘₐₓ, 1:nₘₐₓ, 1:2, 1:2)
+    @inbounds for (j, (n′, m′)) in enumerate(modes)
+        c1, c2 = 2j - 1, 2j
+        for (i, (n, m)) in enumerate(modes)
+            r1, r2 = 2i - 1, 2i
+            𝐓′[m, n, m′, n′, 1, 1] = T_dense[r1, c1]
+            𝐓′[m, n, m′, n′, 1, 2] = T_dense[r1, c2]
+            𝐓′[m, n, m′, n′, 2, 1] = T_dense[r2, c1]
+            𝐓′[m, n, m′, n′, 2, 2] = T_dense[r2, c2]
+        end
+    end
+    return TransitionMatrix{ComplexF64, nₘₐₓ, typeof(𝐓′)}(𝐓′)
+end
+
+# Verify that every sample point on the inner surface lies strictly inside the
+# outer surface so the two-interface normalized Müller formulation is valid.
+function _sie_check_strict_nesting(outer::AbstractShape, inner_mesh::_SIEMesh,
+        cross_order::Int)
+    outer_scale = Float64(rmax(outer))
+    tol = 1e-6 * outer_scale
+    inner_pub = _sie_public_rule(inner_mesh, cross_order)
+    for pts in (inner_mesh.positions, inner_pub.positions)
+        for pt in pts
+            r_pt = _sie_norm3(pt)
+            r_pt == 0.0 && continue
+            r_out = Float64(radial_value(outer, pt / r_pt))
+            if r_pt ≥ r_out - tol
+                throw(ArgumentError(
+                    "CoreShellShape interfaces must be strictly nested (non-touching) for two-interface SurfaceIntegral"))
+            end
+        end
+    end
+end
+
+# Assemble and factorize the normalized Müller system once for either a
+# single-interface smooth shape or a two-interface CoreShellShape.
+function _sie_build_and_factor(s::AbstractShape, λ::Real;
+        subdivisions::Int = 2, inner_subdivisions::Int = subdivisions,
+        node_order::Int = 5, public_order::Int = 8, near_order::Int = 10,
+        cross_order::Int = 10, near_factor::Float64 = 1.6)
+    k = 2π / Float64(λ)
+    if s isa CoreShellShape
+        outer_mesh = _sie_build_mesh(s.outer, subdivisions, node_order)
+        c_off = SVector{3, Float64}(Float64(s.center[1]), Float64(s.center[2]),
+            Float64(s.center[3]))
+        inner_mesh = _sie_build_mesh(s.inner, inner_subdivisions, node_order;
+            center_offset = c_off)
+        _sie_check_strict_nesting(s.outer, inner_mesh, cross_order)
+        m_shell = ComplexF64(s.outer.m)
+        m_core = ComplexF64(s.inner.m)
+        A_out = _sie_assemble_self_block(outer_mesh, k, one(ComplexF64), m_shell;
+            public_order, near_order, near_factor)
+        A_in = _sie_assemble_self_block(inner_mesh, k, m_shell, m_core;
+            public_order, near_order, near_factor)
+        C_oi = _sie_assemble_cross_block(outer_mesh, inner_mesh, k, m_shell,
+            one(ComplexF64), m_shell, -1.0; cross_order)
+        C_io = _sie_assemble_cross_block(inner_mesh, outer_mesh, k, m_shell,
+            m_shell, m_core, 1.0; cross_order)
+        d0 = size(A_out, 1)
+        d1 = size(A_in, 1)
+        A = Matrix{ComplexF64}(undef, d0 + d1, d0 + d1)
+        A[1:d0, 1:d0] .= A_out
+        A[1:d0, (d0 + 1):(d0 + d1)] .= C_oi
+        A[(d0 + 1):(d0 + d1), 1:d0] .= C_io
+        A[(d0 + 1):(d0 + d1), (d0 + 1):(d0 + d1)] .= A_in
+        return outer_mesh, m_shell, lu(A), d0, d0 + d1, k
+    else
+        mesh = _sie_build_mesh(s, subdivisions, node_order)
+        m_in = ComplexF64(s.m)
+        A = _sie_assemble_self_block(mesh, k, one(ComplexF64), m_in;
+            public_order, near_order, near_factor)
+        d0 = size(A, 1)
+        return mesh, m_in, lu(A), d0, d0, k
+    end
+end
+
+function transition_matrix_sie(s::AbstractShape, λ::Real, nₘₐₓ::Int;
+        subdivisions::Int = 2, inner_subdivisions::Int = subdivisions,
+        node_order::Int = 5, public_order::Int = 8, near_order::Int = 10,
+        cross_order::Int = 10, radiation_order::Int = max(public_order, 10),
+        near_factor::Float64 = 1.6)
+    nₘₐₓ ≥ 1 || throw(ArgumentError("nₘₐₓ must be ≥ 1"))
+    outer_mesh, m_shell, F_lu, d_out, d_tot, k = _sie_build_and_factor(s, λ;
+        subdivisions, inner_subdivisions, node_order, public_order, near_order,
+        cross_order, near_factor)
+    modes = collect(OrderDegreeIterator(nₘₐₓ))
+    rhs = _sie_incident_rhs(outer_mesh, nₘₐₓ, k, m_shell, modes, d_tot)
+    sol = F_lu \ rhs
+    P = _sie_projection_matrix(outer_mesh, nₘₐₓ, k, modes; radiation_order)
+    T_dense = P * view(sol, 1:d_out, :)
+    return _sie_pack_tmatrix(T_dense, modes, nₘₐₓ)
+end
+
+# Incremental adaptive T-matrix construction (Xu 2026, AdaptiveResponse):
+# factorizes the Müller surface operator ONCE, then extends modal orders
+# n_start < n_start + step < ... <= n_max while reusing all previously solved
+# outer surface response columns and previously projected T[:K_old, :K_old].
+function transition_matrix_sie_adaptive(s::AbstractShape, λ::Real;
+        nₛₜₐᵣₜ::Int = 0, nₘₐₓ::Int = 0, step::Int = 2,
+        subdivisions::Int = 2, inner_subdivisions::Int = subdivisions,
+        node_order::Int = 5, public_order::Int = 8, near_order::Int = 10,
+        cross_order::Int = 10, radiation_order::Int = max(public_order, 10),
+        near_factor::Float64 = 1.6,
+        rtol_Csca::Float64 = 1e-4, rtol_Cext::Float64 = 1e-4,
+        atol_g::Float64 = 1e-4, strict::Bool = false)
+    step ≥ 1 || throw(ArgumentError("Adaptive modal step must be ≥ 1"))
+    nₛₜₐᵣₜ ≥ 0 || throw(ArgumentError("nₛₜₐᵣₜ must be ≥ 0 (0 = auto)"))
+    nₘₐₓ ≥ 0 || throw(ArgumentError("nₘₐₓ must be ≥ 0 (0 = auto)"))
+    if nₛₜₐᵣₜ > 0 && nₘₐₓ > 0 && nₛₜₐᵣₜ > nₘₐₓ
+        throw(ArgumentError("nₛₜₐᵣₜ ($nₛₜₐᵣₜ) must not exceed nₘₐₓ ($nₘₐₓ)"))
+    end
+
+    k = 2π / Float64(λ)
+    kr = k * Float64(rmax(s))
+    n_lo_auto = max(4, ceil(Int, kr + 2.0 * cbrt(kr) + 1))
+    n_lo = if nₛₜₐᵣₜ > 0
+        nₛₜₐᵣₜ
+    elseif nₘₐₓ > 0
+        min(n_lo_auto, nₘₐₓ)
+    else
+        n_lo_auto
+    end
+    n_hi = nₘₐₓ > 0 ? nₘₐₓ : max(n_lo + 4 * step, ceil(Int, kr + 4.5 * cbrt(kr) + 4))
+
+    outer_mesh, m_shell, F_lu, d_out, d_tot, k = _sie_build_and_factor(s, λ;
+        subdivisions, inner_subdivisions, node_order, public_order, near_order,
+        cross_order, near_factor)
+
+    modes_all = Tuple{Int, Int}[]
+    sol_chunks = Matrix{ComplexF64}[]
+    T_dense = Matrix{ComplexF64}(undef, 0, 0)
+    prev_Csca = NaN
+    prev_Cext = NaN
+    prev_g = NaN
+    cur_n = 0
+    𝐓_cur = nothing
+    converged = false
+
+    order_seq = collect(n_lo:step:n_hi)
+    last(order_seq) == n_hi || push!(order_seq, n_hi)
+
+    for ord in order_seq
+        new_modes = [(n, m) for n in (cur_n + 1):ord for m in (-n):n]
+        old_K = 2 * length(modes_all)
+        new_K = 2 * length(new_modes)
+        tot_K = old_K + new_K
+
+        rhs_new = _sie_incident_rhs(outer_mesh, ord, k, m_shell, new_modes, d_tot)
+        sol_new = F_lu \ rhs_new
+        sol_out_new = Matrix{ComplexF64}(view(sol_new, 1:d_out, :))
+        push!(sol_chunks, sol_out_new)
+
+        T_next = Matrix{ComplexF64}(undef, tot_K, tot_K)
+        if old_K > 0
+            T_next[1:old_K, 1:old_K] .= T_dense
+            # Project old rows onto newly solved columns
+            P_old = _sie_projection_matrix(outer_mesh, cur_n, k, modes_all; radiation_order)
+            T_next[1:old_K, (old_K + 1):tot_K] .= P_old * sol_out_new
+        end
+
+        append!(modes_all, new_modes)
+        # Project newly added rows onto ALL solved column chunks
+        P_new = _sie_projection_matrix(outer_mesh, ord, k, new_modes; radiation_order)
+        col_off = 0
+        for chunk in sol_chunks
+            nc = size(chunk, 2)
+            T_next[(old_K + 1):tot_K, (col_off + 1):(col_off + nc)] .= P_new * chunk
+            col_off += nc
+        end
+
+        T_dense = T_next
+        cur_n = ord
+        𝐓_cur = _sie_pack_tmatrix(T_dense, modes_all, ord)
+
+        Csca = Float64(scattering_cross_section(𝐓_cur, λ))
+        Cext = Float64(extinction_cross_section(𝐓_cur, λ))
+        c_exp = expansion_coefficients(𝐓_cur, λ)
+        g_val = c_exp[1][1] / 3.0
+
+        @debug "AdaptiveSurfaceIntegral stage" order=ord Csca=Csca Cext=Cext g=g_val
+        if !isnan(prev_Csca)
+            dCsca = abs(Csca - prev_Csca) / max(abs(Csca), eps(Float64))
+            dCext = abs(Cext - prev_Cext) / max(abs(Cext), eps(Float64))
+            dg = abs(g_val - prev_g)
+            if dCsca ≤ rtol_Csca && dCext ≤ rtol_Cext && dg ≤ atol_g
+                converged = true
+                break
+            end
+        end
+        prev_Csca, prev_Cext, prev_g = Csca, Cext, g_val
+    end
+
+    if !converged
+        msg = "AdaptiveSurfaceIntegral reached nₘₐₓ = $cur_n without verifying convergence tolerances"
+        strict ? error(msg) : @warn msg
+    end
+
+    return 𝐓_cur
+end

@@ -26,6 +26,7 @@ include("linearization.jl")
 include("Mie/index.jl")
 include("EBCM/index.jl")
 include("IITM/index.jl")
+include("SIE/index.jl")
 include("solvers.jl")
 include("io.jl")
 
@@ -53,6 +54,7 @@ export OrderDegreeIterator, rotate, amplitude_matrix, phase_matrix, scattering_m
        transition_matrix_iitm, prepare_sh, transition_matrix_spectrum,
        ShPreparation,
        AbstractSolver, AbstractFixedSolver, EBCM, IITM, ConformalIITM, ShMatrix,
+       SurfaceIntegral, AdaptiveSurfaceIntegral,
        Iterative, ConvergencePolicy,
        export_tmatrix, load_tmatrix
 
