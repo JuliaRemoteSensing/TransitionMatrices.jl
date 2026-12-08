@@ -460,263 +460,248 @@ function expansion_coefficients(𝐓::AbstractTransitionMatrix{CT, N}, λ;
         full = false) where {CT, N}
     Cˢᶜᵃ = Float64(scattering_cross_section(𝐓, λ))
     λ = Float64(λ)
-    ci = OffsetArray([(1im)^(i & 3) for i in (-N):N], (-N):N)
-    s = OffsetArray([Float64(2i + 1) for i in 0:(2N)], 0:(2N))
-    ss = sqrt.(s)
-    a = [inv(√(2n + 1)) for n in 1:(2N)]
-    sig = OffsetArray([1 - 2 * (i % 2) for i in 0:(4N)], 0:(4N))
+
+    # Streaming Bi & Yang (2014) contraction over full signed k ∈ (-2N):(2N)
+    # with O(N³) per-worker B buffers and BLAS GEMM D-accumulation
+    # (adapted from Guanglang Xu (2026), MIT License).
+    M = N * (N + 2)
+    F = Array{ComplexF64}(undef, M, M, 4)
+
+    @debug "Calculating T..."
+    Threads.@threads for n in 1:N
+        @inbounds for m in (-n):n
+            i = n * (n + 1) + m
+            for n′ in 1:N, m′ in (-n′):n′
+                j = n′ * (n′ + 1) + m′
+                t11 = 𝐓[m, n, m′, n′, 1, 1]
+                t12 = 𝐓[m, n, m′, n′, 1, 2]
+                t21 = 𝐓[m, n, m′, n′, 2, 1]
+                t22 = 𝐓[m, n, m′, n′, 2, 2]
+                F[i, j, 1] = t11 + t12 + t21 + t22
+                F[i, j, 2] = t11 + t12 - t21 - t22
+
+                u11 = 𝐓[-m, n, -m′, n′, 1, 1]
+                u12 = 𝐓[-m, n, -m′, n′, 1, 2]
+                u21 = 𝐓[-m, n, -m′, n′, 2, 1]
+                u22 = 𝐓[-m, n, -m′, n′, 2, 2]
+                F[i, j, 3] = u11 - u12 - u21 + u22
+                F[i, j, 4] = u11 - u12 + u21 - u22
+            end
+        end
+    end
+
+    phases = [(1.0im)^(i & 3) for i in (-N):N]
+    inv_sqrt = [inv(√(Float64(2n + 1))) for n in 1:N]
 
     tid_offset = VERSION >= v"1.11" ? Threads.nthreads(:interactive) : 0
+    nthreads = Threads.nthreads()
     wig_table_init(4N, 3)
-    @sync for i in 1:Threads.nthreads()
+    @sync for i in 1:nthreads
         StableTasks.@spawnat i + tid_offset wig_thread_temp_init(4N)
     end
 
-    it = OrderDegreeIterator(N)
-    T₁ = OffsetArray(zeros(ComplexF64, 2N + 1, N, 2N + 1, N), (-N):N, 1:N, (-N):N, 1:N)
-    T₂ = OffsetArray(zeros(ComplexF64, 2N + 1, N, 2N + 1, N), (-N):N, 1:N, (-N):N, 1:N)
-    T₃ = OffsetArray(zeros(ComplexF64, 2N + 1, N, 2N + 1, N), (-N):N, 1:N, (-N):N, 1:N)
-    T₄ = OffsetArray(zeros(ComplexF64, 2N + 1, N, 2N + 1, N), (-N):N, 1:N, (-N):N, 1:N)
-
-    @debug "Calculating T..."
-    Threads.@threads for (n, m) in collect(it)
-        for (n′, m′) in it
-            T₁[m, n, m′, n′] = 𝐓[m, n, m′, n′, 1, 1] + 𝐓[m, n, m′, n′, 1, 2] +
-                               𝐓[m, n, m′, n′, 2, 1] + 𝐓[m, n, m′, n′, 2, 2]
-            T₂[m, n, m′, n′] = 𝐓[m, n, m′, n′, 1, 1] + 𝐓[m, n, m′, n′, 1, 2] -
-                               𝐓[m, n, m′, n′, 2, 1] - 𝐓[m, n, m′, n′, 2, 2]
-            T₃[m, n, m′, n′] = 𝐓[-m, n, -m′, n′, 1, 1] - 𝐓[-m, n, -m′, n′, 1, 2] -
-                               𝐓[-m, n, -m′, n′, 2, 1] + 𝐓[-m, n, -m′, n′, 2, 2]
-            T₄[m, n, m′, n′] = 𝐓[-m, n, -m′, n′, 1, 1] - 𝐓[-m, n, -m′, n′, 1, 2] +
-                               𝐓[-m, n, -m′, n′, 2, 1] - 𝐓[-m, n, -m′, n′, 2, 2]
+    try
+        @debug "Calculating B and D (streaming)..."
+        worker_bytes = sizeof(ComplexF64) *
+                       ((4N + 1) * N * (2N + 1) * 4 + N * N * (2N + 1) * 8 +
+                        N * (2N + 1) + 4N + (4N + 1) * N)
+        max_workers_by_mem = max(1, fld(512 * 1024 * 1024, max(1, worker_bytes)))
+        concurrency = min(nthreads, 2N + 1, max_workers_by_mem)
+        Dpartials = [zeros(ComplexF64, N, N, 2N + 1, 8) for _ in 1:concurrency]
+        jobs = Channel{Int}(2N + 1)
+        for J in 0:(2N)
+            put!(jobs, J)
         end
-    end
+        close(jobs)
 
-    @debug "Calculating B..."
-    A₁ = OffsetArray(zeros(ComplexF64, N, 2N + 1), 1:N, 0:(2N))
-    A₂ = OffsetArray(zeros(ComplexF64, N, 2N + 1), 1:N, 0:(2N))
-    A₃ = OffsetArray(zeros(ComplexF64, N, 2N + 1), 1:N, 0:(2N))
-    A₄ = OffsetArray(zeros(ComplexF64, N, 2N + 1), 1:N, 0:(2N))
+        @sync for worker in 1:concurrency
+            let worker = worker
+                StableTasks.@spawnat worker + tid_offset begin
+                    local B = zeros(ComplexF64, 4N + 1, N, 2N + 1, 4)
+                    local C = zeros(ComplexF64, N, 2N + 1)
+                    local A = zeros(ComplexF64, N, 4)
+                    local Ybuf = Matrix{ComplexF64}(undef, 4N + 1, N)
+                    local D_w = Dpartials[worker]
 
-    B₁ = OffsetArray(zeros(ComplexF64, 2N + 1, 2N + 1, N, 2N + 1), (-N):N, (-N):N, 1:N,
-        0:(2N))
-    B₂ = OffsetArray(zeros(ComplexF64, 2N + 1, 2N + 1, N, 2N + 1), (-N):N, (-N):N, 1:N,
-        0:(2N))
-    B₃ = OffsetArray(zeros(ComplexF64, 2N + 1, 2N + 1, N, 2N + 1), (-N):N, (-N):N, 1:N,
-        0:(2N))
-    B₄ = OffsetArray(zeros(ComplexF64, 2N + 1, 2N + 1, N, 2N + 1), (-N):N, (-N):N, 1:N,
-        0:(2N))
+                    for J in jobs
+                        fill!(B, zero(ComplexF64))
+                        for n in max(1, J - N):N
+                            npr = max(1, abs(n - J)):min(n + J, N)
+                            mr = max(-n, 1 - J):min(n, 1 + J)
+                            @inbounds for n′ in npr
+                                fac = phases[n′ - n + N + 1] * inv_sqrt[n′]
+                                for m in mr
+                                    C[n′, m + N + 1] = clebschgordan(n, m, J, 1 - m, n′) * fac
+                                end
+                            end
+                            ni = n * (n + 1)
+                            @inbounds for k in (-J):J
+                                for n′ in npr
+                                    a1 = zero(ComplexF64)
+                                    a2 = zero(ComplexF64)
+                                    a3 = zero(ComplexF64)
+                                    a4 = zero(ComplexF64)
+                                    nj = n′ * (n′ + 1)
+                                    for m₁ in max(-n, -n′ - k):min(n, n′ - k)
+                                        cg = clebschgordan(n, m₁, J, k, n′)
+                                        idx_i = ni + m₁
+                                        idx_j = nj + m₁ + k
+                                        a1 += cg * F[idx_i, idx_j, 1]
+                                        a2 += cg * F[idx_i, idx_j, 2]
+                                        a3 += cg * F[idx_i, idx_j, 3]
+                                        a4 += cg * F[idx_i, idx_j, 4]
+                                    end
+                                    A[n′, 1] = a1
+                                    A[n′, 2] = a2
+                                    A[n′, 3] = a3
+                                    A[n′, 4] = a4
+                                end
+                                ki = k + 2N + 1
+                                for m in mr
+                                    b1 = zero(ComplexF64)
+                                    b2 = zero(ComplexF64)
+                                    b3 = zero(ComplexF64)
+                                    b4 = zero(ComplexF64)
+                                    mi = m + N + 1
+                                    for n′ in npr
+                                        c = C[n′, mi]
+                                        b1 += c * A[n′, 1]
+                                        b2 += c * A[n′, 2]
+                                        b3 += c * A[n′, 3]
+                                        b4 += c * A[n′, 4]
+                                    end
+                                    B[ki, n, mi, 1] = b1
+                                    B[ki, n, mi, 2] = b2
+                                    B[ki, n, mi, 3] = b3
+                                    B[ki, n, mi, 4] = b4
+                                end
+                            end
+                        end
 
-    Threads.@threads for n₁ in 0:(2N)
-        @debug "n₁ = $n₁..."
-
-        for n in 1:N, k in (-N):N
-
-            for n′ in max(1, abs(n - n₁)):min(n + n₁, N)
-                a₁ = 0.0
-                a₂ = 0.0
-                a₃ = 0.0
-                a₄ = 0.0
-
-                for m₁ in max(-n, -n′ - k):min(n, n′ - k)
-                    cg = clebschgordan(n, m₁, n₁, k, n′)
-                    a₁ += cg * T₁[m₁, n, m₁ + k, n′]
-                    a₂ += cg * T₂[m₁, n, m₁ + k, n′]
-                    a₃ += cg * T₃[m₁, n, m₁ + k, n′]
-                    a₄ += cg * T₄[m₁, n, m₁ + k, n′]
-                end
-
-                A₁[n′, n₁] = a₁
-                A₂[n′, n₁] = a₂
-                A₃[n′, n₁] = a₃
-                A₄[n′, n₁] = a₄
-            end
-
-            for m in max(-n, 1 - n₁):min(n, 1 + n₁)
-                b₁ = 0.0
-                b₂ = 0.0
-                b₃ = 0.0
-                b₄ = 0.0
-
-                for n′ in max(1, abs(n - n₁)):min(n + n₁, N)
-                    coeff = clebschgordan(n, m, n₁, 1 - m, n′) * ci[n′ - n] * a[n′]
-                    b₁ += coeff * A₁[n′, n₁]
-                    b₂ += coeff * A₂[n′, n₁]
-                    b₃ += coeff * A₃[n′, n₁]
-                    b₄ += coeff * A₄[n′, n₁]
-                end
-
-                B₁[k, m, n, n₁] = b₁
-                B₂[k, m, n, n₁] = b₂
-                B₃[k, m, n, n₁] = b₃
-                B₄[k, m, n, n₁] = b₄
-            end
-        end
-    end
-
-    @debug "Calculating D..."
-    D₀₀ = OffsetArray(zeros(ComplexF64, 2N + 1, N, N), (-N):N, 1:N, 1:N)
-    D₀₋₀ = OffsetArray(zeros(ComplexF64, 2N + 1, N, N), (-N):N, 1:N, 1:N)
-    D₋₀₋₀ = OffsetArray(zeros(ComplexF64, 2N + 1, N, N), (-N):N, 1:N, 1:N)
-    D₂₂ = OffsetArray(zeros(ComplexF64, 2N + 1, N, N), (-N):N, 1:N, 1:N)
-    D₂₋₂ = OffsetArray(zeros(ComplexF64, 2N + 1, N, N), (-N):N, 1:N, 1:N)
-    D₋₂₋₂ = OffsetArray(zeros(ComplexF64, 2N + 1, N, N), (-N):N, 1:N, 1:N)
-    D₀₂ = OffsetArray(zeros(ComplexF64, 2N + 1, N, N), (-N):N, 1:N, 1:N)
-    D₋₀₂ = OffsetArray(zeros(ComplexF64, 2N + 1, N, N), (-N):N, 1:N, 1:N)
-
-    Threads.@threads for n′ in 1:N
-        for n in 1:N
-            for m in (-min(n, n′)):min(n, n′)
-                d₀₀ = zero(ComplexF64)
-                d₀₋₀ = zero(ComplexF64)
-                d₋₀₋₀ = zero(ComplexF64)
-                @inbounds for n₁ in abs(m - 1):(min(n, n′) + N)
-                    w₁ = 2n₁ + 1
-                    s₀₀ = zero(ComplexF64)
-                    s₀₋₀ = zero(ComplexF64)
-                    s₋₀₋₀ = zero(ComplexF64)
-                    for k in max(-N, -n₁):min(N, n₁)
-                        s₀₀ += B₃[k, m, n, n₁] * conj(B₃[k, m, n′, n₁])
-                        s₀₋₀ += B₂[k, m, n, n₁] * conj(B₂[k, m, n′, n₁])
-                        s₋₀₋₀ += B₁[k, m, n, n₁] * conj(B₁[k, m, n′, n₁])
+                        # Accumulate conj(Xᵀ * conj(Y)) = X' * Y via BLAS GEMM, then
+                        # conjugate D once at the end (avoids temporary conj.(Y) allocations).
+                        kr = (2N + 1 - J):(2N + 1 + J)
+                        len_k = 2J + 1
+                        weight = ComplexF64(2J + 1)
+                        for m in (-N):N
+                            abs(m - 1) > J && continue
+                            nr = max(1, abs(m), J - N):N
+                            isempty(nr) && continue
+                            mi = m + N + 1
+                            for (dest, ch) in ((1, 3), (2, 2), (3, 1))
+                                X = @view B[kr, nr, mi, ch]
+                                mul!(view(D_w, nr, nr, mi, dest), adjoint(X), X, weight,
+                                    one(ComplexF64))
+                            end
+                            mp = 2 - m
+                            abs(mp) > N && continue
+                            npr = max(1, abs(mp), J - N):N
+                            isempty(npr) && continue
+                            mpi = mp + N + 1
+                            len_np = length(npr)
+                            Yv = @view Ybuf[1:len_k, 1:len_np]
+                            for (dest, left, right) in ((4, 1, 3), (5, 4, 2), (6, 3, 1),
+                                                        (7, 2, 3), (8, 1, 4))
+                                X = @view B[kr, nr, mi, left]
+                                @inbounds for (jj, n′) in enumerate(npr)
+                                    for kk in 1:len_k
+                                        Yv[kk, jj] = B[2N + 2 + J - kk, n′, mpi, right]
+                                    end
+                                end
+                                mul!(view(D_w, nr, npr, mi, dest), adjoint(X), Yv, weight,
+                                    one(ComplexF64))
+                            end
+                        end
                     end
-                    d₀₀ += w₁ * s₀₀
-                    d₀₋₀ += w₁ * s₀₋₀
-                    d₋₀₋₀ += w₁ * s₋₀₋₀
-                end
-                D₀₀[m, n, n′] = d₀₀
-                D₀₋₀[m, n, n′] = d₀₋₀
-                D₋₀₋₀[m, n, n′] = d₋₀₋₀
-            end
-
-            for m in max(-n, -n′ + 2):min(n, n′ + 2)
-                d₂₂ = zero(ComplexF64)
-                d₂₋₂ = zero(ComplexF64)
-                d₋₂₋₂ = zero(ComplexF64)
-                d₀₂ = zero(ComplexF64)
-                d₋₀₂ = zero(ComplexF64)
-                m2 = 2 - m
-                @inbounds for n₁ in abs(m - 1):(min(n, n′) + N)
-                    w₁ = 2n₁ + 1
-                    s₂₂ = zero(ComplexF64)
-                    s₂₋₂ = zero(ComplexF64)
-                    s₋₂₋₂ = zero(ComplexF64)
-                    s₀₂ = zero(ComplexF64)
-                    s₋₀₂ = zero(ComplexF64)
-                    for k in max(-N, -n₁):min(N, n₁)
-                        b1n = B₁[k, m, n, n₁]
-                        b2n = B₂[k, m, n, n₁]
-                        b3n = B₃[k, m, n, n₁]
-                        b4n = B₄[k, m, n, n₁]
-                        b1c = conj(B₁[-k, m2, n′, n₁])
-                        b2c = conj(B₂[-k, m2, n′, n₁])
-                        b3c = conj(B₃[-k, m2, n′, n₁])
-                        b4c = conj(B₄[-k, m2, n′, n₁])
-                        s₂₂ += b1n * b3c
-                        s₂₋₂ += b4n * b2c
-                        s₋₂₋₂ += b3n * b1c
-                        s₀₂ += b2n * b3c
-                        s₋₀₂ += b1n * b4c
-                    end
-                    d₂₂ += w₁ * s₂₂
-                    d₂₋₂ += w₁ * s₂₋₂
-                    d₋₂₋₂ += w₁ * s₋₂₋₂
-                    d₀₂ += w₁ * s₀₂
-                    d₋₀₂ += w₁ * s₋₀₂
-                end
-
-                D₂₂[m, n, n′] = d₂₂
-                D₂₋₂[m, n, n′] = d₂₋₂
-                D₋₂₋₂[m, n, n′] = d₋₂₋₂
-                D₀₂[m, n, n′] = d₀₂
-                D₋₀₂[m, n, n′] = d₋₀₂
-            end
-        end
-    end
-
-    h_const = λ^2 / (Cˢᶜᵃ * 4 * π)
-    h = OffsetArray([s[l] * h_const * ss[n] / ss[n′]
-                     for l in 0:(2N), n in 1:N, n′ in 1:N],
-        0:(2N),
-        1:N,
-        1:N)
-
-    @debug "Calculating g..."
-    g₀₀ = OffsetArray(zeros(ComplexF64, 2N + 1), 0:(2N))
-    g₀₋₀ = OffsetArray(zeros(ComplexF64, 2N + 1), 0:(2N))
-    g₋₀₋₀ = OffsetArray(zeros(ComplexF64, 2N + 1), 0:(2N))
-    g₂₂ = OffsetArray(zeros(ComplexF64, 2N + 1), 0:(2N))
-    g₂₋₂ = OffsetArray(zeros(ComplexF64, 2N + 1), 0:(2N))
-    g₋₂₋₂ = OffsetArray(zeros(ComplexF64, 2N + 1), 0:(2N))
-    g₀₂ = OffsetArray(zeros(ComplexF64, 2N + 1), 0:(2N))
-    g₋₀₂ = OffsetArray(zeros(ComplexF64, 2N + 1), 0:(2N))
-
-    Threads.@threads for l in 0:(2N)
-        for n in 1:N
-            for n′ in max(1, abs(n - l)):(min(n + l, N))
-                cg1 = clebschgordan(n, 1, l, 0, n′)
-                sm₀₀ = 0.0
-                sm₀₋₀ = 0.0
-                sm₋₀₋₀ = 0.0
-
-                for m in (-min(n, n′)):min(n, n′)
-                    cg = clebschgordan(n, m, l, 0, n′)
-                    sm₀₀ += cg * D₀₀[m, n, n′]
-                    sm₀₋₀ += cg * D₀₋₀[m, n, n′]
-                    sm₋₀₋₀ += cg * D₋₀₋₀[m, n, n′]
-                end
-
-                g₀₀[l] += h[l, n, n′] * cg1 * sm₀₀
-                g₀₋₀[l] += h[l, n, n′] * cg1 * sig[n + n′ + l] * sm₀₋₀
-                g₋₀₋₀[l] += h[l, n, n′] * cg1 * sm₋₀₋₀
-
-                if l ≥ 2
-                    cg2 = clebschgordan(n, -1, l, 2, n′)
-                    sm₂₂ = 0.0
-                    sm₂₋₂ = 0.0
-                    sm₋₂₋₂ = 0.0
-                    sm₀₂ = 0.0
-                    sm₋₀₂ = 0.0
-
-                    for m in max(-n, -n′ + 2):min(n, n′ + 2)
-                        cg = clebschgordan(n, -m, l, 2, n′)
-                        sm₂₂ += cg * D₂₂[m, n, n′]
-                        sm₂₋₂ += cg * D₂₋₂[m, n, n′]
-                        sm₋₂₋₂ += cg * D₋₂₋₂[m, n, n′]
-                        sm₀₂ += cg * D₀₂[m, n, n′]
-                        sm₋₀₂ += cg * D₋₀₂[m, n, n′]
-                    end
-
-                    g₂₂[l] += h[l, n, n′] * cg2 * sm₂₂
-                    g₂₋₂[l] += h[l, n, n′] * cg2 * sig[n + n′ + l] * sm₂₋₂
-                    g₋₂₋₂[l] += h[l, n, n′] * cg2 * sm₋₂₋₂
-                    g₀₂[l] += -h[l, n, n′] * cg1 * sm₀₂
-                    g₋₀₂[l] += -h[l, n, n′] * cg1 * sig[n + n′ + l] * sm₋₀₂
                 end
             end
         end
-    end
 
-    α₁ = @. 0.5real(g₀₀ + 2g₀₋₀ + g₋₀₋₀)
-    α₂ = @. real(g₂₂ + g₂₋₂)
-    α₃ = @. real(g₂₂ - g₂₋₂)
-    α₄ = @. 0.5real(g₀₀ - 2g₀₋₀ + g₋₀₋₀)
-    β₁ = @. real(g₀₂ + g₋₀₂)
-    β₂ = @. imag(g₀₂ - g₋₀₂)
-    β₃ = @. -imag(g₀₂ + g₋₀₂)
-    β₄ = @. -imag(g₂₂)
-    β₅ = @. 0.5real(g₀₀ - g₋₀₋₀)
-    β₆ = @. real(g₀₂ - g₋₀₂)
+        D = Dpartials[1]
+        for worker in 2:concurrency
+            D .+= Dpartials[worker]
+        end
+        conj!(D)
 
-    @sync for i in 1:Threads.nthreads()
-        StableTasks.@spawnat i + tid_offset wig_temp_free()
-    end
-    wig_table_free()
+        @debug "Calculating g..."
+        h_const = λ^2 / (Cˢᶜᵃ * 4 * π)
+        ss = [√(Float64(2n + 1)) for n in 1:N]
+        g = zeros(ComplexF64, 8, 2N + 1)
 
-    if full
-        return α₁, α₂, α₃, α₄, β₁, β₂, β₃, β₄, β₅, β₆
-    else
-        return α₁, α₂, α₃, α₄, β₁, β₂
+        Threads.@threads for l in 0:(2N)
+            hl = (2l + 1) * h_const
+            g1 = zero(ComplexF64); g2 = zero(ComplexF64); g3 = zero(ComplexF64)
+            g4 = zero(ComplexF64); g5 = zero(ComplexF64); g6 = zero(ComplexF64)
+            g7 = zero(ComplexF64); g8 = zero(ComplexF64)
+            @inbounds for n in 1:N
+                ssn = ss[n]
+                for n′ in max(1, abs(n - l)):min(n + l, N)
+                    cg1 = clebschgordan(n, 1, l, 0, n′)
+                    h_val = hl * ssn / ss[n′]
+                    parity = isodd(n + n′ + l) ? -1.0 : 1.0
+                    sm1 = zero(ComplexF64); sm2 = zero(ComplexF64); sm3 = zero(ComplexF64)
+                    for m in (-min(n, n′)):min(n, n′)
+                        cg = clebschgordan(n, m, l, 0, n′)
+                        mi = m + N + 1
+                        sm1 += cg * D[n, n′, mi, 1]
+                        sm2 += cg * D[n, n′, mi, 2]
+                        sm3 += cg * D[n, n′, mi, 3]
+                    end
+                    hc1 = h_val * cg1
+                    g1 += hc1 * sm1
+                    g2 += hc1 * parity * sm2
+                    g3 += hc1 * sm3
+
+                    if l ≥ 2
+                        cg2 = clebschgordan(n, -1, l, 2, n′)
+                        sm4 = zero(ComplexF64); sm5 = zero(ComplexF64)
+                        sm6 = zero(ComplexF64); sm7 = zero(ComplexF64)
+                        sm8 = zero(ComplexF64)
+                        for m in max(-n, -n′ + 2):min(n, n′ + 2)
+                            cg = clebschgordan(n, -m, l, 2, n′)
+                            mi = m + N + 1
+                            sm4 += cg * D[n, n′, mi, 4]
+                            sm5 += cg * D[n, n′, mi, 5]
+                            sm6 += cg * D[n, n′, mi, 6]
+                            sm7 += cg * D[n, n′, mi, 7]
+                            sm8 += cg * D[n, n′, mi, 8]
+                        end
+                        hc2 = h_val * cg2
+                        g4 += hc2 * sm4
+                        g5 += hc2 * parity * sm5
+                        g6 += hc2 * sm6
+                        g7 -= hc1 * sm7
+                        g8 -= hc1 * parity * sm8
+                    end
+                end
+            end
+            @inbounds begin
+                g[1, l + 1] = g1; g[2, l + 1] = g2; g[3, l + 1] = g3
+                g[4, l + 1] = g4; g[5, l + 1] = g5; g[6, l + 1] = g6
+                g[7, l + 1] = g7; g[8, l + 1] = g8
+            end
+        end
+
+        α₁ = OffsetArray([0.5 * real(g[1, i] + 2g[2, i] + g[3, i]) for i in 1:(2N + 1)], 0:(2N))
+        α₂ = OffsetArray([real(g[4, i] + g[5, i]) for i in 1:(2N + 1)], 0:(2N))
+        α₃ = OffsetArray([real(g[4, i] - g[5, i]) for i in 1:(2N + 1)], 0:(2N))
+        α₄ = OffsetArray([0.5 * real(g[1, i] - 2g[2, i] + g[3, i]) for i in 1:(2N + 1)], 0:(2N))
+        β₁ = OffsetArray([real(g[7, i] + g[8, i]) for i in 1:(2N + 1)], 0:(2N))
+        β₂ = OffsetArray([imag(g[7, i] - g[8, i]) for i in 1:(2N + 1)], 0:(2N))
+        if full
+            β₃ = OffsetArray([-imag(g[7, i] + g[8, i]) for i in 1:(2N + 1)], 0:(2N))
+            β₄ = OffsetArray([-imag(g[4, i]) for i in 1:(2N + 1)], 0:(2N))
+            β₅ = OffsetArray([0.5 * real(g[1, i] - g[3, i]) for i in 1:(2N + 1)], 0:(2N))
+            β₆ = OffsetArray([real(g[7, i] - g[8, i]) for i in 1:(2N + 1)], 0:(2N))
+            return α₁, α₂, α₃, α₄, β₁, β₂, β₃, β₄, β₅, β₆
+        else
+            return α₁, α₂, α₃, α₄, β₁, β₂
+        end
+    finally
+        @sync for i in 1:nthreads
+            StableTasks.@spawnat i + tid_offset wig_temp_free()
+        end
+        wig_table_free()
     end
 end
 
@@ -912,9 +897,9 @@ function scattering_matrix(α₁, α₂, α₃, α₄, β₁, β₂, β₃, β�
                         F₂₂₋₃₃ += (α₂[l] - α₃[l]) * d₂₋₂
                         F₁₂ -= β₁[l] * d₀₂
                         F₃₄ -= β₂[l] * d₀₂
-                        F₁₃ += β₃[l] * d₀₂
+                        F₁₃ -= β₃[l] * d₀₂
                         F₂₃ += β₄[l] * d₂₂
-                        F₂₄ += β₆[l] * d₂₀
+                        F₂₄ -= β₆[l] * d₂₀
                     end
                     F₂₂ = (F₂₂₊₃₃ + F₂₂₋₃₃) / 2
                     F₃₃ = F₂₂₊₃₃ - F₂₂
@@ -947,4 +932,79 @@ end
     𝐅 = scattering_matrix(coeffs..., θs)
 
     @test size(𝐅) == (181, 10)
+end
+
+@testitem "expansion_coefficients preserves |k| > N modes and matches 10-element chiral Euler average" begin
+    using Rotations: RotZYZ
+    using TransitionMatrices: OffsetArray, gausslegendre, TransitionMatrix, Spheroid,
+                              transition_matrix, rotate, expansion_coefficients,
+                              scattering_matrix, scattering_cross_section,
+                              amplitude_matrix, phase_matrix
+
+    # 1. Pure |k| = |m′ - m| = 4 > N = 2 coupling must not be truncated
+    N = 2
+    arr1 = OffsetArray(zeros(ComplexF64, 2N + 1, N, 2N + 1, N, 2, 2),
+        (-N):N, 1:N, (-N):N, 1:N, 1:2, 1:2)
+    arr1[-2, 2, 2, 2, 1, 1] = 0.2 + 0.1im
+    arr1[2, 2, -2, 2, 1, 1] = 0.2 + 0.1im
+    T_k4 = TransitionMatrix{ComplexF64, N, typeof(arr1)}(arr1)
+    c_k4 = expansion_coefficients(T_k4, 2π; full = true)
+    @test isapprox(c_k4[1][0], 1.0; atol = 1e-13)
+
+    # 2. General reciprocal chiral T-matrix (with |k|=3,4 and nonzero TE-TM coupling)
+    #    must match independent numerical Euler-angle averaging on all 10 F elements
+    arr = OffsetArray(zeros(ComplexF64, 2N + 1, N, 2N + 1, N, 2, 2),
+        (-N):N, 1:N, (-N):N, 1:N, 1:2, 1:2)
+    set_recip!(A, m, n, mp, np, p, q, val) = begin
+        A[m, n, mp, np, p, q] = val
+        A[-mp, np, -m, n, q, p] = ((-1)^(m + mp)) * val
+    end
+    for m in (-1):1
+        set_recip!(arr, m, 1, m, 1, 1, 1, -0.25 + 0.10im)
+        set_recip!(arr, m, 1, m, 1, 2, 2, -0.18 + 0.14im)
+        set_recip!(arr, m, 1, m, 1, 1, 2, 0.11 + 0.07im)
+    end
+    for m in (-2):2
+        set_recip!(arr, m, 2, m, 2, 1, 1, -0.12 + 0.05im)
+        set_recip!(arr, m, 2, m, 2, 2, 2, -0.09 + 0.06im)
+        set_recip!(arr, m, 2, m, 2, 1, 2, 0.04 - 0.05im)
+    end
+    set_recip!(arr, -2, 2, 2, 2, 1, 1, 0.15 + 0.08im)
+    set_recip!(arr, -2, 2, 2, 2, 1, 2, -0.07 + 0.09im)
+    set_recip!(arr, -1, 1, 2, 2, 1, 2, 0.06 + 0.04im)
+    set_recip!(arr, 0, 1, 2, 2, 2, 1, -0.05 + 0.03im)
+
+    T = TransitionMatrix{ComplexF64, N, typeof(arr)}(arr)
+    λ = 2π
+    Csca = scattering_cross_section(T, λ)
+    θs_deg = [30.0, 60.0, 120.0, 150.0]
+    F_ana = scattering_matrix(expansion_coefficients(T, λ; full = true)..., θs_deg)
+
+    Nα, Nβ, Nγ = 10, 10, 10
+    xs, ws = gausslegendre(Nβ)
+    βs = acos.(xs)
+    αs = [(j - 0.5) * 2π / Nα for j in 1:Nα]
+    γs = [(j - 0.5) * 2π / Nγ for j in 1:Nγ]
+    pairs = [(1, 1), (1, 2), (1, 3), (1, 4), (2, 2), (2, 3), (2, 4), (3, 3), (3, 4), (4, 4)]
+    for (idx, θ_deg) in enumerate(θs_deg)
+        θ = deg2rad(θ_deg)
+        Z_avg = zeros(4, 4)
+        for α in αs, (β, wβ) in zip(βs, ws), γ in γs
+            Tr = rotate(T, RotZYZ(α, β, γ))
+            S = amplitude_matrix(Tr, 0.0, 0.0, θ, 0.0; λ = λ)
+            Z_avg .+= (wβ / (2 * Nα * Nγ)) .* phase_matrix(S)
+        end
+        F_num = (4π / Csca) .* Z_avg
+        for (k, (i, j)) in enumerate(pairs)
+            @test isapprox(F_ana[idx, k], F_num[i, j]; atol = 1e-12)
+        end
+    end
+
+    # 3. Rotation invariance: rotated axisymmetric T matches axisymmetric expansion_coefficients
+    s = Spheroid(2.0, 1.0, complex(1.5, 0.02))
+    T_axi = transition_matrix(s, λ, 6, 24)
+    T_rot = rotate(T_axi, RotZYZ(0.3, 0.7, 0.5))
+    for (a, b) in zip(expansion_coefficients(T_axi, λ), expansion_coefficients(T_rot, λ))
+        @test isapprox(a, b; atol = 1e-12)
+    end
 end
