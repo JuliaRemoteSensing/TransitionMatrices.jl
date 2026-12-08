@@ -532,8 +532,37 @@ function (op::_SIETwoInterfaceAction)(X::AbstractMatrix{ComplexF64})
     return Y
 end
 
-# Unified solve helper dispatching between dense LU factorization and matrix-free
-# chunked Block-GMRES with Patch-Jacobi right preconditioning.
+# ── Mixed-Precision LU (ComplexF32 factorization + ComplexF64 refinement) ────
+
+struct _SIEMixedLU
+    A64::Matrix{ComplexF64}
+    F32::LinearAlgebra.LU{ComplexF32, Matrix{ComplexF32}, Vector{Int}}
+end
+
+function _sie_build_mixed_lu(A64::Matrix{ComplexF64})
+    F32 = lu(ComplexF32.(A64))
+    return _SIEMixedLU(A64, F32)
+end
+
+function _sie_solve_rhs(M::_SIEMixedLU, rhs::Matrix{ComplexF64};
+        gmres_tol::Float64 = 1e-12, gmres_restart::Int = 40,
+        gmres_maxiter::Int = 200, block_size::Int = 16)
+    b_norm = norm(rhs)
+    b_norm == 0.0 && return zeros(ComplexF64, size(rhs))
+    X = ComplexF64.(M.F32 \ ComplexF32.(rhs))
+    R = rhs - M.A64 * X
+    tol = min(gmres_tol, 1e-12)
+    for _ in 1:8
+        norm(R) / b_norm ≤ tol && break
+        dX = ComplexF64.(M.F32 \ ComplexF32.(R))
+        X .+= dX
+        R = rhs - M.A64 * X
+    end
+    return X
+end
+
+# Unified solve helper dispatching between dense LU, mixed-precision LU, and
+# matrix-free chunked Block-GMRES with Patch-Jacobi right preconditioning.
 function _sie_solve_rhs(F_lu::LinearAlgebra.LU, rhs::Matrix{ComplexF64};
         gmres_tol::Float64 = 1e-8, gmres_restart::Int = 40,
         gmres_maxiter::Int = 200, block_size::Int = 16)

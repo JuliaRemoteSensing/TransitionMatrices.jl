@@ -18,6 +18,7 @@ using Wigxjpf: wig3jj, wig_table_init, wig_table_free, wig_temp_init, wig_thread
 const 𝐈 = GenericLinearAlgebra.I
 
 include("compat/index.jl")
+include("backend.jl")
 include("special_functions/index.jl")
 include("common/index.jl")
 include("shapes/index.jl")
@@ -52,7 +53,8 @@ export OrderDegreeIterator, rotate, amplitude_matrix, phase_matrix, scattering_m
        albedo, asymmetry_parameter,
        transition_matrix, transition_matrix_m, transition_matrix_m₀,
        transition_matrix_iitm, prepare_sh, transition_matrix_spectrum,
-       ShPreparation,
+       ShPreparation, prepare_sie, SIEPreparation,
+       AbstractComputeBackend, CPUBackend, KABackend, gpu_backend,
        AbstractSolver, AbstractFixedSolver, EBCM, IITM, ConformalIITM, ShMatrix,
        SurfaceIntegral, AdaptiveSurfaceIntegral,
        Iterative, ConvergencePolicy,
