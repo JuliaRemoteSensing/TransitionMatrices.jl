@@ -103,7 +103,7 @@ end
                     node_order = 5, public_order = 8, near_order = 10,
                     cross_order = 10, radiation_order = max(public_order, 10),
                     near_factor = 1.6, linear_solver = :lu,
-                    gmres_tol = 1e-8, gmres_restart = 40, gmres_maxiter = 200,
+                    gmres_tol = nothing, gmres_restart = 40, gmres_maxiter = 200,
                     block_size = 16, mlfma_depth = 3, mlfma_digits = 6)
 
 Fixed-discretization high-order normalized Müller Surface Integral Equation
@@ -121,13 +121,17 @@ projects surface traces onto Mishchenko VSWFs to return a `TransitionMatrix`.
   iterative refinement (half the factorization memory, full `Float64` accuracy);
 - `:gmres`: matrix-free direct far-field action + Patch-Jacobi right
   preconditioner + rank-deflated Block-GMRES (supports `backend = gpu_backend(...)`
-  via `KernelAbstractions.jl` on CUDA, AMDGPU, Metal, and CPU; on `Float32`
-  backends such as Metal, `gmres_tol` is floored at `1e-5`);
+  via `KernelAbstractions.jl` on CUDA, AMDGPU, Metal, and CPU);
 - `:mlfma`: octree Multilevel Fast Multipole Algorithm (`O(N log N)` far-field
   action) + Patch-Jacobi + Block-GMRES. Requires a single-interface scatterer
   with strictly positive real refractive index (`real(m) > 0, imag(m) == 0`),
   `2 ≤ mlfma_depth ≤ 8`, and `3 ≤ mlfma_digits ≤ 10` (automatically falls back
   to the exact direct regional action in the subwavelength low-frequency regime).
+
+When `gmres_tol = nothing` (default), automatically selects `1e-8` on `Float64`
+backends, `1e-5` on `Float32` backends (e.g. Metal), and `1e-12` for `:mixed_lu`.
+Explicitly requesting `gmres_tol < 1e-5` on a `Float32` backend throws an
+`ArgumentError`.
 """
 struct SurfaceIntegral <: AbstractFixedSolver
     nₘₐₓ::Int
@@ -140,7 +144,7 @@ struct SurfaceIntegral <: AbstractFixedSolver
     radiation_order::Int
     near_factor::Float64
     linear_solver::Symbol
-    gmres_tol::Float64
+    gmres_tol::Union{Nothing, Float64}
     gmres_restart::Int
     gmres_maxiter::Int
     block_size::Int
@@ -158,16 +162,17 @@ function SurfaceIntegral(nₘₐₓ::Integer;
         radiation_order::Integer = max(Int(public_order), 10),
         near_factor::Real = 1.6,
         linear_solver::Symbol = :lu,
-        gmres_tol::Real = 1e-8,
+        gmres_tol::Union{Nothing, Real} = nothing,
         gmres_restart::Integer = 40,
         gmres_maxiter::Integer = 200,
         block_size::Integer = 16,
         mlfma_depth::Integer = 3,
         mlfma_digits::Integer = 6)
+    tol = gmres_tol === nothing ? nothing : Float64(gmres_tol)
     return SurfaceIntegral(Int(nₘₐₓ), Int(subdivisions), Int(inner_subdivisions),
         Int(node_order), Int(public_order), Int(near_order), Int(cross_order),
         Int(radiation_order), Float64(near_factor), linear_solver,
-        Float64(gmres_tol), Int(gmres_restart), Int(gmres_maxiter), Int(block_size),
+        tol, Int(gmres_restart), Int(gmres_maxiter), Int(block_size),
         Int(mlfma_depth), Int(mlfma_digits))
 end
 
@@ -179,18 +184,21 @@ end
                             near_factor = 1.6,
                             rtol_Csca = 1e-4, rtol_Cext = 1e-4, atol_g = 1e-4,
                             strict = false, linear_solver = :lu,
-                            gmres_tol = 1e-8, gmres_restart = 40,
+                            gmres_tol = nothing, gmres_restart = 40,
                             gmres_maxiter = 200, block_size = 16,
                             mlfma_depth = 3, mlfma_digits = 6)
 
 Adaptive modal-order high-order normalized Müller SIE T-matrix solver.
 Prepares the surface operator once (dense LU with `linear_solver = :lu`,
-matrix-free direct with `:gmres`, or octree MLFMA with `:mlfma`, which requires
-a single-interface scatterer with strictly positive real refractive index,
-`2 ≤ mlfma_depth ≤ 8`, and `3 ≤ mlfma_digits ≤ 10`) and
-incrementally extends the modal order `nₛₜₐᵣₜ, nₛₜₐᵣₜ + step, …, nₘₐₓ`, reusing
-all previously solved surface response columns and lower-order `𝐓` blocks until
-`Csca`, `Cext`, and `g` converge within `(rtol_Csca, rtol_Cext, atol_g)`.
+mixed-precision LU with `:mixed_lu`, matrix-free direct with `:gmres`, or octree
+MLFMA with `:mlfma`, which requires a single-interface scatterer with strictly
+positive real refractive index, `2 ≤ mlfma_depth ≤ 8`, and `3 ≤ mlfma_digits ≤ 10`)
+and incrementally extends the modal order `nₛₜₐᵣₜ, nₛₜₐᵣₜ + step, …, nₘₐₓ`,
+reusing all previously solved surface response columns and lower-order `𝐓`
+blocks until `Csca`, `Cext`, and `g` converge within `(rtol_Csca, rtol_Cext, atol_g)`.
+
+When `gmres_tol = nothing` (default), automatically selects `1e-8` on `Float64`
+backends, `1e-5` on `Float32` backends (e.g. Metal), and `1e-12` for `:mixed_lu`.
 
 If the modal order budget `nₘₐₓ` is exhausted without verifying convergence
 (including single-stage `nₛₜₐᵣₜ == nₘₐₓ`), emits a warning and returns the
@@ -214,7 +222,7 @@ struct AdaptiveSurfaceIntegral <: AbstractSolver
     atol_g::Float64
     strict::Bool
     linear_solver::Symbol
-    gmres_tol::Float64
+    gmres_tol::Union{Nothing, Float64}
     gmres_restart::Int
     gmres_maxiter::Int
     block_size::Int
@@ -239,18 +247,19 @@ function AdaptiveSurfaceIntegral(;
         atol_g::Real = 1e-4,
         strict::Bool = false,
         linear_solver::Symbol = :lu,
-        gmres_tol::Real = 1e-8,
+        gmres_tol::Union{Nothing, Real} = nothing,
         gmres_restart::Integer = 40,
         gmres_maxiter::Integer = 200,
         block_size::Integer = 16,
         mlfma_depth::Integer = 3,
         mlfma_digits::Integer = 6)
+    tol = gmres_tol === nothing ? nothing : Float64(gmres_tol)
     return AdaptiveSurfaceIntegral(Int(nₛₜₐᵣₜ), Int(nₘₐₓ), Int(step),
         Int(subdivisions), Int(inner_subdivisions), Int(node_order),
         Int(public_order), Int(near_order), Int(cross_order),
         Int(radiation_order), Float64(near_factor), Float64(rtol_Csca),
         Float64(rtol_Cext), Float64(atol_g), strict, linear_solver,
-        Float64(gmres_tol), Int(gmres_restart), Int(gmres_maxiter), Int(block_size),
+        tol, Int(gmres_restart), Int(gmres_maxiter), Int(block_size),
         Int(mlfma_depth), Int(mlfma_digits))
 end
 
@@ -288,7 +297,7 @@ modal orders without rebuilding the mesh or re-uploading GPU buffers.
 function prepare_sie(s::AbstractShape, λ,
         slv::Union{SurfaceIntegral, AdaptiveSurfaceIntegral};
         backend::AbstractComputeBackend = CPUBackend())
-    _sie_validate_gmres_opts(slv.linear_solver, slv.gmres_tol, slv.gmres_restart,
+    eff_tol = _sie_validate_gmres_opts(slv.linear_solver, slv.gmres_tol, slv.gmres_restart,
         slv.gmres_maxiter, slv.block_size, slv.mlfma_depth, slv.mlfma_digits, backend)
     outer_mesh, m_shell, solver_op, d_out, d_tot, k = _sie_build_and_factor(s, λ;
         subdivisions = slv.subdivisions,
@@ -303,7 +312,7 @@ function prepare_sie(s::AbstractShape, λ,
         mlfma_digits = slv.mlfma_digits,
         backend = backend)
     return SIEPreparation(s, Float64(λ), k, outer_mesh, m_shell, solver_op, d_out, d_tot,
-        slv.radiation_order, slv.linear_solver, slv.gmres_tol, slv.gmres_restart,
+        slv.radiation_order, slv.linear_solver, eff_tol, slv.gmres_restart,
         slv.gmres_maxiter, slv.block_size, backend)
 end
 

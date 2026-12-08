@@ -347,7 +347,8 @@ function _sie_build_and_factor(s::AbstractShape, λ::Real;
     end
 end
 
-function _sie_validate_gmres_opts(linear_solver::Symbol, gmres_tol::Float64,
+function _sie_validate_gmres_opts(linear_solver::Symbol,
+        gmres_tol::Union{Nothing, Float64},
         gmres_restart::Int, gmres_maxiter::Int, block_size::Int,
         mlfma_depth::Int, mlfma_digits::Int,
         backend::AbstractComputeBackend = CPUBackend())
@@ -359,9 +360,19 @@ function _sie_validate_gmres_opts(linear_solver::Symbol, gmres_tol::Float64,
         throw(ArgumentError(
             "KABackend currently supports `linear_solver = :gmres` only (got `:$linear_solver`); pass `linear_solver = :gmres` or `backend = CPUBackend()`"))
     end
+    is_fp32 = backend_precision(backend) === Float32
+    eff_tol = if gmres_tol === nothing
+        linear_solver === :mixed_lu ? 1e-12 : (is_fp32 ? 1e-5 : 1e-8)
+    else
+        gmres_tol
+    end
     if linear_solver === :mixed_lu || linear_solver === :gmres || linear_solver === :mlfma
-        (isfinite(gmres_tol) && 0.0 < gmres_tol < 1.0) ||
+        (isfinite(eff_tol) && 0.0 < eff_tol < 1.0) ||
             throw(ArgumentError("gmres_tol must satisfy 0 < gmres_tol < 1"))
+        if is_fp32 && gmres_tol !== nothing && eff_tol < 1e-5
+            throw(ArgumentError(
+                "gmres_tol = $eff_tol is tighter than the 1e-5 precision floor of Float32 backends (e.g. Metal); omit `gmres_tol` for automatic selection, pass `gmres_tol ≥ 1e-5`, or use a Float64 backend"))
+        end
     end
     if linear_solver === :gmres || linear_solver === :mlfma
         gmres_restart ≥ 1 || throw(ArgumentError("gmres_restart must be ≥ 1"))
@@ -372,6 +383,7 @@ function _sie_validate_gmres_opts(linear_solver::Symbol, gmres_tol::Float64,
         (2 ≤ mlfma_depth ≤ 8) || throw(ArgumentError("mlfma_depth must be between 2 and 8"))
         (3 ≤ mlfma_digits ≤ 10) || throw(ArgumentError("mlfma_digits must be between 3 and 10"))
     end
+    return eff_tol
 end
 
 function _sie_solve_from_prep(prep::SIEPreparation, nₘₐₓ::Int)
@@ -394,18 +406,18 @@ function transition_matrix_sie(s::AbstractShape, λ::Real, nₘₐₓ::Int;
         node_order::Int = 5, public_order::Int = 8, near_order::Int = 10,
         cross_order::Int = 10, radiation_order::Int = max(public_order, 10),
         near_factor::Float64 = 1.6, linear_solver::Symbol = :lu,
-        gmres_tol::Float64 = 1e-8, gmres_restart::Int = 40,
+        gmres_tol::Union{Nothing, Float64} = nothing, gmres_restart::Int = 40,
         gmres_maxiter::Int = 200, block_size::Int = 16,
         mlfma_depth::Int = 3, mlfma_digits::Int = 6,
         backend::AbstractComputeBackend = CPUBackend())
     nₘₐₓ ≥ 1 || throw(ArgumentError("nₘₐₓ must be ≥ 1"))
-    _sie_validate_gmres_opts(linear_solver, gmres_tol, gmres_restart, gmres_maxiter,
-        block_size, mlfma_depth, mlfma_digits, backend)
+    eff_tol = _sie_validate_gmres_opts(linear_solver, gmres_tol, gmres_restart,
+        gmres_maxiter, block_size, mlfma_depth, mlfma_digits, backend)
     outer_mesh, m_shell, solver_op, d_out, d_tot, k = _sie_build_and_factor(s, λ;
         subdivisions, inner_subdivisions, node_order, public_order, near_order,
         cross_order, near_factor, linear_solver, mlfma_depth, mlfma_digits, backend)
     prep = SIEPreparation(s, Float64(λ), k, outer_mesh, m_shell, solver_op, d_out, d_tot,
-        radiation_order, linear_solver, gmres_tol, gmres_restart, gmres_maxiter,
+        radiation_order, linear_solver, eff_tol, gmres_restart, gmres_maxiter,
         block_size, backend)
     return _sie_solve_from_prep(prep, nₘₐₓ)
 end
@@ -422,7 +434,7 @@ function transition_matrix_sie_adaptive(s::AbstractShape, λ::Real;
         near_factor::Float64 = 1.6,
         rtol_Csca::Float64 = 1e-4, rtol_Cext::Float64 = 1e-4,
         atol_g::Float64 = 1e-4, strict::Bool = false,
-        linear_solver::Symbol = :lu, gmres_tol::Float64 = 1e-8,
+        linear_solver::Symbol = :lu, gmres_tol::Union{Nothing, Float64} = nothing,
         gmres_restart::Int = 40, gmres_maxiter::Int = 200, block_size::Int = 16,
         mlfma_depth::Int = 3, mlfma_digits::Int = 6,
         backend::AbstractComputeBackend = CPUBackend())
@@ -432,8 +444,8 @@ function transition_matrix_sie_adaptive(s::AbstractShape, λ::Real;
     if nₛₜₐᵣₜ > 0 && nₘₐₓ > 0 && nₛₜₐᵣₜ > nₘₐₓ
         throw(ArgumentError("nₛₜₐᵣₜ ($nₛₜₐᵣₜ) must not exceed nₘₐₓ ($nₘₐₓ)"))
     end
-    _sie_validate_gmres_opts(linear_solver, gmres_tol, gmres_restart, gmres_maxiter,
-        block_size, mlfma_depth, mlfma_digits, backend)
+    eff_tol = _sie_validate_gmres_opts(linear_solver, gmres_tol, gmres_restart,
+        gmres_maxiter, block_size, mlfma_depth, mlfma_digits, backend)
 
     k = 2π / Float64(λ)
     kr = k * Float64(rmax(s))
@@ -471,7 +483,7 @@ function transition_matrix_sie_adaptive(s::AbstractShape, λ::Real;
         tot_K = old_K + new_K
 
         rhs_new = _sie_incident_rhs(outer_mesh, ord, k, m_shell, new_modes, d_tot)
-        sol_new = _sie_solve_rhs(solver_op, rhs_new; gmres_tol, gmres_restart,
+        sol_new = _sie_solve_rhs(solver_op, rhs_new; gmres_tol = eff_tol, gmres_restart,
             gmres_maxiter, block_size)
         sol_out_new = Matrix{ComplexF64}(view(sol_new, 1:d_out, :))
         push!(sol_chunks, sol_out_new)

@@ -414,27 +414,27 @@ end
     @test maximum(abs, T_grs_ka64.container .- T_grs_lu.container) /
           maximum(abs, T_grs_lu.container) < 1e-7
 
-    # 4. KernelAbstractions Float32 path (exercises Metal-compatible pure-Float32 kernels)
+    # 4. KernelAbstractions Float32 path (auto-selects gmres_tol = 1e-5 with zero warnings)
     bk32 = gpu_backend(KernelAbstractions.CPU(); precision = Float32)
     @test backend_precision(bk32) === Float32
     prep_ka32 = prepare_sie(sph, λ, SurfaceIntegral(4; subdivisions = 1, node_order = 3,
-        public_order = 4, near_order = 6, radiation_order = 6, linear_solver = :gmres,
-        gmres_tol = 1e-5); backend = bk32)
+        public_order = 4, near_order = 6, radiation_order = 6, linear_solver = :gmres);
+        backend = bk32)
     @test occursin("_KASingleInterfaceAction", string(typeof(prep_ka32.solver_op)))
     @test prep_ka32.solver_op.k isa Float32
+    @test prep_ka32.gmres_tol == 1e-5
     T_ka32 = transition_matrix(prep_ka32, 4)
     @test maximum(abs, T_ka32.container .- T_lu.container) / maximum(abs, T_lu.container) < 2e-4
 
-    # Tighter-than-1e-5 gmres_tol on Float32 emits a warning
-    @test_logs (:warn, r"Float32 KA backend relaxing gmres_tol") transition_matrix(sph, λ,
+    # Explicitly requesting gmres_tol < 1e-5 on Float32 fails fast with ArgumentError
+    @test_throws ArgumentError transition_matrix(sph, λ,
         SurfaceIntegral(2; subdivisions = 1, node_order = 3, public_order = 4,
             near_order = 4, radiation_order = 4, linear_solver = :gmres, gmres_tol = 1e-8);
         backend = bk32)
 
     T_cs_ka32 = transition_matrix(cs, λ, SurfaceIntegral(4; subdivisions = 1,
         inner_subdivisions = 1, node_order = 3, public_order = 4, near_order = 6,
-        cross_order = 6, radiation_order = 6, linear_solver = :gmres, gmres_tol = 1e-5);
-        backend = bk32)
+        cross_order = 6, radiation_order = 6, linear_solver = :gmres); backend = bk32)
     @test maximum(abs, T_cs_ka32.container .- T_cs_lu.container) /
           maximum(abs, T_cs_lu.container) < 2e-4
 

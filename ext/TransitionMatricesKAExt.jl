@@ -677,23 +677,19 @@ function (op::_KATwoInterfaceAction{B, FT})(X_host::AbstractMatrix{ComplexF64}) 
     return Y_host
 end
 
-# Effective GMRES tolerance respects Float32 hardware floor on FP32-only GPUs (e.g. Metal).
 function TransitionMatrices._sie_solve_rhs(
         op::Union{_KASingleInterfaceAction{B, FT}, _KATwoInterfaceAction{B, FT}},
         rhs::Matrix{ComplexF64};
-        gmres_tol::Float64 = 1e-8, gmres_restart::Int = 40,
-        gmres_maxiter::Int = 200, block_size::Int = 16) where {B, FT}
-    eff_tol = FT === Float32 ? max(gmres_tol, 1e-5) : gmres_tol
-    if eff_tol > gmres_tol
-        @warn "Float32 KA backend relaxing gmres_tol from $gmres_tol to $eff_tol (Float32 hardware precision floor)"
-    end
+        gmres_tol::Float64 = FT === Float32 ? 1e-5 : 1e-8,
+        gmres_restart::Int = 40, gmres_maxiter::Int = 200,
+        block_size::Int = 16) where {B, FT}
     rows, ncols = size(rhs)
     sol = Matrix{ComplexF64}(undef, rows, ncols)
     for first in 1:block_size:ncols
         last = min(first + block_size - 1, ncols)
         blk = Matrix{ComplexF64}(view(rhs, :, first:last))
         X_blk, _, _ = _sie_block_gmres(op, blk; precond = op.precond,
-            restart = gmres_restart, maxiter = gmres_maxiter, tol = eff_tol)
+            restart = gmres_restart, maxiter = gmres_maxiter, tol = gmres_tol)
         sol[:, first:last] .= X_blk
     end
     return sol
