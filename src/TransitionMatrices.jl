@@ -68,7 +68,7 @@ const calc_Cext = extinction_cross_section
 const calc_Csca = scattering_cross_section
 const calc_Cabs = absorption_cross_section
 
-export calc_T, calc_T_iitm, calc_S, calc_Z, calc_F, calc_ω,
+export calc_T, calc_T_iitm, calc_S, calc_Z, calc_F, calc_g, calc_ω,
        calc_Csca, calc_Cext, calc_Cabs
 
 # Shape related exports

@@ -33,8 +33,7 @@ end
 # ── Per-shape conformal geometry queries ──────────────────────────────────────
 
 function _inside_arcs(s::Prism{N, T}, ρ, zc) where {N, T}
-    bₚ = s.a / (2 * tan(T(π) / N))
-    Rc = s.a / (2 * sin(T(π) / N))
+    bₚ, Rc = _ngon_radii(N, s.a)
     hh = s.h / 2
     period = 2 * T(π) / N
     if abs(zc) > hh || ρ ≥ Rc
@@ -61,8 +60,7 @@ function _inside_arcs(s::Bullet{N, T}, ρ, zc) where {N, T}
 end
 
 function _theta_breakpoints(s::Prism{N, T}, r) where {N, T}
-    bₚ = s.a / (2 * tan(T(π) / N))
-    Rc = s.a / (2 * sin(T(π) / N))
+    bₚ, Rc = _ngon_radii(N, s.a)
     bks = T[]
     hr = s.h / (2r)
     (0 < hr < 1) && push!(bks, acos(hr))
@@ -75,8 +73,8 @@ end
 
 function _theta_breakpoints(s::Bullet{N, T}, r) where {N, T}
     b, Rc, z_b, z_p, z_a, t = _bullet_dims(s)
-    ez_θ = sqrt(eps(T))
-    ez_r = ez_θ * r
+    ez_ϑ = sqrt(eps(T))
+    ez_r = ez_ϑ * r
     bks = T[]
     for zz in (z_b, z_p, z_a)
         abs(zz) ≥ r && continue
@@ -86,9 +84,9 @@ function _theta_breakpoints(s::Bullet{N, T}, r) where {N, T}
     end
     for rad in (b, Rc)
         rad < r || continue
-        for θ in (asin(rad / r), T(π) - asin(rad / r))
-            z = r * cos(θ)
-            z_b - ez_r ≤ z ≤ z_p + ez_r && push!(bks, θ)
+        for ϑ in (asin(rad / r), T(π) - asin(rad / r))
+            z = r * cos(ϑ)
+            z_b - ez_r ≤ z ≤ z_p + ez_r && push!(bks, ϑ)
         end
     end
     if t > 0
@@ -97,14 +95,14 @@ function _theta_breakpoints(s::Bullet{N, T}, r) where {N, T}
             ψ0 = atan(rad, t)
             val = rad * z_a / (R * r)
             abs(val) ≤ 1 || continue
-            for θ in (asin(val) - ψ0, T(π) - asin(val) - ψ0)
-                (0 ≤ θ ≤ T(π)) || continue
-                z = r * cos(θ)
-                z_p - ez_r ≤ z ≤ z_a + ez_r && push!(bks, θ)
+            for ϑ in (asin(val) - ψ0, T(π) - asin(val) - ψ0)
+                (0 ≤ ϑ ≤ T(π)) || continue
+                z = r * cos(ϑ)
+                z_p - ez_r ≤ z ≤ z_a + ez_r && push!(bks, ϑ)
             end
         end
     end
-    interior = filter(θ -> ez_θ < θ < T(π) - ez_θ, bks)
+    interior = filter(ϑ -> ez_ϑ < ϑ < T(π) - ez_ϑ, bks)
     return _dedup_sorted(interior, T(1e-10))
 end
 
@@ -123,8 +121,7 @@ end
 
 function _conformal_theta_nodes(s::Prism{N, T}, r, nϑ_panel;
         sqrt_sub::Bool = false) where {N, T}
-    bₚ = s.a / (2 * tan(T(π) / N))
-    Rc = s.a / (2 * sin(T(π) / N))
+    bₚ, Rc = _ngon_radii(N, s.a)
     hh = s.h / 2
     bks = _theta_breakpoints(s, r)
     edges = vcat(zero(T), bks, T(π) / 2)
@@ -249,8 +246,7 @@ function _radial_scale_tols(::Type{T}, rₘᵢₙ, rₘₐₓ) where {T}
 end
 
 function _critical_radii(s::Prism{N, T}, rₘᵢₙ, rₘₐₓ) where {N, T}
-    bₚ = s.a / (2 * tan(T(π) / N))
-    Rc = s.a / (2 * sin(T(π) / N))
+    bₚ, Rc = _ngon_radii(N, s.a)
     hh = s.h / 2
     cands = T[bₚ, Rc, hypot(bₚ, hh), hypot(Rc, hh), hh]
     _, tol = _radial_scale_tols(T, rₘᵢₙ, rₘₐₓ)
@@ -269,7 +265,7 @@ end
 
 function _conformal_radial_nodes(s::Prism{N, T}, rₘᵢₙ, rₘₐₓ, Nr_panel;
         radial_sqrt::Bool = false) where {N, T}
-    bₚ = s.a / (2 * tan(T(π) / N))
+    bₚ, _ = _ngon_radii(N, s.a)
     hh = s.h / 2
     sqrt_radii = T[bₚ, hypot(bₚ, hh)]
     edges = vcat(rₘᵢₙ, _critical_radii(s, rₘᵢₙ, rₘₐₓ), rₘₐₓ)
@@ -477,15 +473,31 @@ function _conformal_mobius_step!(Ts, degrees_list, subpanels, shell, k, Nr_panel
     s_prev = ones(ST, nₘₐₓ)
     s_ratio = similar(s_prev)
 
+    # Preallocate per-block RK4 scratch buffers once across all radial steps.
+    rk_ws = [begin
+                 L = length(degs)
+                 n4 = 4L
+                 n2 = 2L
+                 (; tmp = Matrix{CT}(undef, n4, n4),
+                    K2 = Matrix{CT}(undef, n4, n4),
+                    K3 = Matrix{CT}(undef, n4, n4),
+                    K4 = Matrix{CT}(undef, n4, n4),
+                    Φ = Matrix{CT}(undef, n4, n4),
+                    num = Matrix{CT}(undef, n2, n2),
+                    den = Matrix{CT}(undef, n2, n2))
+             end for degs in degrees_list]
+
     r_cached = T(NaN)
     cached_shell = nothing
 
     for (τ0, τ1, rof, drof) in subpanels
         h = (τ1 - τ0) / Nr_panel
+        h2 = h / 2
+        h6 = h / 6
         for stp in 0:(Nr_panel - 1)
             τa = τ0 + stp * h
-            ra, rm, rb = rof(τa), rof(τa + h / 2), rof(τa + h)
-            Ja, Jm, Jb = drof(τa), drof(τa + h / 2), drof(τa + h)
+            ra, rm, rb = rof(τa), rof(τa + h2), rof(τa + h)
+            Ja, Jm, Jb = drof(τa), drof(τa + h2), drof(τa + h)
             Ua, Jda, Hda = (cached_shell !== nothing && ra == r_cached) ? cached_shell : shell(ra)
             Um, Jdm, Hdm = shell(rm)
             Ub, Jdb, Hdb = shell(rb)
@@ -508,18 +520,47 @@ function _conformal_mobius_step!(Ts, degrees_list, subpanels, shell, k, Nr_panel
                 Ma = _iitm_mobius_Mblock(CT, k, Ua[bi], Jda, Hda, s_mid, degs, Ja)
                 Mm = _iitm_mobius_Mblock(CT, k, Um[bi], Jdm, Hdm, s_mid, degs, Jm)
                 Mb = _iitm_mobius_Mblock(CT, k, Ub[bi], Jdb, Hdb, s_mid, degs, Jb)
-                Idn = Matrix{CT}(𝐈, 4L, 4L)
-                K1 = Ma
-                K2 = Mm * (Idn + (h / 2) * K1)
-                K3 = Mm * (Idn + (h / 2) * K2)
-                K4 = Mb * (Idn + h * K3)
-                Φ = Idn + (h / 6) * (K1 + 2K2 + 2K3 + K4)
+                ws = rk_ws[bi]
+                tmp, K2, K3, K4, Φ = ws.tmp, ws.K2, ws.K3, ws.K4, ws.Φ
+                n4 = 4L
+
+                # K1 = Ma; K2 = Mm * (I + (h/2)*K1)
+                @. tmp = h2 * Ma
+                @inbounds for d in 1:n4
+                    tmp[d, d] += one(CT)
+                end
+                mul!(K2, Mm, tmp)
+
+                # K3 = Mm * (I + (h/2)*K2)
+                @. tmp = h2 * K2
+                @inbounds for d in 1:n4
+                    tmp[d, d] += one(CT)
+                end
+                mul!(K3, Mm, tmp)
+
+                # K4 = Mb * (I + h*K3)
+                @. tmp = h * K3
+                @inbounds for d in 1:n4
+                    tmp[d, d] += one(CT)
+                end
+                mul!(K4, Mb, tmp)
+
+                # Φ = I + (h/6) * (K1 + 2K2 + 2K3 + K4)
+                @. Φ = h6 * (Ma + 2 * K2 + 2 * K3 + K4)
+                @inbounds for d in 1:n4
+                    Φ[d, d] += one(CT)
+                end
+
                 Φ11 = @view Φ[1:(2L), 1:(2L)]
                 Φ12 = @view Φ[1:(2L), (2L + 1):(4L)]
                 Φ21 = @view Φ[(2L + 1):(4L), 1:(2L)]
                 Φ22 = @view Φ[(2L + 1):(4L), (2L + 1):(4L)]
                 𝐓 = Ts[bi]
-                Ts[bi] = _iitm_rdiv(Φ21 + Φ22 * 𝐓, Φ11 + Φ12 * 𝐓)
+                mul!(ws.num, Φ22, 𝐓)
+                ws.num .+= Φ21
+                mul!(ws.den, Φ12, 𝐓)
+                ws.den .+= Φ11
+                Ts[bi] = _iitm_rdiv(ws.num, ws.den)
             end
 
             copyto!(s_prev, s_mid)

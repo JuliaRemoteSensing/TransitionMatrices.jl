@@ -221,13 +221,71 @@ function _iitm_axisymmetric_shell_u(s, r, x, w, ε, within, d, πₘₙ, τ, a½
         m_order)
 end
 
+# O(L²) sparse block-diagonal products for 3L×2L radial matrices (𝐉, 𝐇, ∂𝐉, ∂𝐇)
+# and 3L×3L block-diagonal Green's matrices (𝐆, ∂𝐆).
+function _iitm_bd_tmult(𝐀::AbstractMatrix, 𝐐::AbstractMatrix)
+    m, n2 = size(𝐀)
+    L = n2 ÷ 2
+    ncol = size(𝐐, 2)
+    CT = promote_type(eltype(𝐀), eltype(𝐐))
+    out = Matrix{CT}(undef, n2, ncol)
+    @inbounds for c in 1:ncol
+        for i in 1:L
+            r1, r2, r3 = 3i - 2, 3i - 1, 3i
+            k1, k2 = 2i - 1, 2i
+            out[k1, c] = 𝐀[r1, k1] * 𝐐[r1, c]
+            out[k2, c] = 𝐀[r2, k2] * 𝐐[r2, c] + 𝐀[r3, k2] * 𝐐[r3, c]
+        end
+    end
+    return out
+end
+
+function _iitm_bd_rmult(𝐗::AbstractMatrix, 𝐁::AbstractMatrix)
+    nrow = size(𝐗, 1)
+    n2 = size(𝐁, 2)
+    L = n2 ÷ 2
+    CT = promote_type(eltype(𝐗), eltype(𝐁))
+    out = Matrix{CT}(undef, nrow, n2)
+    @inbounds for j in 1:L
+        c1, c2, c3 = 3j - 2, 3j - 1, 3j
+        k1, k2 = 2j - 1, 2j
+        b1, b2, b3 = 𝐁[c1, k1], 𝐁[c2, k2], 𝐁[c3, k2]
+        for r in 1:nrow
+            out[r, k1] = 𝐗[r, c1] * b1
+            out[r, k2] = 𝐗[r, c2] * b2 + 𝐗[r, c3] * b3
+        end
+    end
+    return out
+end
+
+function _iitm_bd_gmult(𝐀::AbstractMatrix, 𝐆::AbstractMatrix)
+    m = size(𝐀, 1)
+    L = m ÷ 3
+    CT = promote_type(eltype(𝐀), eltype(𝐆))
+    out = Matrix{CT}(undef, m, m)
+    @inbounds for j in 1:L
+        c1, c2, c3 = 3j - 2, 3j - 1, 3j
+        g11 = 𝐆[c1, c1]
+        g22, g23 = 𝐆[c2, c2], 𝐆[c2, c3]
+        g32, g33 = 𝐆[c3, c2], 𝐆[c3, c3]
+        for r in 1:m
+            a1, a2, a3 = 𝐀[r, c1], 𝐀[r, c2], 𝐀[r, c3]
+            out[r, c1] = a1 * g11
+            out[r, c2] = a2 * g22 + a3 * g32
+            out[r, c3] = a2 * g23 + a3 * g33
+        end
+    end
+    return out
+end
+
 function _iitm_project_q_block_values(k, 𝐉, 𝐇, 𝐐)
-    𝐉ᵀ𝐐 = transpose(𝐉) * 𝐐
-    𝐇ᵀ𝐐 = transpose(𝐇) * 𝐐
-    𝐐ⱼⱼ = im * k * 𝐉ᵀ𝐐 * 𝐉
-    𝐐ⱼₕ = im * k * 𝐉ᵀ𝐐 * 𝐇
-    𝐐ₕⱼ = im * k * 𝐇ᵀ𝐐 * 𝐉
-    𝐐ₕₕ = im * k * 𝐇ᵀ𝐐 * 𝐇
+    𝐉ᵀ𝐐 = _iitm_bd_tmult(𝐉, 𝐐)
+    𝐇ᵀ𝐐 = _iitm_bd_tmult(𝐇, 𝐐)
+    ik = im * k
+    𝐐ⱼⱼ = ik .* _iitm_bd_rmult(𝐉ᵀ𝐐, 𝐉)
+    𝐐ⱼₕ = ik .* _iitm_bd_rmult(𝐉ᵀ𝐐, 𝐇)
+    𝐐ₕⱼ = ik .* _iitm_bd_rmult(𝐇ᵀ𝐐, 𝐉)
+    𝐐ₕₕ = ik .* _iitm_bd_rmult(𝐇ᵀ𝐐, 𝐇)
 
     return 𝐐ⱼⱼ, 𝐐ⱼₕ, 𝐐ₕⱼ, 𝐐ₕₕ, 𝐉ᵀ𝐐, 𝐇ᵀ𝐐
 end
@@ -247,31 +305,33 @@ end
 function _iitm_project_q_block_derivatives(k, ∂k, 𝐉, 𝐇, 𝐐, ∂𝐉, ∂𝐇, ∂𝐐,
         𝐐ⱼⱼ, 𝐐ⱼₕ, 𝐐ₕⱼ, 𝐐ₕₕ,
         𝐉ᵀ𝐐, 𝐇ᵀ𝐐)
-    ∂𝐉ᵀ𝐐 = transpose(∂𝐉) * 𝐐
-    ∂𝐇ᵀ𝐐 = transpose(∂𝐇) * 𝐐
-    𝐉ᵀ∂𝐐 = transpose(𝐉) * ∂𝐐
-    𝐇ᵀ∂𝐐 = transpose(𝐇) * ∂𝐐
+    ∂𝐉ᵀ𝐐 = _iitm_bd_tmult(∂𝐉, 𝐐)
+    ∂𝐇ᵀ𝐐 = _iitm_bd_tmult(∂𝐇, 𝐐)
+    𝐉ᵀ∂𝐐 = _iitm_bd_tmult(𝐉, ∂𝐐)
+    𝐇ᵀ∂𝐐 = _iitm_bd_tmult(𝐇, ∂𝐐)
     ∂k_over_k = ∂k / k
+    ik = im * k
 
-    ∂𝐐ⱼⱼ = ∂k_over_k * 𝐐ⱼⱼ +
-           im * k * (∂𝐉ᵀ𝐐 * 𝐉 + 𝐉ᵀ∂𝐐 * 𝐉 + 𝐉ᵀ𝐐 * ∂𝐉)
-    ∂𝐐ⱼₕ = ∂k_over_k * 𝐐ⱼₕ +
-           im * k * (∂𝐉ᵀ𝐐 * 𝐇 + 𝐉ᵀ∂𝐐 * 𝐇 + 𝐉ᵀ𝐐 * ∂𝐇)
-    ∂𝐐ₕⱼ = ∂k_over_k * 𝐐ₕⱼ +
-           im * k * (∂𝐇ᵀ𝐐 * 𝐉 + 𝐇ᵀ∂𝐐 * 𝐉 + 𝐇ᵀ𝐐 * ∂𝐉)
-    ∂𝐐ₕₕ = ∂k_over_k * 𝐐ₕₕ +
-           im * k * (∂𝐇ᵀ𝐐 * 𝐇 + 𝐇ᵀ∂𝐐 * 𝐇 + 𝐇ᵀ𝐐 * ∂𝐇)
+    ∂𝐐ⱼⱼ = ∂k_over_k .* 𝐐ⱼⱼ .+
+           ik .* (_iitm_bd_rmult(∂𝐉ᵀ𝐐 .+ 𝐉ᵀ∂𝐐, 𝐉) .+ _iitm_bd_rmult(𝐉ᵀ𝐐, ∂𝐉))
+    ∂𝐐ⱼₕ = ∂k_over_k .* 𝐐ⱼₕ .+
+           ik .* (_iitm_bd_rmult(∂𝐉ᵀ𝐐 .+ 𝐉ᵀ∂𝐐, 𝐇) .+ _iitm_bd_rmult(𝐉ᵀ𝐐, ∂𝐇))
+    ∂𝐐ₕⱼ = ∂k_over_k .* 𝐐ₕⱼ .+
+           ik .* (_iitm_bd_rmult(∂𝐇ᵀ𝐐 .+ 𝐇ᵀ∂𝐐, 𝐉) .+ _iitm_bd_rmult(𝐇ᵀ𝐐, ∂𝐉))
+    ∂𝐐ₕₕ = ∂k_over_k .* 𝐐ₕₕ .+
+           ik .* (_iitm_bd_rmult(∂𝐇ᵀ𝐐 .+ 𝐇ᵀ∂𝐐, 𝐇) .+ _iitm_bd_rmult(𝐇ᵀ𝐐, ∂𝐇))
 
     return ∂𝐐ⱼⱼ, ∂𝐐ⱼₕ, ∂𝐐ₕⱼ, ∂𝐐ₕₕ
 end
 
 function _iitm_project_q_block_material_derivatives(k, 𝐉, 𝐇, ∂𝐐)
-    𝐉ᵀ∂𝐐 = transpose(𝐉) * ∂𝐐
-    𝐇ᵀ∂𝐐 = transpose(𝐇) * ∂𝐐
-    ∂𝐐ⱼⱼ = im * k * 𝐉ᵀ∂𝐐 * 𝐉
-    ∂𝐐ⱼₕ = im * k * 𝐉ᵀ∂𝐐 * 𝐇
-    ∂𝐐ₕⱼ = im * k * 𝐇ᵀ∂𝐐 * 𝐉
-    ∂𝐐ₕₕ = im * k * 𝐇ᵀ∂𝐐 * 𝐇
+    𝐉ᵀ∂𝐐 = _iitm_bd_tmult(𝐉, ∂𝐐)
+    𝐇ᵀ∂𝐐 = _iitm_bd_tmult(𝐇, ∂𝐐)
+    ik = im * k
+    ∂𝐐ⱼⱼ = ik .* _iitm_bd_rmult(𝐉ᵀ∂𝐐, 𝐉)
+    ∂𝐐ⱼₕ = ik .* _iitm_bd_rmult(𝐉ᵀ∂𝐐, 𝐇)
+    ∂𝐐ₕⱼ = ik .* _iitm_bd_rmult(𝐇ᵀ∂𝐐, 𝐉)
+    ∂𝐐ₕₕ = ik .* _iitm_bd_rmult(𝐇ᵀ∂𝐐, 𝐇)
 
     return ∂𝐐ⱼⱼ, ∂𝐐ⱼₕ, ∂𝐐ₕⱼ, ∂𝐐ₕₕ
 end
@@ -316,26 +376,7 @@ function _iitm_update_transition_solve_block(𝐓, ∂𝐓, 𝐐ⱼⱼ, 𝐐ⱼ�
     return 𝐓next, ∂𝐓next
 end
 
-function _iitm_repack_axisymmetric_blocks(Ts, nₘₐₓ)
-    packed = similar(Ts)
-    for m in 0:nₘₐₓ
-        nₘᵢₙ = max(1, m)
-        nn = nₘₐₓ - nₘᵢₙ + 1
-        T′ = similar(Ts[m + 1])
-
-        for n in 1:nn
-            for n′ in 1:nn
-                T′[n, n′] = Ts[m + 1][2n - 1, 2n′ - 1]
-                T′[n, nn + n′] = Ts[m + 1][2n - 1, 2n′]
-                T′[nn + n, n′] = Ts[m + 1][2n, 2n′ - 1]
-                T′[nn + n, nn + n′] = Ts[m + 1][2n, 2n′]
-            end
-        end
-        packed[m + 1] = T′
-    end
-
-    return packed
-end
+_iitm_repack_axisymmetric_blocks(Ts, nₘₐₓ) = _iitm_repack_axisym!(copy(Ts), nₘₐₓ)
 
 function _iitm_axisymmetric_fixed_geometry_linearization(input, variables)
     s = input.shape
@@ -482,7 +523,7 @@ function _iitm_axisymmetric_fixed_geometry_linearization(input, variables)
             𝐉ᵥ = view(𝐉, (3nₘᵢₙ - 2):(3nₘₐₓ), (2nₘᵢₙ - 1):(2nₘₐₓ))
             𝐇ᵥ = view(𝐇, (3nₘᵢₙ - 2):(3nₘₐₓ), (2nₘᵢₙ - 1):(2nₘₐₓ))
             𝐆ᵥ = view(𝐆, (3nₘᵢₙ - 2):(3nₘₐₓ), (3nₘᵢₙ - 2):(3nₘₐₓ))
-            𝐑 = 𝐈 - wri * 𝐔 * 𝐆ᵥ
+            𝐑 = 𝐈 - wri .* _iitm_bd_gmult(𝐔, 𝐆ᵥ)
             𝐑_factor = lu(𝐑)
             𝐐 = wri * (𝐑_factor \ 𝐔)
 
@@ -498,7 +539,7 @@ function _iitm_axisymmetric_fixed_geometry_linearization(input, variables)
             for j in 1:p
                 _iitm_rescale_axisym!(∂Ts_by_var[j][m_order + 1], s_ratio, nₘᵢₙ)
                 if iszero(∂k[j])
-                    ∂𝐑 = -wri * (∂𝐔s[j] * 𝐆ᵥ)
+                    ∂𝐑 = -wri .* _iitm_bd_gmult(∂𝐔s[j], 𝐆ᵥ)
                     ∂𝐐 = 𝐑_factor \ (wri * ∂𝐔s[j] - ∂𝐑 * 𝐐)
                     ∂𝐐ⱼⱼ, ∂𝐐ⱼₕ,
                     ∂𝐐ₕⱼ, ∂𝐐ₕₕ = _iitm_project_q_block_material_derivatives(k, 𝐉ᵥ,
@@ -510,7 +551,7 @@ function _iitm_axisymmetric_fixed_geometry_linearization(input, variables)
                         (2nₘᵢₙ - 1):(2nₘₐₓ))
                     ∂𝐆ᵥ = view(∂𝐆s[j], (3nₘᵢₙ - 2):(3nₘₐₓ),
                         (3nₘᵢₙ - 2):(3nₘₐₓ))
-                    ∂𝐑 = -wri * (∂𝐔s[j] * 𝐆ᵥ + 𝐔 * ∂𝐆ᵥ)
+                    ∂𝐑 = -wri .* (_iitm_bd_gmult(∂𝐔s[j], 𝐆ᵥ) .+ _iitm_bd_gmult(𝐔, ∂𝐆ᵥ))
                     ∂𝐐 = 𝐑_factor \ (wri * ∂𝐔s[j] - ∂𝐑 * 𝐐)
                     ∂𝐐ⱼⱼ, ∂𝐐ⱼₕ,
                     ∂𝐐ₕⱼ,
@@ -818,7 +859,7 @@ end
 function _iitm_update_general_block!(𝐓, ∂𝐓s, 𝐉, 𝐇, 𝐆, 𝐔, ∂𝐉s, ∂𝐇s,
         ∂𝐆s, ∂𝐔s, wri, k, ∂k,
         𝐓_old = copy(𝐓))
-    𝐑 = 𝐈 - wri * 𝐔 * 𝐆
+    𝐑 = 𝐈 - wri .* _iitm_bd_gmult(𝐔, 𝐆)
     𝐑_factor = lu(𝐑)
     𝐐 = wri * (𝐑_factor \ 𝐔)
     𝐐ⱼⱼ, 𝐐ⱼₕ, 𝐐ₕⱼ, 𝐐ₕₕ, 𝐉ᵀ𝐐, 𝐇ᵀ𝐐 = _iitm_project_q_block_values(k, 𝐉, 𝐇, 𝐐)
@@ -827,8 +868,8 @@ function _iitm_update_general_block!(𝐓, ∂𝐓s, 𝐉, 𝐇, 𝐆, 𝐔, ∂
     𝐓 .= 𝐓_next
 
     for j in eachindex(∂𝐓s)
-        ∂𝐑 = iszero(∂k[j]) ? -wri * (∂𝐔s[j] * 𝐆) :
-             -wri * (∂𝐔s[j] * 𝐆 + 𝐔 * ∂𝐆s[j])
+        ∂𝐑 = iszero(∂k[j]) ? -wri .* _iitm_bd_gmult(∂𝐔s[j], 𝐆) :
+             -wri .* (_iitm_bd_gmult(∂𝐔s[j], 𝐆) .+ _iitm_bd_gmult(𝐔, ∂𝐆s[j]))
         ∂𝐐 = 𝐑_factor \ (wri * ∂𝐔s[j] - ∂𝐑 * 𝐐)
         if iszero(∂k[j])
             ∂𝐐ⱼⱼ, ∂𝐐ⱼₕ, ∂𝐐ₕⱼ, ∂𝐐ₕₕ = _iitm_project_q_block_material_derivatives(k, 𝐉, 𝐇, ∂𝐐)

@@ -18,8 +18,12 @@ A few rules of thumb when scattering calculations get expensive:
 - **Reuse a preparation for parameter sweeps.** When you need one shape at many
   wavelengths or refractive indices, [`prepare_sh`](@ref) / [`ShMatrix`](@ref)
   amortise the geometry quadrature across all points.
-- **Multithreading.** Several kernels use threads; start Julia with
-  `julia --threads=auto` (or set `JULIA_NUM_THREADS`) to use them.
+- **Multithreading & BLAS threads.** Several kernels use Julia threads; start
+  Julia with `julia --threads=auto` (or set `JULIA_NUM_THREADS`) to use them.
+  When running multi-threaded (`Threads.nthreads() > 1`) with `IITM` or
+  `ConformalIITM` (which invoke dense linear algebra inside threaded blocks),
+  call `LinearAlgebra.BLAS.set_num_threads(1)` to avoid BLAS thread
+  oversubscription (often 2–3× faster than default BLAS threading).
 
 ## The benchmark suite
 

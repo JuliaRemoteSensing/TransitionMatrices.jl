@@ -225,22 +225,45 @@ function expansion_coefficients(𝐓::AxisymmetricTransitionMatrix{CT, N, V, T},
     D₀₂ = OffsetArray(zeros(ComplexF64, 2N + 1, N, N), (-N):N, 1:N, 1:N)
 
     Threads.@threads for n in 1:N
-        for n′ in 1:N
-            for m in (-min(n, n′)):min(n, n′)
-                for n₁ in abs(m - 1):(min(n, n′) + N)
-                    D₀₀[m, n′, n] += s[n₁] * real(B1[n₁, m, n] * B1[n₁, m, n′]')
-                    D₀₋₀[m, n′, n] += s[n₁] * real(B2[n₁, m, n] * B2[n₁, m, n′]')
+        @inbounds for n′ in 1:N
+            if n′ ≤ n
+                for m in (-n′):n′
+                    d₀₀ = 0.0
+                    d₀₋₀ = 0.0
+                    for n₁ in abs(m - 1):(n′ + N)
+                        sn₁ = s[n₁]
+                        d₀₀ += sn₁ * real(B1[n₁, m, n] * conj(B1[n₁, m, n′]))
+                        d₀₋₀ += sn₁ * real(B2[n₁, m, n] * conj(B2[n₁, m, n′]))
+                    end
+                    D₀₀[m, n′, n] = d₀₀
+                    D₀₋₀[m, n′, n] = d₀₋₀
                 end
             end
 
             for m in max(-n, -n′ + 2):min(n, n′ + 2)
+                d₂₂ = 0.0
+                d₂₋₂ = 0.0
+                d₀₂ = zero(ComplexF64)
+                m2 = 2 - m
                 for n₁ in abs(m - 1):(min(n, n′) + N)
-                    D₂₂[m, n′, n] += s[n₁] * real(B1[n₁, m, n] * B1[n₁, 2 - m, n′]')
-                    D₂₋₂[m, n′, n] += s[n₁] * real(B2[n₁, m, n] * B2[n₁, 2 - m, n′]')
-                    D₀₂[m, n′, n] += s[n₁] * B2[n₁, m, n] * B1[n₁, 2 - m, n′]'
+                    sn₁ = s[n₁]
+                    b1n = B1[n₁, m, n]
+                    b2n = B2[n₁, m, n]
+                    b1c = conj(B1[n₁, m2, n′])
+                    b2c = conj(B2[n₁, m2, n′])
+                    d₂₂ += sn₁ * real(b1n * b1c)
+                    d₂₋₂ += sn₁ * real(b2n * b2c)
+                    d₀₂ += sn₁ * b2n * b1c
                 end
+                D₂₂[m, n′, n] = d₂₂
+                D₂₋₂[m, n′, n] = d₂₋₂
+                D₀₂[m, n′, n] = d₀₂
             end
         end
+    end
+    @inbounds for n in 1:N, n′ in (n + 1):N, m in (-n):n
+        D₀₀[m, n′, n] = D₀₀[m, n, n′]
+        D₀₋₀[m, n′, n] = D₀₋₀[m, n, n′]
     end
 
     h_const = λ^2 / (Cˢᶜᵃ * 4 * π)

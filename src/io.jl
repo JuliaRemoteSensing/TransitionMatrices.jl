@@ -178,7 +178,7 @@ function _shape_geometry_spec(c::Cylinder)
 end
 
 function _shape_geometry_spec(p::Prism{N}) where {N}
-    R_circ = Float64(p.a) / (2 * sin(π / N))
+    _, R_circ = _ngon_radii(N, Float64(p.a))
     return (; shape_attr = "regular_prism", name = "$(N)-fold regular prism",
         params = Pair{String, Any}[
             "n_edges" => Int64(N),

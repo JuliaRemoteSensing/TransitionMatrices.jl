@@ -272,27 +272,13 @@ function ∂ebcm_transition_matrix_from_matrices(𝐏s::AbstractVector,
     _axisymmetric_transition_matrix_from_blocks(∂𝐓s)
 end
 
-"""
-```
-ebcm_matrices_m₀(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐₓ, Ng) where {T, CT}
-```
-
-Calculate the `P` and `U` matrices for the `m=0` EBCM block.
-"""
-function ebcm_matrices_m₀(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐₓ,
-        Ng; zerofn = () -> zero(CT), reuse = false,
-        stable = false) where {T, CT}
-    @assert iseven(Ng) "Ng must be even!"
-
-    k = 2 * T(π) / λ
+function _ebcm_prepare_quadrature(s::AbstractAxisymmetricShape{T, CT}, k, nₘₐₓ, Ng,
+        stable::Bool) where {T, CT}
     sym = has_symmetric_plane(s)
     ng = sym ? Ng ÷ 2 : Ng
-
     x, w, r, r′ = gaussquad(s, Ng)
     ϑ = acos.(x)
 
-    a = [n * (n + 1) for n in 1:nₘₐₓ]
-    A = [√(T(2n + 1) / (2n * (n + 1))) for n in 1:nₘₐₓ]
     rₘₐₓ = maximum(r)
     nₑₓₜᵣₐ = estimate_riccatibesselj_extra_terms(nₘₐₓ, k * rₘₐₓ)
     ψ = zeros(T, ng, nₘₐₓ)
@@ -318,11 +304,76 @@ function ebcm_matrices_m₀(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐₓ,
             kₛr)
     end
 
-    d = OffsetArray(zeros(T, Ng, nₘₐₓ + 1), 1:Ng, 0:nₘₐₓ)
+    Fmats = if stable
+        lastrow = _F⁺_lastrow(s.m, nₘₐₓ, k * rₘₐₓ)
+        [_F⁺_matrix(s.m, k * r[i], nₘₐₓ; lastrow) for i in 1:ng]
+    else
+        nothing
+    end
+
+    return x, w, r, r′, ϑ, ψ, ψ′, χ, χ′, ψₛ, ψₛ′, Fmats
+end
+
+# Real×Complex matrix multiply via two real BLAS GEMMs (half the flops of zgemm).
+@inline function _ebcm_rmul(L::Matrix{T}, R_re::Matrix{T},
+        R_im::Matrix{T}) where {T <: Union{Float32, Float64}}
+    return complex.(transpose(L) * R_re, transpose(L) * R_im)
+end
+
+function _ebcm_diagonal_integrals!(𝐏₁₁, 𝐏₂₂, 𝐔₁₁, 𝐔₂₂, nₘᵢₙ, nₘₐₓ, ng, w, wr′, inv_mkr2,
+        a, A, s, d, πₘₙ, τ, ψ, ψ′, χ, χ′, ψₛ, ψₛ′, zerofn)
+    @inbounds for n in nₘᵢₙ:nₘₐₓ
+        PL̃₁ = zerofn()
+        PL̃₂ = zerofn()
+        PL̃₃ = zerofn()
+        UL̃₁ = zerofn()
+        UL̃₂ = zerofn()
+        UL̃₃ = zerofn()
+        for i in 1:ng
+            ang = w[i] * (πₘₙ[i, n]^2 + τ[i, n]^2)
+            PL̃₁ += ang * (ψ′[i, n] * ψₛ[i, n] - s.m * ψ[i, n] * ψₛ′[i, n])
+            PL̃₂ += ang * (s.m * ψ′[i, n] * ψₛ[i, n] - ψ[i, n] * ψₛ′[i, n])
+            wtd = wr′[i] * inv_mkr2[i] * τ[i, n] * d[i, n]
+            PL̃₃ += wtd * ψ[i, n] * ψₛ[i, n]
+
+            UL̃₁ += ang * (χ′[i, n] * ψₛ[i, n] - s.m * χ[i, n] * ψₛ′[i, n])
+            UL̃₂ += ang * (s.m * χ′[i, n] * ψₛ[i, n] - χ[i, n] * ψₛ′[i, n])
+            UL̃₃ += wtd * χ[i, n] * ψₛ[i, n]
+        end
+        pref = -1im / s.m * A[n]^2
+        𝐏₁₁[n, n] = pref * PL̃₁
+        𝐏₂₂[n, n] = pref * (PL̃₂ + (s.m^2 - 1) * a[n] * PL̃₃)
+        𝐔₁₁[n, n] = pref * UL̃₁
+        𝐔₂₂[n, n] = pref * (UL̃₂ + (s.m^2 - 1) * a[n] * UL̃₃)
+    end
+end
+
+"""
+```
+ebcm_matrices_m₀(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐₓ, Ng) where {T, CT}
+```
+
+Calculate the `P` and `U` matrices for the `m=0` EBCM block.
+"""
+function ebcm_matrices_m₀(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐₓ,
+        Ng; zerofn = () -> zero(CT), reuse = false,
+        stable = false) where {T, CT}
+    @assert iseven(Ng) "Ng must be even!"
+
+    k = 2 * T(π) / λ
+    sym = has_symmetric_plane(s)
+    ng = sym ? Ng ÷ 2 : Ng
+
+    x, w, r, r′, ϑ, ψ, ψ′, χ, χ′, ψₛ, ψₛ′, Fmats = _ebcm_prepare_quadrature(s, k, nₘₐₓ, Ng,
+        stable)
+    a = [n * (n + 1) for n in 1:nₘₐₓ]
+    A = [√(T(2n + 1) / (2n * (n + 1))) for n in 1:nₘₐₓ]
+
+    d = OffsetArray(zeros(T, ng, nₘₐₓ + 1), 1:ng, 0:nₘₐₓ)
     πₘₙ = similar(d)
     τ = similar(d)
 
-    Threads.@threads for i in eachindex(ϑ)
+    Threads.@threads for i in 1:ng
         wigner_d_recursion!(view(d, i, :), 0, 0, nₘₐₓ, ϑ[i];
             deriv = view(τ, i, :))
 
@@ -338,103 +389,142 @@ function ebcm_matrices_m₀(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐₓ,
     𝐔₁₁ = view(𝐔, 1:nₘₐₓ, 1:nₘₐₓ)
     𝐔₂₂ = view(𝐔, (nₘₐₓ + 1):(2nₘₐₓ), (nₘₐₓ + 1):(2nₘₐₓ))
 
-    # For spheroids the off-diagonal `𝐔` integrands lose all precision at high
-    # aspect ratio (the χ_n·ψ_k products have huge cancelling negative powers).
-    # When `stable`, replace those products by the cancellation-free `F⁺` matrix
-    # (Somerville et al. (2013)); the diagonal (n=n′) has no cancellation and `𝐏`
-    # is regular, so both keep the standard direct products. The x-independent
-    # last-row series coefficients are computed once and shared across all points.
-    Fmats = if stable
-        lastrow = _F⁺_lastrow(s.m, nₘₐₓ, k * rₘₐₓ)
-        [_F⁺_matrix(s.m, k * r[i], nₘₐₓ; lastrow) for i in 1:ng]
-    else
-        nothing
-    end
+    wr′ = [w[i] * k * r′[i] for i in 1:ng]
+    inv_mkr2 = [inv(s.m * (k * r[i])^2) for i in 1:ng]
 
-    Threads.@threads for (n, n′) in collect(Iterators.product(1:nₘₐₓ, 1:nₘₐₓ))
-        if sym && isodd(n + n′)
-            continue
+    _ebcm_diagonal_integrals!(𝐏₁₁, 𝐏₂₂, 𝐔₁₁, 𝐔₂₂, 1, nₘₐₓ, ng, w, wr′, inv_mkr2,
+        a, A, s, d, πₘₙ, τ, ψ, ψ′, χ, χ′, ψₛ, ψₛ′, zerofn)
+
+    if T <: Union{Float32, Float64} && CT <: Complex{T}
+        L_τψ = Matrix{T}(undef, ng, nₘₐₓ)
+        L_dψ = Matrix{T}(undef, ng, nₘₐₓ)
+        L_τψ′ = Matrix{T}(undef, ng, nₘₐₓ)
+        L_dψ′ = Matrix{T}(undef, ng, nₘₐₓ)
+        R_dψₛ_re = Matrix{T}(undef, ng, nₘₐₓ); R_dψₛ_im = Matrix{T}(undef, ng, nₘₐₓ)
+        R_τψₛ_re = Matrix{T}(undef, ng, nₘₐₓ); R_τψₛ_im = Matrix{T}(undef, ng, nₘₐₓ)
+        R_dψₛ′_re = Matrix{T}(undef, ng, nₘₐₓ); R_dψₛ′_im = Matrix{T}(undef, ng, nₘₐₓ)
+        R_τψₛ′_re = Matrix{T}(undef, ng, nₘₐₓ); R_τψₛ′_im = Matrix{T}(undef, ng, nₘₐₓ)
+        R_dψₛr_re = Matrix{T}(undef, ng, nₘₐₓ); R_dψₛr_im = Matrix{T}(undef, ng, nₘₐₓ)
+        R_τψₛr_re = Matrix{T}(undef, ng, nₘₐₓ); R_τψₛr_im = Matrix{T}(undef, ng, nₘₐₓ)
+
+        @inbounds for n in 1:nₘₐₓ, i in 1:ng
+            wi = wr′[i]
+            di, τi = d[i, n], τ[i, n]
+            L_τψ[i, n] = wi * τi * ψ[i, n]
+            L_dψ[i, n] = wi * di * ψ[i, n]
+            L_τψ′[i, n] = wi * τi * ψ′[i, n]
+            L_dψ′[i, n] = wi * di * ψ′[i, n]
+            vd = di * ψₛ[i, n]; vτ = τi * ψₛ[i, n]
+            vd′ = di * ψₛ′[i, n]; vτ′ = τi * ψₛ′[i, n]
+            vdr = inv_mkr2[i] * vd; vτr = inv_mkr2[i] * vτ
+            R_dψₛ_re[i, n] = real(vd); R_dψₛ_im[i, n] = imag(vd)
+            R_τψₛ_re[i, n] = real(vτ); R_τψₛ_im[i, n] = imag(vτ)
+            R_dψₛ′_re[i, n] = real(vd′); R_dψₛ′_im[i, n] = imag(vd′)
+            R_τψₛ′_re[i, n] = real(vτ′); R_τψₛ′_im[i, n] = imag(vτ′)
+            R_dψₛr_re[i, n] = real(vdr); R_dψₛr_im[i, n] = imag(vdr)
+            R_τψₛr_re[i, n] = real(vτr); R_τψₛr_im[i, n] = imag(vτr)
         end
 
-        if n != n′
-            PL₁ = zerofn()
-            PL₂ = zerofn()
-            PL₇ = zerofn()
-            PL₈ = zerofn()
+        PL₁_mat = _ebcm_rmul(L_τψ, R_dψₛ_re, R_dψₛ_im)
+        PL₂_mat = _ebcm_rmul(L_dψ, R_τψₛ_re, R_τψₛ_im)
+        PL₇a = _ebcm_rmul(L_τψ′, R_dψₛ′_re, R_dψₛ′_im)
+        PL₇b = _ebcm_rmul(L_τψ, R_dψₛr_re, R_dψₛr_im)
+        PL₈a = _ebcm_rmul(L_dψ′, R_τψₛ′_re, R_τψₛ′_im)
+        PL₈b = _ebcm_rmul(L_dψ, R_τψₛr_re, R_τψₛr_im)
 
-            UL₁ = zerofn()
-            UL₂ = zerofn()
-            UL₇ = zerofn()
-            UL₈ = zerofn()
+        m_fac = 1im * (s.m^2 - 1) / s.m
+        if !stable
+            L_τχ = Matrix{T}(undef, ng, nₘₐₓ)
+            L_dχ = Matrix{T}(undef, ng, nₘₐₓ)
+            L_τχ′ = Matrix{T}(undef, ng, nₘₐₓ)
+            L_dχ′ = Matrix{T}(undef, ng, nₘₐₓ)
+            @inbounds for n in 1:nₘₐₓ, i in 1:ng
+                wi = wr′[i]
+                di, τi = d[i, n], τ[i, n]
+                L_τχ[i, n] = wi * τi * χ[i, n]
+                L_dχ[i, n] = wi * di * χ[i, n]
+                L_τχ′[i, n] = wi * τi * χ′[i, n]
+                L_dχ′[i, n] = wi * di * χ′[i, n]
+            end
+            UL₁_mat = _ebcm_rmul(L_τχ, R_dψₛ_re, R_dψₛ_im)
+            UL₂_mat = _ebcm_rmul(L_dχ, R_τψₛ_re, R_τψₛ_im)
+            UL₇a = _ebcm_rmul(L_τχ′, R_dψₛ′_re, R_dψₛ′_im)
+            UL₇b = _ebcm_rmul(L_τχ, R_dψₛr_re, R_dψₛr_im)
+            UL₈a = _ebcm_rmul(L_dχ′, R_τψₛ′_re, R_τψₛ′_im)
+            UL₈b = _ebcm_rmul(L_dχ, R_τψₛr_re, R_τψₛr_im)
 
+            @inbounds for n′ in 1:nₘₐₓ, n in 1:nₘₐₓ
+                (n == n′ || (sym && isodd(n + n′))) && continue
+                pref = (A[n] * A[n′]) * m_fac / (a[n] - a[n′])
+                𝐏₁₁[n, n′] = pref * (a[n] * PL₂_mat[n, n′] - a[n′] * PL₁_mat[n, n′])
+                𝐏₂₂[n, n′] = pref * (a[n] * (PL₈a[n, n′] + a[n′] * PL₈b[n, n′]) -
+                                     a[n′] * (PL₇a[n, n′] + a[n] * PL₇b[n, n′]))
+                𝐔₁₁[n, n′] = pref * (a[n] * UL₂_mat[n, n′] - a[n′] * UL₁_mat[n, n′])
+                𝐔₂₂[n, n′] = pref * (a[n] * (UL₈a[n, n′] + a[n′] * UL₈b[n, n′]) -
+                                     a[n′] * (UL₇a[n, n′] + a[n] * UL₇b[n, n′]))
+            end
+        else
+            wr′_x = [wr′[i] / (k * r[i]) for i in 1:ng]
+            Threads.@threads for n′ in 1:nₘₐₓ
+                @inbounds for n in 1:nₘₐₓ
+                    (n == n′ || (sym && isodd(n + n′))) && continue
+                    pref = (A[n] * A[n′]) * m_fac / (a[n] - a[n′])
+                    𝐏₁₁[n, n′] = pref * (a[n] * PL₂_mat[n, n′] - a[n′] * PL₁_mat[n, n′])
+                    𝐏₂₂[n, n′] = pref * (a[n] * (PL₈a[n, n′] + a[n′] * PL₈b[n, n′]) -
+                                         a[n′] * (PL₇a[n, n′] + a[n] * PL₇b[n, n′]))
+                    UL₁ = zero(CT); UL₂ = zero(CT); UL₇ = zero(CT); UL₈ = zero(CT)
+                    for i in 1:ng
+                        F = Fmats[i]
+                        wxi = wr′_x[i]
+                        td = wxi * τ[i, n] * d[i, n′]
+                        dt = wxi * d[i, n] * τ[i, n′]
+                        fp = _Fp(F, n, n′)
+                        UL₁ += td * fp
+                        UL₂ += dt * fp
+                        UL₇ += td * _L⁷⁺_mat(F, n, n′)
+                        UL₈ += dt * _L⁸⁺_mat(F, n, n′)
+                    end
+                    𝐔₁₁[n, n′] = pref * (a[n] * UL₂ - a[n′] * UL₁)
+                    𝐔₂₂[n, n′] = pref * (a[n] * UL₈ - a[n′] * UL₇)
+                end
+            end
+        end
+    else
+        Threads.@threads for (n, n′) in collect(Iterators.product(1:nₘₐₓ, 1:nₘₐₓ))
+            (n == n′ || (sym && isodd(n + n′))) && continue
+            PL₁ = zerofn(); PL₂ = zerofn(); PL₇ = zerofn(); PL₈ = zerofn()
+            UL₁ = zerofn(); UL₂ = zerofn(); UL₇ = zerofn(); UL₈ = zerofn()
             for i in 1:ng
-                PL₁ += w[i] * k * r′[i] * τ[i, n] * d[i, n′] * ψ[i, n] * ψₛ[i, n′]
-                PL₂ += w[i] * k * r′[i] * d[i, n] * τ[i, n′] * ψ[i, n] * ψₛ[i, n′]
-                PL₇ += w[i] * k * r′[i] * τ[i, n] * d[i, n′] *
-                       (ψ′[i, n] * ψₛ′[i, n′] +
-                        a[n] * ψ[i, n] * ψₛ[i, n′] / (s.m * (k * r[i])^2))
-                PL₈ += w[i] * k * r′[i] * d[i, n] * τ[i, n′] *
-                       (ψ′[i, n] * ψₛ′[i, n′] +
-                        a[n′] * ψ[i, n] * ψₛ[i, n′] / (s.m * (k * r[i])^2))
-
+                td = wr′[i] * τ[i, n] * d[i, n′]
+                dt = wr′[i] * d[i, n] * τ[i, n′]
+                ψψ = ψ[i, n] * ψₛ[i, n′]
+                ψ′ψ′ = ψ′[i, n] * ψₛ′[i, n′]
+                PL₁ += td * ψψ
+                PL₂ += dt * ψψ
+                PL₇ += td * (ψ′ψ′ + a[n] * ψψ * inv_mkr2[i])
+                PL₈ += dt * (ψ′ψ′ + a[n′] * ψψ * inv_mkr2[i])
                 if stable
                     F = Fmats[i]
                     xi = k * r[i]
                     χψ = _Fp(F, n, n′) / xi
-                    UL₁ += w[i] * k * r′[i] * τ[i, n] * d[i, n′] * χψ
-                    UL₂ += w[i] * k * r′[i] * d[i, n] * τ[i, n′] * χψ
-                    UL₇ += w[i] * k * r′[i] * τ[i, n] * d[i, n′] * (_L⁷⁺_mat(F, n, n′) / xi)
-                    UL₈ += w[i] * k * r′[i] * d[i, n] * τ[i, n′] * (_L⁸⁺_mat(F, n, n′) / xi)
+                    UL₁ += td * χψ
+                    UL₂ += dt * χψ
+                    UL₇ += td * (_L⁷⁺_mat(F, n, n′) / xi)
+                    UL₈ += dt * (_L⁸⁺_mat(F, n, n′) / xi)
                 else
-                    UL₁ += w[i] * k * r′[i] * τ[i, n] * d[i, n′] * χ[i, n] * ψₛ[i, n′]
-                    UL₂ += w[i] * k * r′[i] * d[i, n] * τ[i, n′] * χ[i, n] * ψₛ[i, n′]
-                    UL₇ += w[i] * k * r′[i] * τ[i, n] * d[i, n′] *
-                           (χ′[i, n] * ψₛ′[i, n′] +
-                            a[n] * χ[i, n] * ψₛ[i, n′] / (s.m * (k * r[i])^2))
-                    UL₈ += w[i] * k * r′[i] * d[i, n] * τ[i, n′] *
-                           (χ′[i, n] * ψₛ′[i, n′] +
-                            a[n′] * χ[i, n] * ψₛ[i, n′] / (s.m * (k * r[i])^2))
+                    χψ = χ[i, n] * ψₛ[i, n′]
+                    χ′ψ′ = χ′[i, n] * ψₛ′[i, n′]
+                    UL₁ += td * χψ
+                    UL₂ += dt * χψ
+                    UL₇ += td * (χ′ψ′ + a[n] * χψ * inv_mkr2[i])
+                    UL₈ += dt * (χ′ψ′ + a[n′] * χψ * inv_mkr2[i])
                 end
             end
-
-            𝐏₁₁[n, n′] = 1im * A[n] * A[n′] * (s.m^2 - 1) / (s.m * (a[n] - a[n′])) *
-                         (a[n] * PL₂ - a[n′] * PL₁)
-            𝐏₂₂[n, n′] = 1im * A[n] * A[n′] * (s.m^2 - 1) / (s.m * (a[n] - a[n′])) *
-                         (a[n] * PL₈ - a[n′] * PL₇)
-            𝐔₁₁[n, n′] = 1im * A[n] * A[n′] * (s.m^2 - 1) / (s.m * (a[n] - a[n′])) *
-                         (a[n] * UL₂ - a[n′] * UL₁)
-            𝐔₂₂[n, n′] = 1im * A[n] * A[n′] * (s.m^2 - 1) / (s.m * (a[n] - a[n′])) *
-                         (a[n] * UL₈ - a[n′] * UL₇)
-        else
-            PL̃₁ = zerofn()
-            PL̃₂ = zerofn()
-            PL̃₃ = zerofn()
-
-            UL̃₁ = zerofn()
-            UL̃₂ = zerofn()
-            UL̃₃ = zerofn()
-
-            for i in 1:ng
-                PL̃₁ += w[i] * (πₘₙ[i, n]^2 + τ[i, n]^2) *
-                        (ψ′[i, n] * ψₛ[i, n] - s.m * ψ[i, n] * ψₛ′[i, n])
-                PL̃₂ += w[i] * (πₘₙ[i, n]^2 + τ[i, n]^2) *
-                        (s.m * ψ′[i, n] * ψₛ[i, n] - ψ[i, n] * ψₛ′[i, n])
-                PL̃₃ += w[i] * k * r′[i] * τ[i, n] * d[i, n] * ψ[i, n] * ψₛ[i, n] /
-                        (s.m * (k * r[i])^2)
-
-                UL̃₁ += w[i] * (πₘₙ[i, n]^2 + τ[i, n]^2) *
-                        (χ′[i, n] * ψₛ[i, n] - s.m * χ[i, n] * ψₛ′[i, n])
-                UL̃₂ += w[i] * (πₘₙ[i, n]^2 + τ[i, n]^2) *
-                        (s.m * χ′[i, n] * ψₛ[i, n] - χ[i, n] * ψₛ′[i, n])
-                UL̃₃ += w[i] * k * r′[i] * τ[i, n] * d[i, n] * χ[i, n] * ψₛ[i, n] /
-                        (s.m * (k * r[i])^2)
-            end
-
-            𝐏₁₁[n, n] = -1im / s.m * A[n]^2 * PL̃₁
-            𝐏₂₂[n, n] = -1im / s.m * A[n]^2 * (PL̃₂ + (s.m^2 - 1) * a[n] * PL̃₃)
-
-            𝐔₁₁[n, n] = -1im / s.m * A[n]^2 * UL̃₁
-            𝐔₂₂[n, n] = -1im / s.m * A[n]^2 * (UL̃₂ + (s.m^2 - 1) * a[n] * UL̃₃)
+            pref = 1im * A[n] * A[n′] * (s.m^2 - 1) / (s.m * (a[n] - a[n′]))
+            𝐏₁₁[n, n′] = pref * (a[n] * PL₂ - a[n′] * PL₁)
+            𝐏₂₂[n, n′] = pref * (a[n] * PL₈ - a[n′] * PL₇)
+            𝐔₁₁[n, n′] = pref * (a[n] * UL₂ - a[n′] * UL₁)
+            𝐔₂₂[n, n′] = pref * (a[n] * UL₈ - a[n′] * UL₇)
         end
     end
 
@@ -490,43 +580,10 @@ function ebcm_matrices_m(m, s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐₓ,
         return _transition_matrix_m_core(m, s, k, nₘₐₓ, Ng, nₘᵢₙ, nn, ng, sym, zerofn,
             w, r, r′, ϑ, a, A, ψ, ψ′, χ, χ′, ψₛ, ψₛ′, Fmats)
     else
-        x, w, r, r′ = gaussquad(s, Ng)
-        ϑ = acos.(x)
+        _, w, r, r′, ϑ, ψ, ψ′, χ, χ′, ψₛ, ψₛ′, Fmats = _ebcm_prepare_quadrature(s, k, nₘₐₓ,
+            Ng, stable)
         a = OffsetArray([T(n * (n + 1)) for n in nₘᵢₙ:nₘₐₓ], nₘᵢₙ:nₘₐₓ)
         A = OffsetArray([√(T(2n + 1) / (2n * (n + 1))) for n in nₘᵢₙ:nₘₐₓ], nₘᵢₙ:nₘₐₓ)
-
-        rₘₐₓ = maximum(r)
-        nₑₓₜᵣₐ = estimate_riccatibesselj_extra_terms(nₘₐₓ, k * rₘₐₓ)
-        ψ = zeros(T, ng, nₘₐₓ)
-        z = zeros(T, nₘₐₓ + nₑₓₜᵣₐ, ng)
-        ψ′ = similar(ψ)
-        χ = similar(ψ)
-        χ′ = similar(ψ)
-
-        Threads.@threads for i in 1:ng
-            kr = k * r[i]
-            riccatibesselj!(view(ψ, i, :), view(ψ′, i, :), view(z, :, i), nₘₐₓ, nₑₓₜᵣₐ, kr)
-            riccatibessely!(view(χ, i, :), view(χ′, i, :), nₘₐₓ, kr)
-        end
-
-        nₑₓₜᵣₐ = estimate_riccatibesselj_extra_terms(nₘₐₓ, s.m * k * rₘₐₓ)
-        ψₛ = zeros(CT, ng, nₘₐₓ)
-        zₛ = zeros(CT, nₘₐₓ + nₑₓₜᵣₐ, ng)
-        ψₛ′ = similar(ψₛ)
-
-        Threads.@threads for i in 1:ng
-            kₛr = k * s.m * r[i]
-            riccatibesselj!(view(ψₛ, i, :), view(ψₛ′, i, :), view(zₛ, :, i), nₘₐₓ, nₑₓₜᵣₐ,
-                kₛr)
-        end
-
-        Fmats = if stable
-            lastrow = _F⁺_lastrow(s.m, nₘₐₓ, k * rₘₐₓ)
-            [_F⁺_matrix(s.m, k * r[i], nₘₐₓ; lastrow) for i in 1:ng]
-        else
-            nothing
-        end
-
         return _transition_matrix_m_core(m, s, k, nₘₐₓ, Ng, nₘᵢₙ, nn, ng, sym, zerofn,
             w, r, r′, ϑ, a, A, ψ, ψ′, χ, χ′, ψₛ, ψₛ′, Fmats)
     end
@@ -536,11 +593,11 @@ function _transition_matrix_m_core(m, s::AbstractAxisymmetricShape{T, CT}, k, n�
         nₘᵢₙ, nn, ng, sym, zerofn, w, r, r′, ϑ, a, A, ψ,
         ψ′, χ, χ′, ψₛ, ψₛ′, Fmats = nothing) where {T, CT}
     stable = Fmats !== nothing
-    d = OffsetArray(zeros(T, Ng, nₘₐₓ - m + 1), 1:Ng, m:nₘₐₓ)
+    d = OffsetArray(zeros(T, ng, nₘₐₓ - m + 1), 1:ng, m:nₘₐₓ)
     πₘₙ = similar(d)
     τ = similar(d)
 
-    Threads.@threads for i in eachindex(ϑ)
+    Threads.@threads for i in 1:ng
         wigner_d_recursion!(view(d, i, :), 0, m, nₘₐₓ, ϑ[i];
             deriv = view(τ, i, :))
 
@@ -561,124 +618,214 @@ function _transition_matrix_m_core(m, s::AbstractAxisymmetricShape{T, CT}, k, n�
     𝐔₂₁ = OffsetArray(view(𝐔, (nn + 1):(2nn), 1:nn), nₘᵢₙ:nₘₐₓ, nₘᵢₙ:nₘₐₓ)
     𝐔₂₂ = OffsetArray(view(𝐔, (nn + 1):(2nn), (nn + 1):(2nn)), nₘᵢₙ:nₘₐₓ, nₘᵢₙ:nₘₐₓ)
 
-    Threads.@threads for (n, n′) in collect(Iterators.product(nₘᵢₙ:nₘₐₓ, nₘᵢₙ:nₘₐₓ))
-        if !(sym && iseven(n + n′))
-            PK₁ = zerofn()
-            PK₂ = zerofn()
+    wr′ = [w[i] * k * r′[i] for i in 1:ng]
+    inv_mkr2 = [inv(s.m * (k * r[i])^2) for i in 1:ng]
 
-            UK₁ = zerofn()
-            UK₂ = zerofn()
+    _ebcm_diagonal_integrals!(𝐏₁₁, 𝐏₂₂, 𝐔₁₁, 𝐔₂₂, nₘᵢₙ, nₘₐₓ, ng, w, wr′, inv_mkr2,
+        a, A, s, d, πₘₙ, τ, ψ, ψ′, χ, χ′, ψₛ, ψₛ′, zerofn)
 
+    if T <: Union{Float32, Float64} && CT <: Complex{T}
+        L_πψ = Matrix{T}(undef, ng, nn)
+        L_πψ′ = Matrix{T}(undef, ng, nn)
+        L_τψ = Matrix{T}(undef, ng, nn)
+        L_dψ = Matrix{T}(undef, ng, nn)
+        L_τψ′ = Matrix{T}(undef, ng, nn)
+        L_dψ′ = Matrix{T}(undef, ng, nn)
+        R_dψₛ_re = Matrix{T}(undef, ng, nn); R_dψₛ_im = Matrix{T}(undef, ng, nn)
+        R_τψₛ_re = Matrix{T}(undef, ng, nn); R_τψₛ_im = Matrix{T}(undef, ng, nn)
+        R_dψₛ′_re = Matrix{T}(undef, ng, nn); R_dψₛ′_im = Matrix{T}(undef, ng, nn)
+        R_τψₛ′_re = Matrix{T}(undef, ng, nn); R_τψₛ′_im = Matrix{T}(undef, ng, nn)
+        R_dψₛr_re = Matrix{T}(undef, ng, nn); R_dψₛr_im = Matrix{T}(undef, ng, nn)
+        R_τψₛr_re = Matrix{T}(undef, ng, nn); R_τψₛr_im = Matrix{T}(undef, ng, nn)
+
+        @inbounds for j in 1:nn
+            n = nₘᵢₙ + j - 1
             for i in 1:ng
-                PK₁ += w[i] * k * r′[i] * πₘₙ[i, n] * d[i, n′] * ψ[i, n] * ψₛ′[i, n′]
-                PK₂ += w[i] * k * r′[i] * πₘₙ[i, n] * d[i, n′] * ψ′[i, n] * ψₛ[i, n′]
-
-                if stable
-                    F = Fmats[i]
-                    xi = k * r[i]
-                    # Cancellation-free K¹/K² integrands (Somerville et al. (2013),
-                    # Eqs. (53)–(54)): K¹ ← [x·χ_n·ψ′_{n′}]⁺/x (their
-                    # Eq. (59)), K² ← [x·χ′_n·ψ_{n′}]⁺/x (their Eq. (60)).
-                    UK₁ += w[i] * k * r′[i] * πₘₙ[i, n] * d[i, n′] *
-                           (_xχψ′⁺_mat(F, n, n′) / xi)
-                    UK₂ += w[i] * k * r′[i] * πₘₙ[i, n] * d[i, n′] *
-                           (_xχ′ψ⁺_mat(F, n, n′) / xi)
-                else
-                    UK₁ += w[i] * k * r′[i] * πₘₙ[i, n] * d[i, n′] * χ[i, n] * ψₛ′[i, n′]
-                    UK₂ += w[i] * k * r′[i] * πₘₙ[i, n] * d[i, n′] * χ′[i, n] * ψₛ[i, n′]
-                end
+                wi = wr′[i]
+                di, πi, τi = d[i, n], πₘₙ[i, n], τ[i, n]
+                L_πψ[i, j] = wi * πi * ψ[i, n]
+                L_πψ′[i, j] = wi * πi * ψ′[i, n]
+                L_τψ[i, j] = wi * τi * ψ[i, n]
+                L_dψ[i, j] = wi * di * ψ[i, n]
+                L_τψ′[i, j] = wi * τi * ψ′[i, n]
+                L_dψ′[i, j] = wi * di * ψ′[i, n]
+                vd = di * ψₛ[i, n]; vτ = τi * ψₛ[i, n]
+                vd′ = di * ψₛ′[i, n]; vτ′ = τi * ψₛ′[i, n]
+                vdr = inv_mkr2[i] * vd; vτr = inv_mkr2[i] * vτ
+                R_dψₛ_re[i, j] = real(vd); R_dψₛ_im[i, j] = imag(vd)
+                R_τψₛ_re[i, j] = real(vτ); R_τψₛ_im[i, j] = imag(vτ)
+                R_dψₛ′_re[i, j] = real(vd′); R_dψₛ′_im[i, j] = imag(vd′)
+                R_τψₛ′_re[i, j] = real(vτ′); R_τψₛ′_im[i, j] = imag(vτ′)
+                R_dψₛr_re[i, j] = real(vdr); R_dψₛr_im[i, j] = imag(vdr)
+                R_τψₛr_re[i, j] = real(vτr); R_τψₛr_im[i, j] = imag(vτr)
             end
-
-            𝐏₁₂[n, n′] = A[n] * A[n′] * (s.m^2 - 1) / s.m * PK₁
-            𝐏₂₁[n, n′] = A[n] * A[n′] * (1 - s.m^2) / s.m * PK₂
-
-            𝐔₁₂[n, n′] = A[n] * A[n′] * (s.m^2 - 1) / s.m * UK₁
-            𝐔₂₁[n, n′] = A[n] * A[n′] * (1 - s.m^2) / s.m * UK₂
         end
 
-        if !(sym && isodd(n + n′))
-            if n != n′
-                PL₁ = zerofn()
-                PL₂ = zerofn()
-                PL₇ = zerofn()
-                PL₈ = zerofn()
+        PK₁_mat = _ebcm_rmul(L_πψ, R_dψₛ′_re, R_dψₛ′_im)
+        PK₂_mat = _ebcm_rmul(L_πψ′, R_dψₛ_re, R_dψₛ_im)
+        PL₁_mat = _ebcm_rmul(L_τψ, R_dψₛ_re, R_dψₛ_im)
+        PL₂_mat = _ebcm_rmul(L_dψ, R_τψₛ_re, R_τψₛ_im)
+        PL₇a = _ebcm_rmul(L_τψ′, R_dψₛ′_re, R_dψₛ′_im)
+        PL₇b = _ebcm_rmul(L_τψ, R_dψₛr_re, R_dψₛr_im)
+        PL₈a = _ebcm_rmul(L_dψ′, R_τψₛ′_re, R_τψₛ′_im)
+        PL₈b = _ebcm_rmul(L_dψ, R_τψₛr_re, R_τψₛr_im)
 
-                UL₁ = zerofn()
-                UL₂ = zerofn()
-                UL₇ = zerofn()
-                UL₈ = zerofn()
-
+        k_fac = (s.m^2 - 1) / s.m
+        l_fac = 1im * k_fac
+        if !stable
+            L_πχ = Matrix{T}(undef, ng, nn)
+            L_πχ′ = Matrix{T}(undef, ng, nn)
+            L_τχ = Matrix{T}(undef, ng, nn)
+            L_dχ = Matrix{T}(undef, ng, nn)
+            L_τχ′ = Matrix{T}(undef, ng, nn)
+            L_dχ′ = Matrix{T}(undef, ng, nn)
+            @inbounds for j in 1:nn
+                n = nₘᵢₙ + j - 1
                 for i in 1:ng
-                    PL₁ += w[i] * k * r′[i] * τ[i, n] * d[i, n′] * ψ[i, n] * ψₛ[i, n′]
-                    PL₂ += w[i] * k * r′[i] * d[i, n] * τ[i, n′] * ψ[i, n] * ψₛ[i, n′]
-                    PL₇ += w[i] * k * r′[i] * τ[i, n] * d[i, n′] *
-                           (ψ′[i, n] * ψₛ′[i, n′] +
-                            n * (n + 1) * ψ[i, n] * ψₛ[i, n′] / (s.m * (k * r[i])^2))
-                    PL₈ += w[i] * k * r′[i] * d[i, n] * τ[i, n′] *
-                           (ψ′[i, n] * ψₛ′[i, n′] +
-                            n′ * (n′ + 1) * ψ[i, n] * ψₛ[i, n′] / (s.m * (k * r[i])^2))
+                    wi = wr′[i]
+                    di, πi, τi = d[i, n], πₘₙ[i, n], τ[i, n]
+                    L_πχ[i, j] = wi * πi * χ[i, n]
+                    L_πχ′[i, j] = wi * πi * χ′[i, n]
+                    L_τχ[i, j] = wi * τi * χ[i, n]
+                    L_dχ[i, j] = wi * di * χ[i, n]
+                    L_τχ′[i, j] = wi * τi * χ′[i, n]
+                    L_dχ′[i, j] = wi * di * χ′[i, n]
+                end
+            end
+            UK₁_mat = _ebcm_rmul(L_πχ, R_dψₛ′_re, R_dψₛ′_im)
+            UK₂_mat = _ebcm_rmul(L_πχ′, R_dψₛ_re, R_dψₛ_im)
+            UL₁_mat = _ebcm_rmul(L_τχ, R_dψₛ_re, R_dψₛ_im)
+            UL₂_mat = _ebcm_rmul(L_dχ, R_τψₛ_re, R_τψₛ_im)
+            UL₇a = _ebcm_rmul(L_τχ′, R_dψₛ′_re, R_dψₛ′_im)
+            UL₇b = _ebcm_rmul(L_τχ, R_dψₛr_re, R_dψₛr_im)
+            UL₈a = _ebcm_rmul(L_dχ′, R_τψₛ′_re, R_τψₛ′_im)
+            UL₈b = _ebcm_rmul(L_dχ, R_τψₛr_re, R_τψₛr_im)
 
+            @inbounds for j′ in 1:nn, j in 1:nn
+                n = nₘᵢₙ + j - 1
+                n′ = nₘᵢₙ + j′ - 1
+                AA = A[n] * A[n′]
+                if !(sym && iseven(n + n′))
+                    kp = AA * k_fac
+                    𝐏₁₂[n, n′] = kp * PK₁_mat[j, j′]
+                    𝐏₂₁[n, n′] = -kp * PK₂_mat[j, j′]
+                    𝐔₁₂[n, n′] = kp * UK₁_mat[j, j′]
+                    𝐔₂₁[n, n′] = -kp * UK₂_mat[j, j′]
+                end
+                if n != n′ && !(sym && isodd(n + n′))
+                    lp = AA * l_fac / (a[n] - a[n′])
+                    𝐏₁₁[n, n′] = lp * (a[n] * PL₂_mat[j, j′] - a[n′] * PL₁_mat[j, j′])
+                    𝐏₂₂[n, n′] = lp * (a[n] * (PL₈a[j, j′] + a[n′] * PL₈b[j, j′]) -
+                                       a[n′] * (PL₇a[j, j′] + a[n] * PL₇b[j, j′]))
+                    𝐔₁₁[n, n′] = lp * (a[n] * UL₂_mat[j, j′] - a[n′] * UL₁_mat[j, j′])
+                    𝐔₂₂[n, n′] = lp * (a[n] * (UL₈a[j, j′] + a[n′] * UL₈b[j, j′]) -
+                                       a[n′] * (UL₇a[j, j′] + a[n] * UL₇b[j, j′]))
+                end
+            end
+        else
+            wr′_x = [wr′[i] / (k * r[i]) for i in 1:ng]
+            Threads.@threads for j′ in 1:nn
+                n′ = nₘᵢₙ + j′ - 1
+                @inbounds for j in 1:nn
+                    n = nₘᵢₙ + j - 1
+                    AA = A[n] * A[n′]
+                    if !(sym && iseven(n + n′))
+                        kp = AA * k_fac
+                        𝐏₁₂[n, n′] = kp * PK₁_mat[j, j′]
+                        𝐏₂₁[n, n′] = -kp * PK₂_mat[j, j′]
+                        UK₁ = zero(CT); UK₂ = zero(CT)
+                        for i in 1:ng
+                            F = Fmats[i]
+                            wpd = wr′_x[i] * πₘₙ[i, n] * d[i, n′]
+                            UK₁ += wpd * _xχψ′⁺_mat(F, n, n′)
+                            UK₂ += wpd * _xχ′ψ⁺_mat(F, n, n′)
+                        end
+                        𝐔₁₂[n, n′] = kp * UK₁
+                        𝐔₂₁[n, n′] = -kp * UK₂
+                    end
+                    if n != n′ && !(sym && isodd(n + n′))
+                        lp = AA * l_fac / (a[n] - a[n′])
+                        𝐏₁₁[n, n′] = lp * (a[n] * PL₂_mat[j, j′] - a[n′] * PL₁_mat[j, j′])
+                        𝐏₂₂[n, n′] = lp * (a[n] * (PL₈a[j, j′] + a[n′] * PL₈b[j, j′]) -
+                                           a[n′] * (PL₇a[j, j′] + a[n] * PL₇b[j, j′]))
+                        UL₁ = zero(CT); UL₂ = zero(CT); UL₇ = zero(CT); UL₈ = zero(CT)
+                        for i in 1:ng
+                            F = Fmats[i]
+                            wxi = wr′_x[i]
+                            td = wxi * τ[i, n] * d[i, n′]
+                            dt = wxi * d[i, n] * τ[i, n′]
+                            fp = _Fp(F, n, n′)
+                            UL₁ += td * fp
+                            UL₂ += dt * fp
+                            UL₇ += td * _L⁷⁺_mat(F, n, n′)
+                            UL₈ += dt * _L⁸⁺_mat(F, n, n′)
+                        end
+                        𝐔₁₁[n, n′] = lp * (a[n] * UL₂ - a[n′] * UL₁)
+                        𝐔₂₂[n, n′] = lp * (a[n] * UL₈ - a[n′] * UL₇)
+                    end
+                end
+            end
+        end
+    else
+        Threads.@threads for (n, n′) in collect(Iterators.product(nₘᵢₙ:nₘₐₓ, nₘᵢₙ:nₘₐₓ))
+            if !(sym && iseven(n + n′))
+                PK₁ = zerofn(); PK₂ = zerofn()
+                UK₁ = zerofn(); UK₂ = zerofn()
+                for i in 1:ng
+                    wpd = wr′[i] * πₘₙ[i, n] * d[i, n′]
+                    PK₁ += wpd * ψ[i, n] * ψₛ′[i, n′]
+                    PK₂ += wpd * ψ′[i, n] * ψₛ[i, n′]
+                    if stable
+                        F = Fmats[i]
+                        xi = k * r[i]
+                        UK₁ += wpd * (_xχψ′⁺_mat(F, n, n′) / xi)
+                        UK₂ += wpd * (_xχ′ψ⁺_mat(F, n, n′) / xi)
+                    else
+                        UK₁ += wpd * χ[i, n] * ψₛ′[i, n′]
+                        UK₂ += wpd * χ′[i, n] * ψₛ[i, n′]
+                    end
+                end
+                kp = A[n] * A[n′] * (s.m^2 - 1) / s.m
+                𝐏₁₂[n, n′] = kp * PK₁
+                𝐏₂₁[n, n′] = -kp * PK₂
+                𝐔₁₂[n, n′] = kp * UK₁
+                𝐔₂₁[n, n′] = -kp * UK₂
+            end
+
+            if n != n′ && !(sym && isodd(n + n′))
+                PL₁ = zerofn(); PL₂ = zerofn(); PL₇ = zerofn(); PL₈ = zerofn()
+                UL₁ = zerofn(); UL₂ = zerofn(); UL₇ = zerofn(); UL₈ = zerofn()
+                for i in 1:ng
+                    td = wr′[i] * τ[i, n] * d[i, n′]
+                    dt = wr′[i] * d[i, n] * τ[i, n′]
+                    ψψ = ψ[i, n] * ψₛ[i, n′]
+                    ψ′ψ′ = ψ′[i, n] * ψₛ′[i, n′]
+                    PL₁ += td * ψψ
+                    PL₂ += dt * ψψ
+                    PL₇ += td * (ψ′ψ′ + a[n] * ψψ * inv_mkr2[i])
+                    PL₈ += dt * (ψ′ψ′ + a[n′] * ψψ * inv_mkr2[i])
                     if stable
                         F = Fmats[i]
                         xi = k * r[i]
                         χψ = _Fp(F, n, n′) / xi
-                        UL₁ += w[i] * k * r′[i] * τ[i, n] * d[i, n′] * χψ
-                        UL₂ += w[i] * k * r′[i] * d[i, n] * τ[i, n′] * χψ
-                        UL₇ += w[i] * k * r′[i] * τ[i, n] * d[i, n′] *
-                               (_L⁷⁺_mat(F, n, n′) / xi)
-                        UL₈ += w[i] * k * r′[i] * d[i, n] * τ[i, n′] *
-                               (_L⁸⁺_mat(F, n, n′) / xi)
+                        UL₁ += td * χψ
+                        UL₂ += dt * χψ
+                        UL₇ += td * (_L⁷⁺_mat(F, n, n′) / xi)
+                        UL₈ += dt * (_L⁸⁺_mat(F, n, n′) / xi)
                     else
-                        UL₁ += w[i] * k * r′[i] * τ[i, n] * d[i, n′] * χ[i, n] * ψₛ[i, n′]
-                        UL₂ += w[i] * k * r′[i] * d[i, n] * τ[i, n′] * χ[i, n] * ψₛ[i, n′]
-                        UL₇ += w[i] * k * r′[i] * τ[i, n] * d[i, n′] *
-                               (χ′[i, n] * ψₛ′[i, n′] +
-                                n * (n + 1) * χ[i, n] * ψₛ[i, n′] / (s.m * (k * r[i])^2))
-                        UL₈ += w[i] * k * r′[i] * d[i, n] * τ[i, n′] *
-                               (χ′[i, n] * ψₛ′[i, n′] +
-                                n′ * (n′ + 1) * χ[i, n] * ψₛ[i, n′] / (s.m * (k * r[i])^2))
+                        χψ = χ[i, n] * ψₛ[i, n′]
+                        χ′ψ′ = χ′[i, n] * ψₛ′[i, n′]
+                        UL₁ += td * χψ
+                        UL₂ += dt * χψ
+                        UL₇ += td * (χ′ψ′ + a[n] * χψ * inv_mkr2[i])
+                        UL₈ += dt * (χ′ψ′ + a[n′] * χψ * inv_mkr2[i])
                     end
                 end
-
-                𝐏₁₁[n, n′] = 1im * A[n] * A[n′] * (s.m^2 - 1) / (s.m * (a[n] - a[n′])) *
-                             (a[n] * PL₂ - a[n′] * PL₁)
-                𝐏₂₂[n, n′] = 1im * A[n] * A[n′] * (s.m^2 - 1) / (s.m * (a[n] - a[n′])) *
-                             (a[n] * PL₈ - a[n′] * PL₇)
-
-                𝐔₁₁[n, n′] = 1im * A[n] * A[n′] * (s.m^2 - 1) / (s.m * (a[n] - a[n′])) *
-                             (a[n] * UL₂ - a[n′] * UL₁)
-                𝐔₂₂[n, n′] = 1im * A[n] * A[n′] * (s.m^2 - 1) / (s.m * (a[n] - a[n′])) *
-                             (a[n] * UL₈ - a[n′] * UL₇)
-            else
-                PL̃₁ = zerofn()
-                PL̃₂ = zerofn()
-                PL̃₃ = zerofn()
-
-                UL̃₁ = zerofn()
-                UL̃₂ = zerofn()
-                UL̃₃ = zerofn()
-
-                for i in 1:ng
-                    PL̃₁ += w[i] * (πₘₙ[i, n]^2 + τ[i, n]^2) *
-                            (ψ′[i, n] * ψₛ[i, n] - s.m * ψ[i, n] * ψₛ′[i, n])
-                    PL̃₂ += w[i] * (πₘₙ[i, n]^2 + τ[i, n]^2) *
-                            (s.m * ψ′[i, n] * ψₛ[i, n] - ψ[i, n] * ψₛ′[i, n])
-                    PL̃₃ += w[i] * k * r′[i] * τ[i, n] * d[i, n] * ψ[i, n] * ψₛ[i, n] /
-                            (s.m * (k * r[i])^2)
-
-                    UL̃₁ += w[i] * (πₘₙ[i, n]^2 + τ[i, n]^2) *
-                            (χ′[i, n] * ψₛ[i, n] - s.m * χ[i, n] * ψₛ′[i, n])
-                    UL̃₂ += w[i] * (πₘₙ[i, n]^2 + τ[i, n]^2) *
-                            (s.m * χ′[i, n] * ψₛ[i, n] - χ[i, n] * ψₛ′[i, n])
-                    UL̃₃ += w[i] * k * r′[i] * τ[i, n] * d[i, n] * χ[i, n] * ψₛ[i, n] /
-                            (s.m * (k * r[i])^2)
-                end
-
-                𝐏₁₁[n, n] = -1im / s.m * A[n]^2 * PL̃₁
-                𝐏₂₂[n, n] = -1im / s.m * A[n]^2 * (PL̃₂ + (s.m^2 - 1) * a[n] * PL̃₃)
-
-                𝐔₁₁[n, n] = -1im / s.m * A[n]^2 * UL̃₁
-                𝐔₂₂[n, n] = -1im / s.m * A[n]^2 * (UL̃₂ + (s.m^2 - 1) * a[n] * UL̃₃)
+                lp = 1im * A[n] * A[n′] * (s.m^2 - 1) / (s.m * (a[n] - a[n′]))
+                𝐏₁₁[n, n′] = lp * (a[n] * PL₂ - a[n′] * PL₁)
+                𝐏₂₂[n, n′] = lp * (a[n] * PL₈ - a[n′] * PL₇)
+                𝐔₁₁[n, n′] = lp * (a[n] * UL₂ - a[n′] * UL₁)
+                𝐔₂₂[n, n′] = lp * (a[n] * UL₈ - a[n′] * UL₇)
             end
         end
     end
@@ -741,5 +888,18 @@ end
             𝐓₀ = transition_matrix_m₀(c, λ, nₘₐₓ, Ng)
             @test all(𝐓 .≈ 𝐓₀)
         end
+    end
+end
+
+@testitem "EBCM stable = true works on extended-precision Double64 spheroids" begin
+    using DoubleFloats: Double64
+    using TransitionMatrices: Spheroid, transition_matrix
+
+    s = Spheroid(Double64(1.0), Double64(2.0), Complex{Double64}(Double64(1.5), Double64(0.01)))
+    λ = 2 * Double64(π)
+    T_std = transition_matrix(s, λ, 4, 24; stable = false)
+    T_st = transition_matrix(s, λ, 4, 24; stable = true)
+    for m in 0:4
+        @test all(isapprox.(T_st.𝐓[m + 1], T_std.𝐓[m + 1]; rtol = 1e-12, atol = 1e-14))
     end
 end
