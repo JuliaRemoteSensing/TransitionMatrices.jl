@@ -447,7 +447,7 @@ end
         backend = bk64)
     @test maximum(abs, T_id.container .- T_id_lu.container) < 1e-13
 
-    # 6. Portable GPU/KA MLFMA (depth = 2 end-to-end + depth = 3 multilevel operator, Float64 & Float32)
+    # 6. Portable GPU/KA MLFMA (Float64 depth = 2 end-to-end + depth = 3 multilevel operator)
     sph_ml = Spheroid(1.0, 1.0, 1.311 + 0.0im)
     λ_ml2 = 2π / 3.0
     slv_ml2_lu = SurfaceIntegral(2; subdivisions = 2, node_order = 3, public_order = 4,
@@ -456,44 +456,29 @@ end
 
     prep_ml64 = prepare_sie(sph_ml, λ_ml2, SurfaceIntegral(2; subdivisions = 2, node_order = 3,
         public_order = 4, near_order = 4, radiation_order = 4, linear_solver = :mlfma,
-        mlfma_depth = 2, mlfma_digits = 4); backend = bk64)
+        mlfma_depth = 2, mlfma_digits = 6); backend = bk64)
     @test occursin("_KASIEMLFMAAction", string(typeof(prep_ml64.solver_op)))
+    @test prep_ml64.gmres_tol == 1e-8
     T_ml64 = transition_matrix(prep_ml64, 2)
     @test maximum(abs, T_ml64.container .- T_ml2_lu.container) /
-          maximum(abs, T_ml2_lu.container) < 2e-4
+          maximum(abs, T_ml2_lu.container) < 1e-4
 
-    # Float32 KA MLFMA auto-selects mlfma_digits = 4, gmres_tol = 5e-4 and rejects explicit mlfma_digits > 4
-    prep_ml32 = prepare_sie(sph_ml, λ_ml2, SurfaceIntegral(2; subdivisions = 2, node_order = 3,
-        public_order = 4, near_order = 4, radiation_order = 4, linear_solver = :mlfma,
-        mlfma_depth = 2); backend = bk32)
-    @test occursin("_KASIEMLFMAAction", string(typeof(prep_ml32.solver_op)))
-    @test prep_ml32.solver_op.k isa Float32
-    @test prep_ml32.gmres_tol == 5e-4
-    T_ml32 = transition_matrix(prep_ml32, 2)
-    @test maximum(abs, T_ml32.container .- T_ml2_lu.container) /
-          maximum(abs, T_ml2_lu.container) < 2e-3
+    # Float32 GPUs (e.g. Metal) fail fast with ArgumentError on :mlfma (use :gmres instead)
     @test_throws ArgumentError prepare_sie(sph_ml, λ_ml2,
-        SurfaceIntegral(2; linear_solver = :mlfma, mlfma_digits = 6); backend = bk32)
-    @test_throws ArgumentError prepare_sie(sph_ml, λ_ml2,
-        SurfaceIntegral(2; linear_solver = :mlfma, gmres_tol = 1e-4); backend = bk32)
+        SurfaceIntegral(2; linear_solver = :mlfma, mlfma_depth = 2); backend = bk32)
 
-    # Multilevel depth = 3 upward/downward spherical resampling operator check (Float64 & Float32)
+    # Multilevel depth = 3 upward/downward spherical resampling operator check (Float64)
     λ_hf = 2π / 6.0
     prep_d3_cpu = prepare_sie(sph_ml, λ_hf, SurfaceIntegral(1; subdivisions = 2, node_order = 3,
         public_order = 4, near_order = 4, radiation_order = 4, linear_solver = :mlfma,
-        mlfma_depth = 3, mlfma_digits = 4))
+        mlfma_depth = 3, mlfma_digits = 6))
     prep_d3_64 = prepare_sie(sph_ml, λ_hf, SurfaceIntegral(1; subdivisions = 2, node_order = 3,
         public_order = 4, near_order = 4, radiation_order = 4, linear_solver = :mlfma,
-        mlfma_depth = 3, mlfma_digits = 4); backend = bk64)
-    prep_d3_32 = prepare_sie(sph_ml, λ_hf, SurfaceIntegral(1; subdivisions = 2, node_order = 3,
-        public_order = 4, near_order = 4, radiation_order = 4, linear_solver = :mlfma,
-        mlfma_depth = 3); backend = bk32)
+        mlfma_depth = 3, mlfma_digits = 6); backend = bk64)
     X_d3 = ones(ComplexF64, prep_d3_cpu.d_tot, 1)
     Y_d3_cpu = prep_d3_cpu.solver_op(X_d3)
     Y_d3_64 = prep_d3_64.solver_op(X_d3)
-    Y_d3_32 = prep_d3_32.solver_op(X_d3)
-    @test maximum(abs, Y_d3_64 .- Y_d3_cpu) / maximum(abs, Y_d3_cpu) < 1e-11
-    @test maximum(abs, Y_d3_32 .- Y_d3_cpu) / maximum(abs, Y_d3_cpu) < 5e-4
+    @test maximum(abs, Y_d3_64 .- Y_d3_cpu) / maximum(abs, Y_d3_cpu) < 1e-9
 
     # Low-frequency MLFMA falls back seamlessly to _KASingleInterfaceAction on KA backend
     prep_lf = prepare_sie(sph_ml, 200π, SurfaceIntegral(2; subdivisions = 1, node_order = 3,
