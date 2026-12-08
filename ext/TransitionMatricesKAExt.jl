@@ -749,17 +749,23 @@ end
     end
 end
 
-# 2. Diagonal order-balancing rescale of 2L × 2L T_dev in place: T[i,j] *= s[ni]*s[nj]
+# 2. Diagonal order-balancing rescale of 2L × 2L T_dev in place: T[i,j] = (T[i,j] * si) * sj
+#    Sequential multiplication + exact-zero guard avoids si*sj overflow -> 0*Inf = NaN in Float32.
 @kernel function _ka_iitm_rescale_T_kernel!(T_dev, @Const(s_ratio), @Const(degs))
     i, j = @index(Global, NTuple)
     @inbounds begin
-        fac = s_ratio[degs[i]] * s_ratio[degs[j]]
+        si = s_ratio[degs[i]]
+        sj = s_ratio[degs[j]]
         r1 = Int32(2) * i - Int32(1)
         c1 = Int32(2) * j - Int32(1)
-        T_dev[r1, c1] *= fac
-        T_dev[r1 + Int32(1), c1] *= fac
-        T_dev[r1, c1 + Int32(1)] *= fac
-        T_dev[r1 + Int32(1), c1 + Int32(1)] *= fac
+        v11 = T_dev[r1, c1]
+        v21 = T_dev[r1 + Int32(1), c1]
+        v12 = T_dev[r1, c1 + Int32(1)]
+        v22 = T_dev[r1 + Int32(1), c1 + Int32(1)]
+        T_dev[r1, c1] = iszero(v11) ? v11 : (v11 * si) * sj
+        T_dev[r1 + Int32(1), c1] = iszero(v21) ? v21 : (v21 * si) * sj
+        T_dev[r1, c1 + Int32(1)] = iszero(v12) ? v12 : (v12 * si) * sj
+        T_dev[r1 + Int32(1), c1 + Int32(1)] = iszero(v22) ? v22 : (v22 * si) * sj
     end
 end
 

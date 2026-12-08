@@ -483,9 +483,10 @@ function _conformal_mobius_step!(Ts, degrees_list, subpanels, shell, k, Nr_panel
         nothing
     end
 
-    # Preallocate per-block RK4 scratch buffers once across all radial steps.
+    # Preallocate per-block RK4 scratch buffers once across all radial steps (owned blocks only).
     rk_ws = if ka_states === nothing
-        [begin
+        [bi in my_blks && !isempty(degrees_list[bi]) ? begin
+             degs = degrees_list[bi]
              L = length(degs)
              n4 = 4L
              n2 = 2L
@@ -496,7 +497,7 @@ function _conformal_mobius_step!(Ts, degrees_list, subpanels, shell, k, Nr_panel
                 Φ = Matrix{CT}(undef, n4, n4),
                 num = Matrix{CT}(undef, n2, n2),
                 den = Matrix{CT}(undef, n2, n2))
-         end for degs in degrees_list]
+         end : nothing for bi in eachindex(degrees_list)]
     else
         nothing
     end
@@ -1092,6 +1093,11 @@ end
         @test maximum(abs, T_p_32.container .- T_p_cpu.container) /
               maximum(abs, T_p_cpu.container) < 2e-5
     end
+
+    # Sequential rescaling prevents si*sj overflow -> 0*Inf = NaN in Float32
+    sph_small = Spheroid(0.1, 0.15, 1.31 + 0.01im)
+    T_sm_32 = transition_matrix(sph_small, λ, ConformalIITM(12, 12, 8); backend = bk32)
+    @test all(B -> all(isfinite, B), T_sm_32.𝐓)
 
     sph_d64 = Spheroid(Double64(1.0), Double64(1.5), complex(Double64(1.311)))
     pr_d64 = Prism(6, Double64(1.0), Double64(1.5), complex(Double64(1.4)))
