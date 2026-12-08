@@ -23,7 +23,10 @@ Returns:
 - `𝐓`: a `TransitionMatrix` struct representing the T-Matrix.
 """
 function transition_matrix_iitm(s::AbstractShape{T, CT}, λ, nₘₐₓ, Nr, Nϑ,
-        Nφ; rₘᵢₙ = rmin(s)) where {T, CT}
+        Nφ; rₘᵢₙ = rmin(s), backend::AbstractComputeBackend = CPUBackend()) where {T, CT}
+    if backend isa KABackend && !(T === Float64 || T === Float32)
+        throw(ArgumentError("KABackend IITM requires Float32 or Float64 geometry precision, got $T"))
+    end
     k = 2 * T(π) / λ
     rₘₐₓ = rmax(s)
 
@@ -88,6 +91,26 @@ function transition_matrix_iitm(s::AbstractShape{T, CT}, λ, nₘₐₓ, Nr, Nϑ
     s_curr = similar(s_prev)
     s_ratio = similar(s_prev)
     degrees = [n for (n, _) in it]
+    ka_state = if backend isa KABackend
+        P_b = Matrix{T}(undef, Nϑ, L)
+        T_b = Matrix{T}(undef, Nϑ, L)
+        D_b = Matrix{T}(undef, Nϑ, L)
+        ords_b = Vector{Int}(undef, L)
+        @inbounds for (j, (n, m)) in enumerate(it)
+            An = A[n]
+            Ana = An * a½[n]
+            ords_b[j] = m
+            for i in 1:Nϑ
+                P_b[i, j] = An * πₘₙ[i, n, m]
+                T_b[i, j] = An * τ[i, n, m]
+                D_b[i, j] = Ana * d[i, n, m]
+            end
+        end
+        _ka_iitm_prepare_state(backend, 𝐓, P_b, T_b, D_b, degrees, ords_b,
+            has_symmetric_plane(s), nₘₐₓ)
+    else
+        nothing
+    end
 
     # Radial recursion
     for (r, wri) in zip(xr, wr)
@@ -125,51 +148,62 @@ function transition_matrix_iitm(s::AbstractShape{T, CT}, λ, nₘₐₓ, Nr, Nϑ
             fourier_workspace,
             fourier_modes) : nothing
 
-        Threads.@threads for (q, (n′, m′)) in enumerate(it)
-            for (p, (n, m)) in enumerate(it)
-                sig = iseven(m + m′) ? 1 : -1
+        if ka_state !== nothing
+            coeff_ε, coeff_εinv = fourier_coeffs
+            _ka_iitm_assemble_U!(ka_state, parent(coeff_ε), parent(coeff_εinv),
+                view(w, 1:Nϑ), (kr)^2 / (2 * T(π)), 2nₘₐₓ + 1)
+            _ka_iitm_riccati_step!(ka_state, 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ, s_curr, s_ratio, wri, k)
+        else
+            Threads.@threads for (q, (n′, m′)) in enumerate(it)
+                for (p, (n, m)) in enumerate(it)
+                    sig = iseven(m + m′) ? 1 : -1
 
-                if has_symmetric_plane(s)
-                    c = iseven(n + m + n′ + m′) ? 2 : 0
-                    c̃ = 2 - c
-                else
-                    c = 1
-                    c̃ = 1
-                end
-
-                U = zero(SMatrix{3, 3, CT})
-
-                for i in 1:Nϑ
-                    pptt = πₘₙ[i, n, m] * πₘₙ[i, n′, m′] + τ[i, n, m] * τ[i, n′, m′]
-                    pttp = πₘₙ[i, n, m] * τ[i, n′, m′] + τ[i, n, m] * πₘₙ[i, n′, m′]
-                    dd = d[i, n, m] * d[i, n′, m′]
-
-                    if isnothing(fourier_coeffs)
-                        for (j, φ) in enumerate(xφ)
-                            ΔU = @SMatrix [c*pptt -c̃*im*pttp 0
-                                           c̃*im*pttp c*pptt 0
-                                           0 0 c * a½[n] * a½[n′] * dd/ε[j, i]]
-                            U += w[i] * wφ * cis((m′ - m) * φ) * (ε[j, i] - 1) * ΔU
-                        end
+                    if has_symmetric_plane(s)
+                        c = iseven(n + m + n′ + m′) ? 2 : 0
+                        c̃ = 2 - c
                     else
-                        coeff_ε, coeff_εinv = fourier_coeffs
-                        freq = m′ - m
-                        cε = coeff_ε[freq, i]
-                        cεinv = coeff_εinv[freq, i]
-                        U += w[i] * @SMatrix [c*pptt*cε -c̃*im*pttp*cε 0
-                                       c̃*im*pttp*cε c*pptt*cε 0
-                                       0 0 c * a½[n] * a½[n′] * dd * cεinv]
+                        c = 1
+                        c̃ = 1
                     end
-                end
 
-                U *= (kr)^2 * sig * A[n] * A[n′] / 2 / π
-                𝐔[(3p - 2):(3p), (3q - 2):(3q)] .= U
+                    U = zero(SMatrix{3, 3, CT})
+
+                    for i in 1:Nϑ
+                        pptt = πₘₙ[i, n, m] * πₘₙ[i, n′, m′] + τ[i, n, m] * τ[i, n′, m′]
+                        pttp = πₘₙ[i, n, m] * τ[i, n′, m′] + τ[i, n, m] * πₘₙ[i, n′, m′]
+                        dd = d[i, n, m] * d[i, n′, m′]
+
+                        if isnothing(fourier_coeffs)
+                            for (j, φ) in enumerate(xφ)
+                                ΔU = @SMatrix [c*pptt -c̃*im*pttp 0
+                                               c̃*im*pttp c*pptt 0
+                                               0 0 c * a½[n] * a½[n′] * dd/ε[j, i]]
+                                U += w[i] * wφ * cis((m′ - m) * φ) * (ε[j, i] - 1) * ΔU
+                            end
+                        else
+                            coeff_ε, coeff_εinv = fourier_coeffs
+                            freq = m′ - m
+                            cε = coeff_ε[freq, i]
+                            cεinv = coeff_εinv[freq, i]
+                            U += w[i] * @SMatrix [c*pptt*cε -c̃*im*pttp*cε 0
+                                           c̃*im*pttp*cε c*pptt*cε 0
+                                           0 0 c * a½[n] * a½[n′] * dd * cεinv]
+                        end
+                    end
+
+                    U *= (kr)^2 * sig * A[n] * A[n′] / 2 / π
+                    𝐔[(3p - 2):(3p), (3q - 2):(3q)] .= U
+                end
             end
+
+            𝐓 = _iitm_riccati_step(CT, 𝐓, 𝐔, 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ, s_curr, s_ratio, degrees, wri, k)
         end
 
-        𝐓 = _iitm_riccati_step(CT, 𝐓, 𝐔, 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ, s_curr, s_ratio, degrees, wri, k)
-
         copyto!(s_prev, s_curr)
+    end
+
+    if ka_state !== nothing
+        𝐓 = _ka_iitm_download_T(ka_state, CT)
     end
 
     _iitm_rescale_block!(𝐓, s_prev, degrees)
@@ -274,4 +308,53 @@ end
     Cext = extinction_cross_section(𝐓_grs, λ)
     @test isfinite(Csca) && isfinite(Cext) && Cext > Csca > 0
     @test _is_reciprocal(𝐓_grs; tol = 5e-2)
+end
+
+@testitem "IITM KernelAbstractions backend (axisymmetric, nfold, arbitrary; Float64 & Float32)" begin
+    using KernelAbstractions
+    using DoubleFloats: Double64
+    using TransitionMatrices: Spheroid, Prism, GaussianRandomSphere, IITM,
+                              gpu_backend, transition_matrix
+
+    λ = 2π
+    bk64 = gpu_backend(KernelAbstractions.CPU())
+    bk32 = gpu_backend(KernelAbstractions.CPU(); precision = Float32)
+
+    # 1. Axisymmetric Spheroid
+    sph = Spheroid(1.0, 1.8, 1.5 + 0.02im)
+    slv_ax = IITM(6, 16, 28)
+    T_ax_cpu = transition_matrix(sph, λ, slv_ax)
+    T_ax_64 = transition_matrix(sph, λ, slv_ax; backend = bk64)
+    T_ax_32 = transition_matrix(sph, λ, slv_ax; backend = bk32)
+    @test maximum(maximum(abs, a .- b) for (a, b) in zip(T_ax_64.𝐓, T_ax_cpu.𝐓)) < 1e-13
+    @test maximum(maximum(abs, a .- b) for (a, b) in zip(T_ax_32.𝐓, T_ax_cpu.𝐓)) /
+          maximum(maximum(abs, b) for b in T_ax_cpu.𝐓) < 1e-5
+
+    # 2. NFold Prism
+    pr = Prism(6, 1.0, 2.0, 1.5 + 0.02im)
+    slv_nf = IITM(5, 10, 20, 20)
+    T_nf_cpu = transition_matrix(pr, λ, slv_nf)
+    T_nf_64 = transition_matrix(pr, λ, slv_nf; backend = bk64)
+    T_nf_32 = transition_matrix(pr, λ, slv_nf; backend = bk32)
+    @test maximum(abs, T_nf_64.container .- T_nf_cpu.container) /
+          maximum(abs, T_nf_cpu.container) < 1e-13
+    @test maximum(abs, T_nf_32.container .- T_nf_cpu.container) /
+          maximum(abs, T_nf_cpu.container) < 1e-5
+
+    # 3. Arbitrary GaussianRandomSphere
+    triplets = [(2, -2, 0.7835), (2, 0, 0.4050), (2, 1, -1.0760), (3, -1, 0.2500)]
+    grs = GaussianRandomSphere(1.0, 0.06, triplets, 1.311 + 0.01im)
+    slv_arb = IITM(5, 10, 20, 20)
+    T_arb_cpu = transition_matrix(grs, λ, slv_arb)
+    T_arb_64 = transition_matrix(grs, λ, slv_arb; backend = bk64)
+    T_arb_32 = transition_matrix(grs, λ, slv_arb; backend = bk32)
+    @test maximum(abs, T_arb_64.container .- T_arb_cpu.container) /
+          maximum(abs, T_arb_cpu.container) < 1e-13
+    @test maximum(abs, T_arb_32.container .- T_arb_cpu.container) /
+          maximum(abs, T_arb_cpu.container) < 1e-5
+
+    # 4. Extended precision shapes rejected cleanly on KABackend
+    sph_d64 = Spheroid(Double64(1.0), Double64(1.5), complex(Double64(1.5)))
+    @test_throws ArgumentError transition_matrix(sph_d64, Double64(λ), IITM(4, 8, 16);
+        backend = bk64)
 end

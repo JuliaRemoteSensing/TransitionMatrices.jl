@@ -23,7 +23,10 @@ Returns:
 - `𝐓`: a `TransitionMatrix` struct representing the T-Matrix.
 """
 function transition_matrix_iitm(s::AbstractNFoldShape{N, T, CT}, λ, nₘₐₓ, Nr, Nϑ,
-        Nφ; rₘᵢₙ = rmin(s)) where {N, T, CT}
+        Nφ; rₘᵢₙ = rmin(s), backend::AbstractComputeBackend = CPUBackend()) where {N, T, CT}
+    if backend isa KABackend && !(T === Float64 || T === Float32)
+        throw(ArgumentError("KABackend IITM requires Float32 or Float64 geometry precision, got $T"))
+    end
     k = 2 * T(π) / λ
     rₘₐₓ = rmax(s)
 
@@ -98,6 +101,29 @@ function transition_matrix_iitm(s::AbstractNFoldShape{N, T, CT}, λ, nₘₐₓ,
     s_curr = similar(s_prev)
     s_ratio = similar(s_prev)
     degrees_list = [[n for (_, (n, _)) in it] for it in its]
+    ka_states = if backend isa KABackend
+        sym = has_symmetric_plane(s)
+        [begin
+             L_b = length(blk)
+             P_b = Matrix{T}(undef, Nϑ, L_b)
+             T_b = Matrix{T}(undef, Nϑ, L_b)
+             D_b = Matrix{T}(undef, Nϑ, L_b)
+             ords_b = Vector{Int}(undef, L_b)
+             @inbounds for (j, (n, m)) in blk
+                 An = A[n]
+                 Ana = An * a½[n]
+                 ords_b[j] = m
+                 for i in 1:Nϑ
+                     P_b[i, j] = An * πₘₙ[i, n, m]
+                     T_b[i, j] = An * τ[i, n, m]
+                     D_b[i, j] = Ana * d[i, n, m]
+                 end
+             end
+             _ka_iitm_prepare_state(backend, 𝐓_b, P_b, T_b, D_b, degs_b, ords_b, sym, nₘₐₓ)
+         end for (𝐓_b, blk, degs_b) in zip(𝐓s, its, degrees_list)]
+    else
+        nothing
+    end
 
     # Radial recursion
     for (r, wri) in zip(xr, wr)
@@ -135,54 +161,72 @@ function transition_matrix_iitm(s::AbstractNFoldShape{N, T, CT}, λ, nₘₐₓ,
             fourier_workspace,
             fourier_modes) : nothing
 
-        # Calculate for each rem
-        for (𝐓, 𝐔, it, degs) in zip(𝐓s, 𝐔s, its, degrees_list)
-            Threads.@threads for (q, (n′, m′)) in it
-                for (p, (n, m)) in it
-                    sig = iseven(m + m′) ? 1 : -1
-
-                    if has_symmetric_plane(s)
-                        c = iseven(n + m + n′ + m′) ? 2 : 0
-                        c̃ = 2 - c
-                    else
-                        c = 1
-                        c̃ = 1
-                    end
-
-                    U = zero(SMatrix{3, 3, CT})
-
-                    for i in 1:Nϑ
-                        pptt = πₘₙ[i, n, m] * πₘₙ[i, n′, m′] + τ[i, n, m] * τ[i, n′, m′]
-                        pttp = πₘₙ[i, n, m] * τ[i, n′, m′] + τ[i, n, m] * πₘₙ[i, n′, m′]
-                        dd = d[i, n, m] * d[i, n′, m′]
-
-                        if isnothing(fourier_coeffs)
-                            for (j, φ) in enumerate(xφ)
-                                ΔU = @SMatrix [c*pptt -c̃*im*pttp 0
-                                               c̃*im*pttp c*pptt 0
-                                               0 0 c * a½[n] * a½[n′] * dd/ε[j, i]]
-                                U += w[i] * wφ[j] * cis((m′ - m) * φ) * (ε[j, i] - 1) * ΔU
-                            end
-                        else
-                            coeff_ε, coeff_εinv = fourier_coeffs
-                            freq = m′ - m
-                            cε = coeff_ε[freq, i]
-                            cεinv = coeff_εinv[freq, i]
-                            U += w[i] * @SMatrix [c*pptt*cε -c̃*im*pttp*cε 0
-                                           c̃*im*pttp*cε c*pptt*cε 0
-                                           0 0 c * a½[n] * a½[n′] * dd * cεinv]
-                        end
-                    end
-
-                    U *= (kr)^2 * sig * A[n] * A[n′] * N / 2 / π
-                    𝐔[(3p - 2):(3p), (3q - 2):(3q)] .= U
-                end
+        if ka_states !== nothing
+            coeff_ε, coeff_εinv = fourier_coeffs
+            cε_mat = parent(coeff_ε)
+            cεi_mat = parent(coeff_εinv)
+            scale_fac = (kr)^2 * N / (2 * T(π))
+            w_sub = view(w, 1:Nϑ)
+            for st in ka_states
+                _ka_iitm_assemble_U!(st, cε_mat, cεi_mat, w_sub, scale_fac, 2nₘₐₓ + 1)
+                _ka_iitm_riccati_step!(st, 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ, s_curr, s_ratio, wri, k)
             end
+        else
+            # Calculate for each rem
+            for (𝐓, 𝐔, it, degs) in zip(𝐓s, 𝐔s, its, degrees_list)
+                Threads.@threads for (q, (n′, m′)) in it
+                    for (p, (n, m)) in it
+                        sig = iseven(m + m′) ? 1 : -1
 
-            𝐓 .= _iitm_riccati_step(CT, 𝐓, 𝐔, 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ, s_curr, s_ratio, degs, wri, k)
+                        if has_symmetric_plane(s)
+                            c = iseven(n + m + n′ + m′) ? 2 : 0
+                            c̃ = 2 - c
+                        else
+                            c = 1
+                            c̃ = 1
+                        end
+
+                        U = zero(SMatrix{3, 3, CT})
+
+                        for i in 1:Nϑ
+                            pptt = πₘₙ[i, n, m] * πₘₙ[i, n′, m′] + τ[i, n, m] * τ[i, n′, m′]
+                            pttp = πₘₙ[i, n, m] * τ[i, n′, m′] + τ[i, n, m] * πₘₙ[i, n′, m′]
+                            dd = d[i, n, m] * d[i, n′, m′]
+
+                            if isnothing(fourier_coeffs)
+                                for (j, φ) in enumerate(xφ)
+                                    ΔU = @SMatrix [c*pptt -c̃*im*pttp 0
+                                                   c̃*im*pttp c*pptt 0
+                                                   0 0 c * a½[n] * a½[n′] * dd/ε[j, i]]
+                                    U += w[i] * wφ[j] * cis((m′ - m) * φ) * (ε[j, i] - 1) * ΔU
+                                end
+                            else
+                                coeff_ε, coeff_εinv = fourier_coeffs
+                                freq = m′ - m
+                                cε = coeff_ε[freq, i]
+                                cεinv = coeff_εinv[freq, i]
+                                U += w[i] * @SMatrix [c*pptt*cε -c̃*im*pttp*cε 0
+                                               c̃*im*pttp*cε c*pptt*cε 0
+                                               0 0 c * a½[n] * a½[n′] * dd * cεinv]
+                            end
+                        end
+
+                        U *= (kr)^2 * sig * A[n] * A[n′] * N / 2 / π
+                        𝐔[(3p - 2):(3p), (3q - 2):(3q)] .= U
+                    end
+                end
+
+                𝐓 .= _iitm_riccati_step(CT, 𝐓, 𝐔, 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ, s_curr, s_ratio, degs, wri, k)
+            end
         end
 
         copyto!(s_prev, s_curr)
+    end
+
+    if ka_states !== nothing
+        for idx in eachindex(𝐓s)
+            𝐓s[idx] = _ka_iitm_download_T(ka_states[idx], CT)
+        end
     end
 
     for (𝐓, degs) in zip(𝐓s, degrees_list)

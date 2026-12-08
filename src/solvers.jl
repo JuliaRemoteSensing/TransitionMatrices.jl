@@ -372,12 +372,13 @@ function transition_matrix(s::AbstractAxisymmetricShape, λ, slv::EBCM)
     return transition_matrix(s, λ, slv.nₘₐₓ, slv.Ng; stable = slv.stable)
 end
 
-function transition_matrix(s::AbstractShape, λ, slv::IITM)
+function transition_matrix(s::AbstractShape, λ, slv::IITM;
+        backend::AbstractComputeBackend = CPUBackend())
     rₘᵢₙ = slv.rₘᵢₙ === nothing ? rmin(s) : slv.rₘᵢₙ
     if slv.Nφ === nothing
-        return transition_matrix_iitm(s, λ, slv.nₘₐₓ, slv.Nr, slv.Nϑ; rₘᵢₙ)
+        return transition_matrix_iitm(s, λ, slv.nₘₐₓ, slv.Nr, slv.Nϑ; rₘᵢₙ, backend)
     else
-        return transition_matrix_iitm(s, λ, slv.nₘₐₓ, slv.Nr, slv.Nϑ, slv.Nφ; rₘᵢₙ)
+        return transition_matrix_iitm(s, λ, slv.nₘₐₓ, slv.Nr, slv.Nϑ, slv.Nφ; rₘᵢₙ, backend)
     end
 end
 
