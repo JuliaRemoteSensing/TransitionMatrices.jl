@@ -502,7 +502,11 @@ function expansion_coefficients(𝐓::AbstractTransitionMatrix{CT, N}, λ;
 
     try
         @debug "Calculating B and D (streaming)..."
-        concurrency = min(nthreads, 2N + 1)
+        worker_bytes = sizeof(ComplexF64) *
+                       ((4N + 1) * N * (2N + 1) * 4 + N * N * (2N + 1) * 8 +
+                        N * (2N + 1) + 4N + (4N + 1) * N)
+        max_workers_by_mem = max(1, fld(512 * 1024 * 1024, max(1, worker_bytes)))
+        concurrency = min(nthreads, 2N + 1, max_workers_by_mem)
         Dpartials = [zeros(ComplexF64, N, N, 2N + 1, 8) for _ in 1:concurrency]
         jobs = Channel{Int}(2N + 1)
         for J in 0:(2N)
@@ -511,100 +515,102 @@ function expansion_coefficients(𝐓::AbstractTransitionMatrix{CT, N}, λ;
         close(jobs)
 
         @sync for worker in 1:concurrency
-            StableTasks.@spawnat worker + tid_offset begin
-                B = zeros(ComplexF64, 4N + 1, N, 2N + 1, 4)
-                C = zeros(ComplexF64, N, 2N + 1)
-                A = zeros(ComplexF64, N, 4)
-                Ybuf = Matrix{ComplexF64}(undef, 4N + 1, N)
-                D = Dpartials[worker]
+            let worker = worker
+                StableTasks.@spawnat worker + tid_offset begin
+                    local B = zeros(ComplexF64, 4N + 1, N, 2N + 1, 4)
+                    local C = zeros(ComplexF64, N, 2N + 1)
+                    local A = zeros(ComplexF64, N, 4)
+                    local Ybuf = Matrix{ComplexF64}(undef, 4N + 1, N)
+                    local D_w = Dpartials[worker]
 
-                for J in jobs
-                    fill!(B, zero(ComplexF64))
-                    for n in max(1, J - N):N
-                        npr = max(1, abs(n - J)):min(n + J, N)
-                        mr = max(-n, 1 - J):min(n, 1 + J)
-                        @inbounds for n′ in npr
-                            fac = phases[n′ - n + N + 1] * inv_sqrt[n′]
-                            for m in mr
-                                C[n′, m + N + 1] = clebschgordan(n, m, J, 1 - m, n′) * fac
-                            end
-                        end
-                        ni = n * (n + 1)
-                        @inbounds for k in (-J):J
-                            for n′ in npr
-                                a1 = zero(ComplexF64)
-                                a2 = zero(ComplexF64)
-                                a3 = zero(ComplexF64)
-                                a4 = zero(ComplexF64)
-                                nj = n′ * (n′ + 1)
-                                for m₁ in max(-n, -n′ - k):min(n, n′ - k)
-                                    cg = clebschgordan(n, m₁, J, k, n′)
-                                    idx_i = ni + m₁
-                                    idx_j = nj + m₁ + k
-                                    a1 += cg * F[idx_i, idx_j, 1]
-                                    a2 += cg * F[idx_i, idx_j, 2]
-                                    a3 += cg * F[idx_i, idx_j, 3]
-                                    a4 += cg * F[idx_i, idx_j, 4]
+                    for J in jobs
+                        fill!(B, zero(ComplexF64))
+                        for n in max(1, J - N):N
+                            npr = max(1, abs(n - J)):min(n + J, N)
+                            mr = max(-n, 1 - J):min(n, 1 + J)
+                            @inbounds for n′ in npr
+                                fac = phases[n′ - n + N + 1] * inv_sqrt[n′]
+                                for m in mr
+                                    C[n′, m + N + 1] = clebschgordan(n, m, J, 1 - m, n′) * fac
                                 end
-                                A[n′, 1] = a1
-                                A[n′, 2] = a2
-                                A[n′, 3] = a3
-                                A[n′, 4] = a4
                             end
-                            ki = k + 2N + 1
-                            for m in mr
-                                b1 = zero(ComplexF64)
-                                b2 = zero(ComplexF64)
-                                b3 = zero(ComplexF64)
-                                b4 = zero(ComplexF64)
-                                mi = m + N + 1
+                            ni = n * (n + 1)
+                            @inbounds for k in (-J):J
                                 for n′ in npr
-                                    c = C[n′, mi]
-                                    b1 += c * A[n′, 1]
-                                    b2 += c * A[n′, 2]
-                                    b3 += c * A[n′, 3]
-                                    b4 += c * A[n′, 4]
+                                    a1 = zero(ComplexF64)
+                                    a2 = zero(ComplexF64)
+                                    a3 = zero(ComplexF64)
+                                    a4 = zero(ComplexF64)
+                                    nj = n′ * (n′ + 1)
+                                    for m₁ in max(-n, -n′ - k):min(n, n′ - k)
+                                        cg = clebschgordan(n, m₁, J, k, n′)
+                                        idx_i = ni + m₁
+                                        idx_j = nj + m₁ + k
+                                        a1 += cg * F[idx_i, idx_j, 1]
+                                        a2 += cg * F[idx_i, idx_j, 2]
+                                        a3 += cg * F[idx_i, idx_j, 3]
+                                        a4 += cg * F[idx_i, idx_j, 4]
+                                    end
+                                    A[n′, 1] = a1
+                                    A[n′, 2] = a2
+                                    A[n′, 3] = a3
+                                    A[n′, 4] = a4
                                 end
-                                B[ki, n, mi, 1] = b1
-                                B[ki, n, mi, 2] = b2
-                                B[ki, n, mi, 3] = b3
-                                B[ki, n, mi, 4] = b4
+                                ki = k + 2N + 1
+                                for m in mr
+                                    b1 = zero(ComplexF64)
+                                    b2 = zero(ComplexF64)
+                                    b3 = zero(ComplexF64)
+                                    b4 = zero(ComplexF64)
+                                    mi = m + N + 1
+                                    for n′ in npr
+                                        c = C[n′, mi]
+                                        b1 += c * A[n′, 1]
+                                        b2 += c * A[n′, 2]
+                                        b3 += c * A[n′, 3]
+                                        b4 += c * A[n′, 4]
+                                    end
+                                    B[ki, n, mi, 1] = b1
+                                    B[ki, n, mi, 2] = b2
+                                    B[ki, n, mi, 3] = b3
+                                    B[ki, n, mi, 4] = b4
+                                end
                             end
                         end
-                    end
 
-                    # Accumulate conj(Xᵀ * conj(Y)) = X' * Y via BLAS GEMM, then
-                    # conjugate D once at the end (avoids temporary conj.(Y) allocations).
-                    kr = (2N + 1 - J):(2N + 1 + J)
-                    len_k = 2J + 1
-                    weight = ComplexF64(2J + 1)
-                    for m in (-N):N
-                        abs(m - 1) > J && continue
-                        nr = max(1, abs(m), J - N):N
-                        isempty(nr) && continue
-                        mi = m + N + 1
-                        for (dest, ch) in ((1, 3), (2, 2), (3, 1))
-                            X = @view B[kr, nr, mi, ch]
-                            mul!(view(D, nr, nr, mi, dest), adjoint(X), X, weight,
-                                one(ComplexF64))
-                        end
-                        mp = 2 - m
-                        abs(mp) > N && continue
-                        npr = max(1, abs(mp), J - N):N
-                        isempty(npr) && continue
-                        mpi = mp + N + 1
-                        len_np = length(npr)
-                        Yv = @view Ybuf[1:len_k, 1:len_np]
-                        for (dest, left, right) in ((4, 1, 3), (5, 4, 2), (6, 3, 1),
-                                                    (7, 2, 3), (8, 1, 4))
-                            X = @view B[kr, nr, mi, left]
-                            @inbounds for (jj, n′) in enumerate(npr)
-                                for kk in 1:len_k
-                                    Yv[kk, jj] = B[2N + 2 + J - kk, n′, mpi, right]
-                                end
+                        # Accumulate conj(Xᵀ * conj(Y)) = X' * Y via BLAS GEMM, then
+                        # conjugate D once at the end (avoids temporary conj.(Y) allocations).
+                        kr = (2N + 1 - J):(2N + 1 + J)
+                        len_k = 2J + 1
+                        weight = ComplexF64(2J + 1)
+                        for m in (-N):N
+                            abs(m - 1) > J && continue
+                            nr = max(1, abs(m), J - N):N
+                            isempty(nr) && continue
+                            mi = m + N + 1
+                            for (dest, ch) in ((1, 3), (2, 2), (3, 1))
+                                X = @view B[kr, nr, mi, ch]
+                                mul!(view(D_w, nr, nr, mi, dest), adjoint(X), X, weight,
+                                    one(ComplexF64))
                             end
-                            mul!(view(D, nr, npr, mi, dest), adjoint(X), Yv, weight,
-                                one(ComplexF64))
+                            mp = 2 - m
+                            abs(mp) > N && continue
+                            npr = max(1, abs(mp), J - N):N
+                            isempty(npr) && continue
+                            mpi = mp + N + 1
+                            len_np = length(npr)
+                            Yv = @view Ybuf[1:len_k, 1:len_np]
+                            for (dest, left, right) in ((4, 1, 3), (5, 4, 2), (6, 3, 1),
+                                                        (7, 2, 3), (8, 1, 4))
+                                X = @view B[kr, nr, mi, left]
+                                @inbounds for (jj, n′) in enumerate(npr)
+                                    for kk in 1:len_k
+                                        Yv[kk, jj] = B[2N + 2 + J - kk, n′, mpi, right]
+                                    end
+                                end
+                                mul!(view(D_w, nr, npr, mi, dest), adjoint(X), Yv, weight,
+                                    one(ComplexF64))
+                            end
                         end
                     end
                 end
