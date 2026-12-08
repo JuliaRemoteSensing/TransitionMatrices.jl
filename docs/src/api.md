@@ -19,7 +19,8 @@ Modules = [TransitionMatrices]
 Pages = ["shapes/index.jl", "shapes/spheroid.jl", "shapes/cylinder.jl",
     "shapes/chebyshev.jl", "shapes/prism.jl", "shapes/bullet.jl",
     "shapes/superspheroid.jl", "shapes/superellipsoid.jl",
-    "shapes/superspheroidrevolved.jl"]
+    "shapes/superspheroidrevolved.jl", "shapes/gaussian_sphere.jl",
+    "shapes/coreshell.jl"]
 Filter = t -> !startswith(string(Base.nameof(t)), "_")
 ```
 
