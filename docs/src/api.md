@@ -32,7 +32,7 @@ Sh-matrix variants, IITM).
 
 ```@autodocs
 Modules = [TransitionMatrices]
-Pages = ["solvers.jl",
+Pages = ["solvers.jl", "backend.jl",
     "EBCM/index.jl", "EBCM/axisymmetric.jl", "EBCM/routines.jl",
     "EBCM/shmatrix.jl", "EBCM/stabilization.jl",
     "IITM/index.jl", "IITM/axisymmetric.jl", "IITM/arbitrary.jl",

@@ -116,9 +116,12 @@ singular quadrature, solves the second-kind normalized Müller system, and
 projects surface traces onto Mishchenko VSWFs to return a `TransitionMatrix`.
 
 `linear_solver` selects the backend:
-- `:lu` (default): dense `O(N²)` assembly + direct LU factorization;
+- `:lu` (default): dense `O(N²)` assembly + direct `ComplexF64` LU factorization;
+- `:mixed_lu`: dense assembly + `ComplexF32` LU factorization with `ComplexF64`
+  iterative refinement (half the factorization memory, full `Float64` accuracy);
 - `:gmres`: matrix-free direct far-field action + Patch-Jacobi right
-  preconditioner + rank-deflated Block-GMRES;
+  preconditioner + rank-deflated Block-GMRES (supports `backend = gpu_backend(...)`
+  via `KernelAbstractions.jl` on CUDA, AMDGPU, Metal, and CPU);
 - `:mlfma`: octree Multilevel Fast Multipole Algorithm (`O(N log N)` far-field
   action) + Patch-Jacobi + Block-GMRES. Requires a single-interface scatterer
   with strictly positive real refractive index (`real(m) > 0, imag(m) == 0`),
@@ -271,8 +274,43 @@ function ShMatrix(nₘₐₓ::Integer, Ng::Integer; B = nothing, momtype = nothi
     ShMatrix(Int(nₘₐₓ), Int(Ng), B, momtype, store)
 end
 
+# ── Reusable SIE operator preparation ────────────────────────────────────────
+"""
+    prepare_sie(s::AbstractShape, λ, slv::Union{SurfaceIntegral, AdaptiveSurfaceIntegral};
+                backend = CPUBackend()) -> SIEPreparation
+
+Assemble and factorize/upload the normalized Müller SIE operator for shape `s`
+at wavelength `λ` once, returning a reusable [`SIEPreparation`](@ref) handle.
+Call `transition_matrix(prep, nₘₐₓ)` to compute T-matrices for one or more
+modal orders without rebuilding the mesh or re-uploading GPU buffers.
+"""
+function prepare_sie(s::AbstractShape, λ,
+        slv::Union{SurfaceIntegral, AdaptiveSurfaceIntegral};
+        backend::AbstractComputeBackend = CPUBackend())
+    _sie_validate_gmres_opts(slv.linear_solver, slv.gmres_tol, slv.gmres_restart,
+        slv.gmres_maxiter, slv.block_size, slv.mlfma_depth, slv.mlfma_digits)
+    outer_mesh, m_shell, solver_op, d_out, d_tot, k = _sie_build_and_factor(s, λ;
+        subdivisions = slv.subdivisions,
+        inner_subdivisions = slv.inner_subdivisions,
+        node_order = slv.node_order,
+        public_order = slv.public_order,
+        near_order = slv.near_order,
+        cross_order = slv.cross_order,
+        near_factor = slv.near_factor,
+        linear_solver = slv.linear_solver,
+        mlfma_depth = slv.mlfma_depth,
+        mlfma_digits = slv.mlfma_digits,
+        backend = backend)
+    return SIEPreparation(s, Float64(λ), k, outer_mesh, m_shell, solver_op, d_out, d_tot,
+        slv.radiation_order, slv.linear_solver, slv.gmres_tol, slv.gmres_restart,
+        slv.gmres_maxiter, slv.block_size, backend)
+end
+
+transition_matrix(prep::SIEPreparation, nₘₐₓ::Integer) = _sie_solve_from_prep(prep, Int(nₘₐₓ))
+
 # ── Fixed dispatch (thin shims over the existing implementations) ─────────────
-function transition_matrix(s::AbstractShape, λ, slv::SurfaceIntegral)
+function transition_matrix(s::AbstractShape, λ, slv::SurfaceIntegral;
+        backend::AbstractComputeBackend = CPUBackend())
     return transition_matrix_sie(s, λ, slv.nₘₐₓ;
         subdivisions = slv.subdivisions,
         inner_subdivisions = slv.inner_subdivisions,
@@ -288,10 +326,12 @@ function transition_matrix(s::AbstractShape, λ, slv::SurfaceIntegral)
         gmres_maxiter = slv.gmres_maxiter,
         block_size = slv.block_size,
         mlfma_depth = slv.mlfma_depth,
-        mlfma_digits = slv.mlfma_digits)
+        mlfma_digits = slv.mlfma_digits,
+        backend = backend)
 end
 
-function transition_matrix(s::AbstractShape, λ, slv::AdaptiveSurfaceIntegral)
+function transition_matrix(s::AbstractShape, λ, slv::AdaptiveSurfaceIntegral;
+        backend::AbstractComputeBackend = CPUBackend())
     return transition_matrix_sie_adaptive(s, λ;
         nₛₜₐᵣₜ = slv.nₛₜₐᵣₜ,
         nₘₐₓ = slv.nₘₐₓ,
@@ -314,7 +354,8 @@ function transition_matrix(s::AbstractShape, λ, slv::AdaptiveSurfaceIntegral)
         gmres_maxiter = slv.gmres_maxiter,
         block_size = slv.block_size,
         mlfma_depth = slv.mlfma_depth,
-        mlfma_digits = slv.mlfma_digits)
+        mlfma_digits = slv.mlfma_digits,
+        backend = backend)
 end
 
 function transition_matrix(s::AbstractAxisymmetricShape, λ, slv::EBCM)

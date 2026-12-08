@@ -337,3 +337,94 @@ end
         @test meta2.computation["method_parameters"]["mlfma_digits"] == 6
     end
 end
+
+@testitem "SIE mixed_lu, prepare_sie, and KernelAbstractions backend (Float64 & Float32)" begin
+    using KernelAbstractions
+    using TransitionMatrices: Spheroid, GaussianRandomSphere, CoreShellShape,
+                              SurfaceIntegral, AdaptiveSurfaceIntegral,
+                              CPUBackend, KABackend, gpu_backend, prepare_sie,
+                              backend_precision, transition_matrix, order
+
+    λ = 2π
+    sph = Spheroid(1.0, 1.0, 1.5 + 0.02im)
+    cs = CoreShellShape(Spheroid(1.0, 1.0, 1.311 + 0.0im), 0.4, 1.6 + 0.02im)
+
+    # 1. Mixed-precision LU (:mixed_lu) matches full Float64 :lu to ~1e-13
+    T_lu = transition_matrix(sph, λ, SurfaceIntegral(4; subdivisions = 1, node_order = 3,
+        public_order = 4, near_order = 6, radiation_order = 6, linear_solver = :lu))
+    T_mlu = transition_matrix(sph, λ, SurfaceIntegral(4; subdivisions = 1, node_order = 3,
+        public_order = 4, near_order = 6, radiation_order = 6, linear_solver = :mixed_lu))
+    @test maximum(abs, T_mlu.container .- T_lu.container) / maximum(abs, T_lu.container) < 1e-11
+
+    T_cs_lu = transition_matrix(cs, λ, SurfaceIntegral(4; subdivisions = 1,
+        inner_subdivisions = 1, node_order = 3, public_order = 4, near_order = 6,
+        cross_order = 6, radiation_order = 6, linear_solver = :lu))
+    T_cs_mlu = transition_matrix(cs, λ, SurfaceIntegral(4; subdivisions = 1,
+        inner_subdivisions = 1, node_order = 3, public_order = 4, near_order = 6,
+        cross_order = 6, radiation_order = 6, linear_solver = :mixed_lu))
+    @test maximum(abs, T_cs_mlu.container .- T_cs_lu.container) /
+          maximum(abs, T_cs_lu.container) < 1e-11
+
+    # 2. prepare_sie reuses prepared operator across modal orders
+    prep_lu = prepare_sie(sph, λ, SurfaceIntegral(4; subdivisions = 1, node_order = 3,
+        public_order = 4, near_order = 6, radiation_order = 6, linear_solver = :mixed_lu))
+    @test order(transition_matrix(prep_lu, 3)) == 3
+    T_p4 = transition_matrix(prep_lu, 4)
+    @test maximum(abs, T_p4.container .- T_lu.container) / maximum(abs, T_lu.container) < 1e-11
+
+    # 3. KernelAbstractions backend (Float64): single-interface, two-interface & adaptive
+    @test backend_precision(CPUBackend()) === Float64
+    bk64 = gpu_backend(KernelAbstractions.CPU())
+    @test bk64 isa KABackend && backend_precision(bk64) === Float64
+    @test_throws ArgumentError gpu_backend(KernelAbstractions.CPU(); precision = Int)
+
+    prep_ka64 = prepare_sie(sph, λ, SurfaceIntegral(4; subdivisions = 1, node_order = 3,
+        public_order = 4, near_order = 6, radiation_order = 6, linear_solver = :gmres,
+        gmres_tol = 1e-9); backend = bk64)
+    T_ka64 = transition_matrix(prep_ka64, 4)
+    @test maximum(abs, T_ka64.container .- T_lu.container) / maximum(abs, T_lu.container) < 1e-7
+
+    T_cs_ka64 = transition_matrix(cs, λ, SurfaceIntegral(4; subdivisions = 1,
+        inner_subdivisions = 1, node_order = 3, public_order = 4, near_order = 6,
+        cross_order = 6, radiation_order = 6, linear_solver = :gmres, gmres_tol = 1e-9);
+        backend = bk64)
+    @test maximum(abs, T_cs_ka64.container .- T_cs_lu.container) /
+          maximum(abs, T_cs_lu.container) < 1e-7
+
+    triplets = [(2, -2, 0.7835), (2, 0, 0.4050), (2, 1, -1.0760), (3, -1, 0.2500)]
+    grs = GaussianRandomSphere(1.0, 0.06, triplets, 1.311 + 0.01im)
+    T_grs_lu = transition_matrix(grs, λ, AdaptiveSurfaceIntegral(; nₛₜₐᵣₜ = 3, nₘₐₓ = 5,
+        step = 2, subdivisions = 1, node_order = 3, public_order = 4, near_order = 6,
+        radiation_order = 6, rtol_Csca = 1e-2, rtol_Cext = 1e-2, atol_g = 1e-2,
+        linear_solver = :lu))
+    T_grs_ka64 = transition_matrix(grs, λ, AdaptiveSurfaceIntegral(; nₛₜₐᵣₜ = 3, nₘₐₓ = 5,
+        step = 2, subdivisions = 1, node_order = 3, public_order = 4, near_order = 6,
+        radiation_order = 6, rtol_Csca = 1e-2, rtol_Cext = 1e-2, atol_g = 1e-2,
+        linear_solver = :gmres, gmres_tol = 1e-9); backend = bk64)
+    @test order(T_grs_ka64) == order(T_grs_lu)
+    @test maximum(abs, T_grs_ka64.container .- T_grs_lu.container) /
+          maximum(abs, T_grs_lu.container) < 1e-7
+
+    # 4. KernelAbstractions Float32 path (exercises Metal-compatible pure-Float32 kernels)
+    bk32 = gpu_backend(KernelAbstractions.CPU(); precision = Float32)
+    @test backend_precision(bk32) === Float32
+    T_ka32 = transition_matrix(sph, λ, SurfaceIntegral(4; subdivisions = 1, node_order = 3,
+        public_order = 4, near_order = 6, radiation_order = 6, linear_solver = :gmres);
+        backend = bk32)
+    @test maximum(abs, T_ka32.container .- T_lu.container) / maximum(abs, T_lu.container) < 2e-4
+
+    T_cs_ka32 = transition_matrix(cs, λ, SurfaceIntegral(4; subdivisions = 1,
+        inner_subdivisions = 1, node_order = 3, public_order = 4, near_order = 6,
+        cross_order = 6, radiation_order = 6, linear_solver = :gmres); backend = bk32)
+    @test maximum(abs, T_cs_ka32.container .- T_cs_lu.container) /
+          maximum(abs, T_cs_lu.container) < 2e-4
+
+    # 5. Matched-index identity fast path on KA backend matches CPU :lu to machine precision
+    sph_id = Spheroid(1.0, 1.0, 1.0 + 0.0im)
+    T_id_lu = transition_matrix(sph_id, λ, SurfaceIntegral(2; subdivisions = 1, node_order = 3,
+        public_order = 4, near_order = 4, radiation_order = 4, linear_solver = :lu))
+    T_id = transition_matrix(sph_id, λ, SurfaceIntegral(2; subdivisions = 1, node_order = 3,
+        public_order = 4, near_order = 4, radiation_order = 4, linear_solver = :gmres);
+        backend = bk64)
+    @test maximum(abs, T_id.container .- T_id_lu.container) < 1e-13
+end

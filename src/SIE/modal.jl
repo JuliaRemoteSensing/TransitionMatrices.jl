@@ -232,13 +232,42 @@ function _sie_check_strict_nesting(outer::AbstractShape, inner_mesh::_SIEMesh,
     end
 end
 
+# Reusable prepared SIE operator handle (analogous to `ShPreparation`).
+"""
+    SIEPreparation
+
+Precomputed surface mesh and prepared normalized Müller operator/factorization
+returned by [`prepare_sie`](@ref). Pass `prep` to `transition_matrix(prep, nₘₐₓ)`
+to evaluate multiple modal truncation orders without reassembling geometry or
+re-uploading buffers to a GPU backend.
+"""
+struct SIEPreparation{S, M <: _SIEMesh, Op, B <: AbstractComputeBackend}
+    shape::S
+    λ::Float64
+    k::Float64
+    outer_mesh::M
+    m_shell::ComplexF64
+    solver_op::Op
+    d_out::Int
+    d_tot::Int
+    radiation_order::Int
+    linear_solver::Symbol
+    gmres_tol::Float64
+    gmres_restart::Int
+    gmres_maxiter::Int
+    block_size::Int
+    backend::B
+end
+
 # Assemble and prepare the normalized Müller linear system once — dense LU
-# (`:lu`), matrix-free direct (`:gmres`), or octree MLFMA (`:mlfma`).
+# (`:lu`), mixed-precision LU (`:mixed_lu`), matrix-free direct (`:gmres`), or
+# octree MLFMA (`:mlfma`) on either `CPUBackend()` or a `KABackend`.
 function _sie_build_and_factor(s::AbstractShape, λ::Real;
         subdivisions::Int = 2, inner_subdivisions::Int = subdivisions,
         node_order::Int = 5, public_order::Int = 8, near_order::Int = 10,
         cross_order::Int = 10, near_factor::Float64 = 1.6,
-        linear_solver::Symbol = :lu, mlfma_depth::Int = 3, mlfma_digits::Int = 6)
+        linear_solver::Symbol = :lu, mlfma_depth::Int = 3, mlfma_digits::Int = 6,
+        backend::AbstractComputeBackend = CPUBackend())
     k = 2π / Float64(λ)
     if s isa CoreShellShape
         outer_mesh = _sie_build_mesh(s.outer, subdivisions, node_order)
@@ -251,7 +280,7 @@ function _sie_build_and_factor(s::AbstractShape, λ::Real;
         m_core = ComplexF64(s.inner.m)
         d0 = 4 * length(outer_mesh.positions)
         d1 = 4 * length(inner_mesh.positions)
-        if linear_solver === :lu
+        if linear_solver === :lu || linear_solver === :mixed_lu
             A_out = _sie_assemble_self_block(outer_mesh, k, one(ComplexF64), m_shell;
                 public_order, near_order, near_factor)
             A_in = _sie_assemble_self_block(inner_mesh, k, m_shell, m_core;
@@ -265,7 +294,8 @@ function _sie_build_and_factor(s::AbstractShape, λ::Real;
             A[1:d0, (d0 + 1):(d0 + d1)] .= C_oi
             A[(d0 + 1):(d0 + d1), 1:d0] .= C_io
             A[(d0 + 1):(d0 + d1), (d0 + 1):(d0 + d1)] .= A_in
-            return outer_mesh, m_shell, lu(A), d0, d0 + d1, k
+            fac = linear_solver === :mixed_lu ? _sie_build_mixed_lu(A) : lu(A)
+            return outer_mesh, m_shell, fac, d0, d0 + d1, k
         elseif linear_solver === :gmres
             out_op = _sie_build_matrix_free(outer_mesh, k, one(ComplexF64), m_shell;
                 public_order, near_order, near_factor)
@@ -273,26 +303,38 @@ function _sie_build_and_factor(s::AbstractShape, λ::Real;
                 public_order, near_order, near_factor)
             out_cross = _sie_public_rule(outer_mesh, cross_order)
             in_cross = _sie_public_rule(inner_mesh, cross_order)
-            precond = _SIETwoInterfacePrecond(out_op.precond, in_op.precond, d0)
-            op = _SIETwoInterfaceAction(out_op, in_op, out_cross, in_cross, k, m_shell,
-                m_core, d0, precond)
-            return outer_mesh, m_shell, op, d0, d0 + d1, k
+            if backend isa KABackend
+                op = _ka_build_sie_two_interface_action(backend, out_op, in_op,
+                    out_cross, in_cross, k, m_shell, m_core, d0)
+                return outer_mesh, m_shell, op, d0, d0 + d1, k
+            else
+                precond = _SIETwoInterfacePrecond(out_op.precond, in_op.precond, d0)
+                op = _SIETwoInterfaceAction(out_op, in_op, out_cross, in_cross, k, m_shell,
+                    m_core, d0, precond)
+                return outer_mesh, m_shell, op, d0, d0 + d1, k
+            end
         else
             throw(ArgumentError(
-                "linear_solver = :mlfma currently supports single-interface shapes; use :gmres or :lu for CoreShellShape"))
+                "linear_solver = :mlfma currently supports single-interface shapes; use :gmres, :mixed_lu, or :lu for CoreShellShape"))
         end
     else
         mesh = _sie_build_mesh(s, subdivisions, node_order)
         m_in = ComplexF64(s.m)
         d0 = 4 * length(mesh.positions)
-        if linear_solver === :lu
+        if linear_solver === :lu || linear_solver === :mixed_lu
             A = _sie_assemble_self_block(mesh, k, one(ComplexF64), m_in;
                 public_order, near_order, near_factor)
-            return mesh, m_in, lu(A), d0, d0, k
+            fac = linear_solver === :mixed_lu ? _sie_build_mixed_lu(A) : lu(A)
+            return mesh, m_in, fac, d0, d0, k
         elseif linear_solver === :gmres
-            op = _sie_build_matrix_free(mesh, k, one(ComplexF64), m_in;
+            cpu_op = _sie_build_matrix_free(mesh, k, one(ComplexF64), m_in;
                 public_order, near_order, near_factor)
-            return mesh, m_in, op, d0, d0, k
+            if backend isa KABackend
+                op = _ka_build_sie_action(backend, cpu_op)
+                return mesh, m_in, op, d0, d0, k
+            else
+                return mesh, m_in, cpu_op, d0, d0, k
+            end
         else
             op = _sie_build_mlfma(mesh, k, one(ComplexF64), m_in;
                 public_order, near_order, near_factor, mlfma_depth, mlfma_digits)
@@ -304,9 +346,10 @@ end
 function _sie_validate_gmres_opts(linear_solver::Symbol, gmres_tol::Float64,
         gmres_restart::Int, gmres_maxiter::Int, block_size::Int,
         mlfma_depth::Int, mlfma_digits::Int)
-    (linear_solver === :lu || linear_solver === :gmres || linear_solver === :mlfma) ||
+    (linear_solver === :lu || linear_solver === :mixed_lu ||
+     linear_solver === :gmres || linear_solver === :mlfma) ||
         throw(ArgumentError(
-            "linear_solver must be :lu, :gmres, or :mlfma, got :$linear_solver"))
+            "linear_solver must be :lu, :mixed_lu, :gmres, or :mlfma, got :$linear_solver"))
     if linear_solver === :gmres || linear_solver === :mlfma
         (isfinite(gmres_tol) && 0.0 < gmres_tol < 1.0) ||
             throw(ArgumentError("gmres_tol must satisfy 0 < gmres_tol < 1"))
@@ -320,6 +363,21 @@ function _sie_validate_gmres_opts(linear_solver::Symbol, gmres_tol::Float64,
     end
 end
 
+function _sie_solve_from_prep(prep::SIEPreparation, nₘₐₓ::Int)
+    nₘₐₓ ≥ 1 || throw(ArgumentError("nₘₐₓ must be ≥ 1"))
+    modes = collect(OrderDegreeIterator(nₘₐₓ))
+    rhs = _sie_incident_rhs(prep.outer_mesh, nₘₐₓ, prep.k, prep.m_shell, modes, prep.d_tot)
+    sol = _sie_solve_rhs(prep.solver_op, rhs;
+        gmres_tol = prep.gmres_tol,
+        gmres_restart = prep.gmres_restart,
+        gmres_maxiter = prep.gmres_maxiter,
+        block_size = prep.block_size)
+    P = _sie_projection_matrix(prep.outer_mesh, nₘₐₓ, prep.k, modes;
+        radiation_order = prep.radiation_order)
+    T_dense = P * view(sol, 1:prep.d_out, :)
+    return _sie_pack_tmatrix(T_dense, modes, nₘₐₓ)
+end
+
 function transition_matrix_sie(s::AbstractShape, λ::Real, nₘₐₓ::Int;
         subdivisions::Int = 2, inner_subdivisions::Int = subdivisions,
         node_order::Int = 5, public_order::Int = 8, near_order::Int = 10,
@@ -327,20 +385,18 @@ function transition_matrix_sie(s::AbstractShape, λ::Real, nₘₐₓ::Int;
         near_factor::Float64 = 1.6, linear_solver::Symbol = :lu,
         gmres_tol::Float64 = 1e-8, gmres_restart::Int = 40,
         gmres_maxiter::Int = 200, block_size::Int = 16,
-        mlfma_depth::Int = 3, mlfma_digits::Int = 6)
+        mlfma_depth::Int = 3, mlfma_digits::Int = 6,
+        backend::AbstractComputeBackend = CPUBackend())
     nₘₐₓ ≥ 1 || throw(ArgumentError("nₘₐₓ must be ≥ 1"))
     _sie_validate_gmres_opts(linear_solver, gmres_tol, gmres_restart, gmres_maxiter,
         block_size, mlfma_depth, mlfma_digits)
     outer_mesh, m_shell, solver_op, d_out, d_tot, k = _sie_build_and_factor(s, λ;
         subdivisions, inner_subdivisions, node_order, public_order, near_order,
-        cross_order, near_factor, linear_solver, mlfma_depth, mlfma_digits)
-    modes = collect(OrderDegreeIterator(nₘₐₓ))
-    rhs = _sie_incident_rhs(outer_mesh, nₘₐₓ, k, m_shell, modes, d_tot)
-    sol = _sie_solve_rhs(solver_op, rhs; gmres_tol, gmres_restart, gmres_maxiter,
-        block_size)
-    P = _sie_projection_matrix(outer_mesh, nₘₐₓ, k, modes; radiation_order)
-    T_dense = P * view(sol, 1:d_out, :)
-    return _sie_pack_tmatrix(T_dense, modes, nₘₐₓ)
+        cross_order, near_factor, linear_solver, mlfma_depth, mlfma_digits, backend)
+    prep = SIEPreparation(s, Float64(λ), k, outer_mesh, m_shell, solver_op, d_out, d_tot,
+        radiation_order, linear_solver, gmres_tol, gmres_restart, gmres_maxiter,
+        block_size, backend)
+    return _sie_solve_from_prep(prep, nₘₐₓ)
 end
 
 # Incremental adaptive T-matrix construction (Xu 2026, AdaptiveResponse):
@@ -357,7 +413,8 @@ function transition_matrix_sie_adaptive(s::AbstractShape, λ::Real;
         atol_g::Float64 = 1e-4, strict::Bool = false,
         linear_solver::Symbol = :lu, gmres_tol::Float64 = 1e-8,
         gmres_restart::Int = 40, gmres_maxiter::Int = 200, block_size::Int = 16,
-        mlfma_depth::Int = 3, mlfma_digits::Int = 6)
+        mlfma_depth::Int = 3, mlfma_digits::Int = 6,
+        backend::AbstractComputeBackend = CPUBackend())
     step ≥ 1 || throw(ArgumentError("Adaptive modal step must be ≥ 1"))
     nₛₜₐᵣₜ ≥ 0 || throw(ArgumentError("nₛₜₐᵣₜ must be ≥ 0 (0 = auto)"))
     nₘₐₓ ≥ 0 || throw(ArgumentError("nₘₐₓ must be ≥ 0 (0 = auto)"))
@@ -381,7 +438,7 @@ function transition_matrix_sie_adaptive(s::AbstractShape, λ::Real;
 
     outer_mesh, m_shell, solver_op, d_out, d_tot, k = _sie_build_and_factor(s, λ;
         subdivisions, inner_subdivisions, node_order, public_order, near_order,
-        cross_order, near_factor, linear_solver, mlfma_depth, mlfma_digits)
+        cross_order, near_factor, linear_solver, mlfma_depth, mlfma_digits, backend)
 
     modes_all = Tuple{Int, Int}[]
     sol_chunks = Matrix{ComplexF64}[]
