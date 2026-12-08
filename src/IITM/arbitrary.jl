@@ -39,15 +39,17 @@ function transition_matrix_iitm(s::AbstractShape{T, CT}, λ, nₘₐₓ, Nr, Nϑ
 
     xφ = range(0, 2 * T(π), length = Nφ + 1)[1:(end - 1)]
     wφ = 2 * T(π) / Nφ
-    fourier_workspace = CT <: ComplexF64 ? _azimuthal_fourier_workspace(Nφ, Nϑ, nₘₐₓ) : nothing
-    fourier_modes = CT <: ComplexF64 ? _azimuthal_fourier_mode_bins(nₘₐₓ) : nothing
+    fourier_workspace = _iitm_fft_capable(CT) ?
+                        _azimuthal_fourier_workspace(CT, Nφ, Nϑ, nₘₐₓ;
+                            prec = CT === Acb ? Arblib.precision(s.m) : 0) : nothing
+    fourier_modes = _iitm_fft_capable(CT) ? _azimuthal_fourier_mode_bins(nₘₐₓ) : nothing
 
     it = OrderDegreeIterator(nₘₐₓ)
     L = length(it)
     𝐓 = zeros(CT, 2L, 2L)
 
-    # Initialize T-Matrix with Mie coefficients
-    a, b = bhmie(T, k * rₘᵢₙ, s.m; nₘₐₓ = nₘₐₓ)
+    # Initialize T-Matrix with Mie / coated-sphere seed coefficients
+    a, b = _iitm_seed_coeffs(s, k, rₘᵢₙ, nₘₐₓ)
     for (i, (n, m)) in enumerate(it)
         𝐓[2i - 1, 2i - 1] = -b[n]
         𝐓[2i, 2i] = -a[n]
@@ -118,7 +120,7 @@ function transition_matrix_iitm(s::AbstractShape{T, CT}, λ, nₘₐₓ, Nr, Nϑ
         ε = [refractive_index(s,
                  (r * sin(ϑ[i]) * cos(φ), r * sin(ϑ[i]) * sin(φ),
                      r * x[i]))^2 for φ in xφ, i in 1:Nϑ]
-        fourier_coeffs = CT <: ComplexF64 ?
+        fourier_coeffs = _iitm_fft_capable(CT) ?
                          _azimuthal_fourier_coefficients(ε, nₘₐₓ, wφ,
             fourier_workspace,
             fourier_modes) : nothing
@@ -233,4 +235,43 @@ end
 
     @test abs(Cˢᶜᵃₐ - Cˢᶜᵃₙ) < 1e-2
     @test abs(Cᵉˣᵗₐ - Cᵉˣᵗₙ) < 1e-2
+end
+
+@testitem "IITM coated-sphere seed matches bhcoat and solves CoreShellShape + GaussianRandomSphere" begin
+    using TransitionMatrices: Spheroid, GaussianRandomSphere, CoreShellShape,
+                              IITM, MieTransitionMatrix, bhcoat, transition_matrix,
+                              transition_matrix_iitm, scattering_cross_section,
+                              extinction_cross_section, _is_reciprocal
+
+    λ = 2π
+    # 1. Concentric coated sphere: CoreShellShape + IITM must match exact bhcoat to machine precision
+    m_core = 1.6 + 0.02im
+    m_shell = 1.311 + 0.0im
+    cs_sph = CoreShellShape(Spheroid(1.0, 1.0, m_shell), 0.4, m_core)
+    𝐓_iitm = transition_matrix(cs_sph, λ, IITM(6, 4, 16, 16))
+    𝐓_mie = MieTransitionMatrix{ComplexF64, 6}(0.4, 1.0, m_core, m_shell)
+    @test isapprox(scattering_cross_section(𝐓_iitm, λ), scattering_cross_section(𝐓_mie, λ);
+        rtol = 1e-13)
+    @test isapprox(extinction_cross_section(𝐓_iitm, λ), extinction_cross_section(𝐓_mie, λ);
+        rtol = 1e-13)
+
+    # 2. Coated sphere marched from core (rₘᵢₙ = 0.4, bhmie seed) through shell matches exact bhcoat
+    𝐓_marched = transition_matrix_iitm(cs_sph, λ, 6, 32, 16, 16; rₘᵢₙ = 0.4)
+    @test isapprox(scattering_cross_section(𝐓_marched, λ), scattering_cross_section(𝐓_mie, λ);
+        rtol = 2e-4)
+    @test isapprox(extinction_cross_section(𝐓_marched, λ), extinction_cross_section(𝐓_mie, λ);
+        rtol = 2e-4)
+
+    # 3. GaussianRandomSphere with absorbing spherical core
+    triplets = [
+        (2, -2, 0.7835), (2, -1, -0.1205), (2, 0, 0.4050),
+        (2, 1, -1.0760), (2, 2, 0.2311), (3, -1, 0.2500), (3, 2, -0.1800),
+    ]
+    grs = GaussianRandomSphere(1.0, 0.06, triplets, m_shell)
+    cs_grs = CoreShellShape(grs, 0.35, m_core)
+    𝐓_grs = transition_matrix(cs_grs, λ, IITM(4, 10, 20, 24))
+    Csca = scattering_cross_section(𝐓_grs, λ)
+    Cext = extinction_cross_section(𝐓_grs, λ)
+    @test isfinite(Csca) && isfinite(Cext) && Cext > Csca > 0
+    @test _is_reciprocal(𝐓_grs; tol = 5e-2)
 end

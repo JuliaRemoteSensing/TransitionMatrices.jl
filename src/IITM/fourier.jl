@@ -210,16 +210,100 @@ function _iitm_mobius_Mblock(::Type{CT}, k, 𝐔, 𝐉ᵈ, 𝐇ᵈ, s_vec, degs,
     return M
 end
 
-# Invariant-imbedding Riccati update for one shell layer:
-#   Johnson (1988), Eq. (97); Bi et al. (2013), Eq. (38);
-#   Doicu & Wriedt (2018), Eq. (2.40); Hu (2018), Eq. (5.71).
+# Invariant-imbedding Riccati update via single-LU algebraic feedback elimination:
+#   For α = i k, solves
+#     (𝐈 - w·𝐔·𝐆 - α·w·𝐔·𝐇·𝐓·𝐇ᵀ) 𝐘 = w·𝐔·(𝐉 + 𝐇·𝐓)
+#   and returns
+#     𝐓_next = 𝐓 + α·(𝐉ᵀ + 𝐓·𝐇ᵀ) 𝐘,
+#   which is algebraically identical to Johnson (1988) Eq. (97) / Bi et al. (2013)
+#   Eq. (38) while needing only ONE 3L×3L factorization with 2L RHS columns
+#   instead of two separate LU solves (adapted from Guanglang Xu (2026), MIT).
+function _iitm_seed_coeffs(s::AbstractShape{T, CT}, k, rₘᵢₙ, nₘₐₓ) where {T, CT}
+    if rₘᵢₙ ≤ zero(T)
+        return zeros(CT, nₘₐₓ), zeros(CT, nₘₐₓ)
+    end
+    if s isa CoreShellShape
+        if _is_concentric_spherical_core(s)
+            r_in = s.inner.a
+            if rₘᵢₙ > r_in
+                return bhcoat(T, k * r_in, k * rₘᵢₙ, s.inner.m, s.outer.m; nₘₐₓ = nₘₐₓ)
+            else
+                return bhmie(T, k * rₘᵢₙ, s.inner.m; nₘₐₓ = nₘₐₓ)
+            end
+        elseif hypot(s.center[1], s.center[2], s.center[3]) + rₘᵢₙ ≤ rmin(s.inner)
+            return bhmie(T, k * rₘᵢₙ, s.inner.m; nₘₐₓ = nₘₐₓ)
+        end
+    end
+    return bhmie(T, k * rₘᵢₙ, s.m; nₘₐₓ = nₘₐₓ)
+end
+
 function _iitm_riccati_step(::Type{CT}, 𝐓, 𝐔, 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ, s_curr, s_ratio, degs, wri,
         k) where {CT}
-    𝐑 = _iitm_build_R(CT, 𝐔, 𝐆ᵈ, degs, wri)
-    𝐐 = wri * _iitm_ldiv(𝐑, 𝐔)
-    𝐐ⱼⱼ, 𝐐ⱼₕ, 𝐐ₕⱼ, 𝐐ₕₕ = _iitm_project_Q(CT, 𝐐, 𝐉ᵈ, 𝐇ᵈ, s_curr, degs, k)
     _iitm_rescale_block!(𝐓, s_ratio, degs)
-    return 𝐐ⱼⱼ + (𝐈 + 𝐐ⱼₕ) * _iitm_ldiv(𝐈 - 𝐓 * 𝐐ₕₕ, 𝐓) * (𝐈 + 𝐐ₕⱼ)
+    L = length(degs)
+    m = 3L
+    n2 = 2L
+    α = im * k
+
+    𝐑 = _iitm_build_R(CT, 𝐔, 𝐆ᵈ, degs, wri)
+    wUJ = Matrix{CT}(undef, m, n2)
+    wUH = Matrix{CT}(undef, m, n2)
+    @inbounds for j in 1:L
+        nj = degs[j]
+        sj = s_curr[nj]
+        Jj, Hj = 𝐉ᵈ[nj], 𝐇ᵈ[nj]
+        j1, j2, j3 = Jj[1, 1] / sj, Jj[2, 2] / sj, Jj[3, 2] / sj
+        h1, h2, h3 = Hj[1, 1] * sj, Hj[2, 2] * sj, Hj[3, 2] * sj
+        c1, c2, c3 = 3j - 2, 3j - 1, 3j
+        k1, k2 = 2j - 1, 2j
+        for r in 1:m
+            u1, u2, u3 = 𝐔[r, c1], 𝐔[r, c2], 𝐔[r, c3]
+            wUJ[r, k1] = wri * (u1 * j1)
+            wUJ[r, k2] = wri * (u2 * j2 + u3 * j3)
+            wUH[r, k1] = wri * (u1 * h1)
+            wUH[r, k2] = wri * (u2 * h2 + u3 * h3)
+        end
+    end
+
+    feedback = wUH * 𝐓
+    @inbounds for j in 1:L
+        nj = degs[j]
+        sj = s_curr[nj]
+        Hj = 𝐇ᵈ[nj]
+        h1, h2, h3 = Hj[1, 1] * sj, Hj[2, 2] * sj, Hj[3, 2] * sj
+        c1, c2, c3 = 3j - 2, 3j - 1, 3j
+        k1, k2 = 2j - 1, 2j
+        for r in 1:m
+            f1, f2 = feedback[r, k1], feedback[r, k2]
+            𝐑[r, c1] -= α * (f1 * h1)
+            𝐑[r, c2] -= α * (f2 * h2)
+            𝐑[r, c3] -= α * (f2 * h3)
+        end
+    end
+
+    wUJ .+= feedback
+    𝐘 = _iitm_ldiv(𝐑, wUJ)
+
+    𝐉ᵀ𝐘 = Matrix{CT}(undef, n2, n2)
+    𝐇ᵀ𝐘 = Matrix{CT}(undef, n2, n2)
+    @inbounds for col in 1:n2
+        for i in 1:L
+            ni = degs[i]
+            si = s_curr[ni]
+            Ji, Hi = 𝐉ᵈ[ni], 𝐇ᵈ[ni]
+            j1, j2, j3 = Ji[1, 1] / si, Ji[2, 2] / si, Ji[3, 2] / si
+            h1, h2, h3 = Hi[1, 1] * si, Hi[2, 2] * si, Hi[3, 2] * si
+            r1, r2, r3 = 3i - 2, 3i - 1, 3i
+            k1, k2 = 2i - 1, 2i
+            y1, y2, y3 = 𝐘[r1, col], 𝐘[r2, col], 𝐘[r3, col]
+            𝐉ᵀ𝐘[k1, col] = j1 * y1
+            𝐉ᵀ𝐘[k2, col] = j2 * y2 + j3 * y3
+            𝐇ᵀ𝐘[k1, col] = h1 * y1
+            𝐇ᵀ𝐘[k2, col] = h2 * y2 + h3 * y3
+        end
+    end
+
+    return 𝐓 .+ α .* (𝐉ᵀ𝐘 .+ 𝐓 * 𝐇ᵀ𝐘)
 end
 
 function _iitm_repack_axisym!(Ts, nₘₐₓ)

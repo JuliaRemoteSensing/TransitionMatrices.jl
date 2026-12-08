@@ -77,10 +77,9 @@ function refractive_index(s::CoreShellShape{S_out, S_in, T, CT}, x) where {S_out
 end
 
 @testitem "CoreShellShape containment, refractive_index, and coated-sphere detection" begin
-    using TransitionMatrices: Spheroid, GaussianRandomSphere, CoreShellShape,
+    using TransitionMatrices: Random, Spheroid, GaussianRandomSphere, CoreShellShape,
                               rmin, rmax, refractive_index, has_symmetric_plane,
                               volume_equivalent_radius, _is_concentric_spherical_core
-    using Random: MersenneTwister
 
     outer = Spheroid(1.0, 1.5, 1.311 + 0.0im)
     cs = CoreShellShape(outer, 0.4, 1.6 + 0.02im)
@@ -102,7 +101,7 @@ end
     @test refractive_index(cs_off, (0.0, 0.0, 0.0)) == 1.311 + 0.0im
 
     # GaussianRandomSphere shell + absorbing core
-    g = GaussianRandomSphere(1.0, 0.05, 4, 1.311 + 0.0im; rng = MersenneTwister(7))
+    g = GaussianRandomSphere(1.0, 0.05, 4, 1.311 + 0.0im; rng = Random.MersenneTwister(7))
     cs_g = CoreShellShape(g, 0.35, 1.6 + 0.02im)
     @test _is_concentric_spherical_core(cs_g)
     @test rmin(cs_g) == rmin(g)

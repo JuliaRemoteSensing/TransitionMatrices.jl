@@ -1,4 +1,4 @@
-using Random: AbstractRNG, default_rng, randn
+using Random: Random, AbstractRNG, default_rng, randn
 
 """
     GaussianRandomSphere{T, CT} <: AbstractShape{T, CT}
@@ -252,14 +252,12 @@ function volume_equivalent_radius(s::GaussianRandomSphere{T}) where {T}
 end
 
 @testitem "GaussianRandomSphere analytical gradient, bounds, and sphere limit" begin
-    using Random: MersenneTwister
-    using StaticArrays: SVector
-    using TransitionMatrices: GaussianRandomSphere, radial_value,
+    using TransitionMatrices: Random, SVector, GaussianRandomSphere, radial_value,
                               radial_value_and_gradient, rmin, rmax,
                               volume_equivalent_radius, refractive_index
 
     # 1. Sphere limit (σ = 0)
-    g0 = GaussianRandomSphere(1.5, 0.0, 4, 1.4 + 0.02im; rng = MersenneTwister(1))
+    g0 = GaussianRandomSphere(1.5, 0.0, 4, 1.4 + 0.02im; rng = Random.MersenneTwister(1))
     @test rmin(g0) ≈ 1.5
     @test rmax(g0) ≈ 1.5
     @test volume_equivalent_radius(g0) ≈ 1.5
@@ -305,7 +303,7 @@ end
     end
 
     # 3. Random constructor reproducibility
-    g1 = GaussianRandomSphere(1.2, 0.06, 6, 1.5 + 0.0im; rng = MersenneTwister(42))
-    g2 = GaussianRandomSphere(1.2, 0.06, 6, 1.5 + 0.0im; rng = MersenneTwister(42))
+    g1 = GaussianRandomSphere(1.2, 0.06, 6, 1.5 + 0.0im; rng = Random.MersenneTwister(42))
+    g2 = GaussianRandomSphere(1.2, 0.06, 6, 1.5 + 0.0im; rng = Random.MersenneTwister(42))
     @test g1.c_re == g2.c_re && g1.c_im == g2.c_im
 end

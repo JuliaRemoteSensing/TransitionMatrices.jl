@@ -56,8 +56,8 @@ function transition_matrix_iitm(s::AbstractNFoldShape{N, T, CT}, λ, nₘₐₓ,
            for i in 0:(N - 1)]
     𝐓s = [zeros(CT, 2 * length(its[i]), 2 * length(its[i])) for i in 1:N]
 
-    # Initialize T-Matrix with Mie coefficients
-    a, b = bhmie(T, k * rₘᵢₙ, s.m; nₘₐₓ = nₘₐₓ)
+    # Initialize T-Matrix with Mie / coated-sphere seed coefficients
+    a, b = _iitm_seed_coeffs(s, k, rₘᵢₙ, nₘₐₓ)
     for (it, 𝐓) in zip(its, 𝐓s)
         for (j, (n, _)) in it
             𝐓[2j - 1, 2j - 1] = -b[n]

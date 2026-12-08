@@ -36,8 +36,8 @@ function transition_matrix_iitm(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐ
     ϑ = acos.(x)
     Nϑ = has_symmetric_plane(s) ? Nϑ ÷ 2 : Nϑ
 
-    # Initialize T-Matrix with Mie coefficients
-    a, b = bhmie(T, k * rₘᵢₙ, s.m; nₘₐₓ = nₘₐₓ)
+    # Initialize T-Matrix with Mie / coated-sphere seed coefficients
+    a, b = _iitm_seed_coeffs(s, k, rₘᵢₙ, nₘₐₓ)
     Ts = Matrix{CT}[]
     for m in 0:nₘₐₓ
         nn = nₘₐₓ + 1 - max(m, 1)
@@ -66,9 +66,28 @@ function transition_matrix_iitm(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐ
         end
     end
 
-    # Precalculate coefficients
+    # Precalculate scaled angular basis matrices per azimuthal mode m
     a½ = [√(T(n * (n + 1))) for n in 1:nₘₐₓ]
     A = [√(T(2n + 1) / (2n * (n + 1))) for n in 1:nₘₐₓ]
+    sym = has_symmetric_plane(s)
+    P_mats = [Matrix{T}(undef, Nϑ, nₘₐₓ - max(1, m) + 1) for m in 0:nₘₐₓ]
+    T_mats = [Matrix{T}(undef, Nϑ, nₘₐₓ - max(1, m) + 1) for m in 0:nₘₐₓ]
+    D_mats = [Matrix{T}(undef, Nϑ, nₘₐₓ - max(1, m) + 1) for m in 0:nₘₐₓ]
+    for m in 0:nₘₐₓ
+        nₘᵢₙ = max(1, m)
+        nn = nₘₐₓ - nₘᵢₙ + 1
+        Pm, Tm, Dm = P_mats[m + 1], T_mats[m + 1], D_mats[m + 1]
+        @inbounds for j in 1:nn
+            n = nₘᵢₙ + j - 1
+            An = A[n]
+            Ana = An * a½[n]
+            for i in 1:Nϑ
+                Pm[i, j] = An * πₘₙ[i, n, m]
+                Tm[i, j] = An * τ[i, n, m]
+                Dm[i, j] = Ana * d[i, n, m]
+            end
+        end
+    end
 
     nₑₓₜᵣₐ = estimate_riccatibesselj_extra_terms(nₘₐₓ, k * rₘₐₓ)
     ψ = zeros(T, nₘₐₓ)
@@ -110,40 +129,43 @@ function transition_matrix_iitm(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐ
             s_ratio[n] = s_prev[n] / sn
         end
 
-        # Calculate for each point whether it is within the scatterer
-        within = [(r * sin(ϑ[i]), 0, r * x[i]) in s for i in 1:Nϑ]
-        ε = [within[i] ? s.m^2 : one(CT) for i in eachindex(within)]
+        # Calculate shell dielectric weights at each polar node
+        kr2 = kr^2
+        w_ε = Vector{CT}(undef, Nϑ)
+        w_r = Vector{CT}(undef, Nϑ)
+        @inbounds for i in 1:Nϑ
+            εi = refractive_index(s, (r * sin(ϑ[i]), zero(T), r * x[i]))^2
+            c_val = w[i] * kr2 * (εi - one(CT))
+            w_ε[i] = c_val
+            w_r[i] = c_val / εi
+        end
 
-        # Calculate for each m
+        # Calculate for each m using GEMM U-block assembly
         Threads.@threads for m in 0:nₘₐₓ
             nₘᵢₙ = max(1, m)
             nn = nₘₐₓ - nₘᵢₙ + 1
+            Pm, Tm, Dm = P_mats[m + 1], T_mats[m + 1], D_mats[m + 1]
+            U_diag = transpose(w_ε .* Pm) * Pm .+ transpose(w_ε .* Tm) * Tm
+            U_off = transpose(w_ε .* Pm) * Tm .+ transpose(w_ε .* Tm) * Pm
+            U_33 = transpose(w_r .* Dm) * Dm
+
             𝐔 = zeros(CT, 3nn, 3nn)
-
-            for n in nₘᵢₙ:nₘₐₓ, n′ in nₘᵢₙ:nₘₐₓ
-
-                U = zero(SMatrix{3, 3, CT})
-                if has_symmetric_plane(s)
-                    c = iseven(n + n′) ? 2 : 0
-                    c̃ = 2 - c
-                else
-                    c = 1
-                    c̃ = 1
+            @inbounds for j in 1:nn, i in 1:nn
+                c = sym ? (iseven(i + j) ? 2 : 0) : 1
+                c̃ = sym ? (2 - c) : 1
+                r1, r2, r3 = 3i - 2, 3i - 1, 3i
+                c1, c2, c3 = 3j - 2, 3j - 1, 3j
+                if c != 0
+                    ud = c * U_diag[i, j]
+                    𝐔[r1, c1] = ud
+                    𝐔[r2, c2] = ud
+                    𝐔[r3, c3] = c * U_33[i, j]
                 end
-
-                for i in 1:Nϑ
-                    pptt = πₘₙ[i, n, m] * πₘₙ[i, n′, m] + τ[i, n, m] * τ[i, n′, m]
-                    pttp = πₘₙ[i, n, m] * τ[i, n′, m] + τ[i, n, m] * πₘₙ[i, n′, m]
-                    dd = d[i, n, m] * d[i, n′, m]
-                    ΔU = @SMatrix [c*pptt -c̃*im*pttp 0
-                                   c̃*im*pttp c*pptt 0
-                                   0 0 c * a½[n] * a½[n′] * dd/ε[i]]
-                    U += w[i] * (ε[i] - 1) * ΔU
+                if c̃ != 0
+                    uo = c̃ * im * U_off[i, j]
+                    𝐔[r1, c2] = -uo
+                    𝐔[r2, c1] = uo
                 end
-
-                U *= A[n] * A[n′] * (kr)^2
-                view(𝐔, (3(n - nₘᵢₙ + 1) - 2):(3(n - nₘᵢₙ + 1)),
-                    (3(n′ - nₘᵢₙ + 1) - 2):(3(n′ - nₘᵢₙ + 1))) .= U
             end
 
             Ts[m + 1] = _iitm_riccati_step(CT, Ts[m + 1], 𝐔, 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ,
