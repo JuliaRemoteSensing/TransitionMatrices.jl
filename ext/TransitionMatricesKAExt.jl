@@ -2389,6 +2389,7 @@ end
 
 struct _KAClusterFMMAction{B, FT, EB, MN, PR}
     ka_backend::B
+    has_far::Bool
     d_tot::Int
     box_d_tot::Int
     m2m_leaf::EB
@@ -2405,86 +2406,13 @@ function TransitionMatrices._ka_build_cluster_fmm_action(bk::KABackend{B, FT},
         cpu_fmm::_ClusterFMMAction) where {B <: KernelAbstractions.Backend, FT <: AbstractFloat}
     ka = bk.backend
     CT = Complex{FT}
-    Np = length(cpu_fmm.ops)
     n_boxes = length(cpu_fmm.nodes)
+    has_far = cpu_fmm.has_far
 
     mon_offs = Int32[Int32(first(rg) - 1) for rg in cpu_fmm.ranges]
     mon_ords = Int32[Int32(op.N) for op in cpu_fmm.ops]
-    box_ords = Int32[Int32(nd.order) for nd in cpu_fmm.nodes]
-    box_offs = Vector{Int32}(undef, n_boxes)
-    cur_b = 0
-    for id in 1:n_boxes
-        box_offs[id] = Int32(cur_b)
-        cur_b += 2 * cpu_fmm.nodes[id].order * (cpu_fmm.nodes[id].order + 2)
-    end
-    box_d_tot = cur_b
 
-    # 1. Monomer <-> leaf M2M / L2L batches
-    m2m_leaf_edges = Tuple{Int, Int, Int, Bool}[]
-    l2l_leaf_edges = Tuple{Int, Int, Int, Bool}[]
-    for lid in cpu_fmm.leaf_ids
-        for i in cpu_fmm.nodes[lid].monomers
-            push!(m2m_leaf_edges, (i, lid, i, false))
-            push!(l2l_leaf_edges, (lid, i, i, true))
-        end
-    end
-    m2m_leaf = _ka_upload_edge_batch(ka, FT, cpu_fmm.m2m_monomer, m2m_leaf_edges,
-        mon_offs, mon_ords, box_offs, box_ords)
-    l2l_leaf = _ka_upload_edge_batch(ka, FT, cpu_fmm.m2m_monomer, l2l_leaf_edges,
-        box_offs, box_ords, mon_offs, mon_ords)
-
-    # 2. Level-by-level internal M2M / L2L batches
-    depth_of = zeros(Int, n_boxes)
-    for id in cpu_fmm.preorder
-        pid = cpu_fmm.nodes[id].parent
-        depth_of[id] = pid == 0 ? 0 : depth_of[pid] + 1
-    end
-    max_depth = maximum(depth_of)
-    EBType = typeof(m2m_leaf)
-    m2m_levels = EBType[]
-    l2l_levels = EBType[]
-    for lvl in max_depth:-1:1
-        trs_l = _FactoredTranslator[]
-        e_up = Tuple{Int, Int, Int, Bool}[]
-        for id in 1:n_boxes
-            depth_of[id] == lvl || continue
-            pid = cpu_fmm.nodes[id].parent
-            pid == 0 && continue
-            push!(trs_l, cpu_fmm.m2m_child[id])
-            push!(e_up, (id, pid, length(trs_l), false))
-        end
-        isempty(e_up) && continue
-        push!(m2m_levels, _ka_upload_edge_batch(ka, FT, trs_l, e_up,
-            box_offs, box_ords, box_offs, box_ords))
-    end
-    for lvl in 1:max_depth
-        trs_l = _FactoredTranslator[]
-        e_dn = Tuple{Int, Int, Int, Bool}[]
-        for id in 1:n_boxes
-            depth_of[id] == lvl || continue
-            pid = cpu_fmm.nodes[id].parent
-            pid == 0 && continue
-            push!(trs_l, cpu_fmm.m2m_child[id])
-            push!(e_dn, (pid, id, length(trs_l), true))
-        end
-        isempty(e_dn) && continue
-        push!(l2l_levels, _ka_upload_edge_batch(ka, FT, trs_l, e_dn,
-            box_offs, box_ords, box_offs, box_ords))
-    end
-
-    # 3. M2L box-to-box far batch
-    m2l_trs = _FactoredTranslator[]
-    m2l_edges = Tuple{Int, Int, Int, Bool}[]
-    for ((a, b), tr) in cpu_fmm.m2l_tr
-        push!(m2l_trs, tr)
-        tid = length(m2l_trs)
-        push!(m2l_edges, (b, a, tid, false))
-        push!(m2l_edges, (a, b, tid, true))
-    end
-    m2l_batch = _ka_upload_edge_batch(ka, FT, m2l_trs, m2l_edges,
-        box_offs, box_ords, box_offs, box_ords)
-
-    # 4. Near-field monomer batch
+    # 1. Near-field monomer batch (always built)
     near_trs = _FactoredTranslator[]
     near_edges = Tuple{Int, Int, Int, Bool}[]
     for ((a, b), tr) in cpu_fmm.near_tr
@@ -2495,8 +2423,89 @@ function TransitionMatrices._ka_build_cluster_fmm_action(bk::KABackend{B, FT},
     end
     near_batch = _ka_upload_edge_batch(ka, FT, near_trs, near_edges,
         mon_offs, mon_ords, mon_offs, mon_ords)
+    EBType = typeof(near_batch)
 
-    # 5. Monomers & pre-inverted GPU leaf Block-Jacobi preconditioner
+    # 2. Far-field M2M / M2L / L2L batches (only uploaded when has_far == true)
+    if has_far
+        box_ords = Int32[Int32(nd.order) for nd in cpu_fmm.nodes]
+        box_offs = Vector{Int32}(undef, n_boxes)
+        cur_b = 0
+        for id in 1:n_boxes
+            box_offs[id] = Int32(cur_b)
+            cur_b += 2 * cpu_fmm.nodes[id].order * (cpu_fmm.nodes[id].order + 2)
+        end
+        box_d_tot = cur_b
+
+        m2m_leaf_edges = Tuple{Int, Int, Int, Bool}[]
+        l2l_leaf_edges = Tuple{Int, Int, Int, Bool}[]
+        for lid in cpu_fmm.leaf_ids
+            for i in cpu_fmm.nodes[lid].monomers
+                push!(m2m_leaf_edges, (i, lid, i, false))
+                push!(l2l_leaf_edges, (lid, i, i, true))
+            end
+        end
+        m2m_leaf = _ka_upload_edge_batch(ka, FT, cpu_fmm.m2m_monomer, m2m_leaf_edges,
+            mon_offs, mon_ords, box_offs, box_ords)
+        l2l_leaf = _ka_upload_edge_batch(ka, FT, cpu_fmm.m2m_monomer, l2l_leaf_edges,
+            box_offs, box_ords, mon_offs, mon_ords)
+
+        depth_of = zeros(Int, n_boxes)
+        for id in cpu_fmm.preorder
+            pid = cpu_fmm.nodes[id].parent
+            depth_of[id] = pid == 0 ? 0 : depth_of[pid] + 1
+        end
+        max_depth = maximum(depth_of)
+        m2m_levels = EBType[]
+        l2l_levels = EBType[]
+        for lvl in max_depth:-1:1
+            trs_l = _FactoredTranslator[]
+            e_up = Tuple{Int, Int, Int, Bool}[]
+            for id in 1:n_boxes
+                depth_of[id] == lvl || continue
+                pid = cpu_fmm.nodes[id].parent
+                pid == 0 && continue
+                push!(trs_l, cpu_fmm.m2m_child[id])
+                push!(e_up, (id, pid, length(trs_l), false))
+            end
+            isempty(e_up) && continue
+            push!(m2m_levels, _ka_upload_edge_batch(ka, FT, trs_l, e_up,
+                box_offs, box_ords, box_offs, box_ords))
+        end
+        for lvl in 1:max_depth
+            trs_l = _FactoredTranslator[]
+            e_dn = Tuple{Int, Int, Int, Bool}[]
+            for id in 1:n_boxes
+                depth_of[id] == lvl || continue
+                pid = cpu_fmm.nodes[id].parent
+                pid == 0 && continue
+                push!(trs_l, cpu_fmm.m2m_child[id])
+                push!(e_dn, (pid, id, length(trs_l), true))
+            end
+            isempty(e_dn) && continue
+            push!(l2l_levels, _ka_upload_edge_batch(ka, FT, trs_l, e_dn,
+                box_offs, box_ords, box_offs, box_ords))
+        end
+
+        m2l_trs = _FactoredTranslator[]
+        m2l_edges = Tuple{Int, Int, Int, Bool}[]
+        for ((a, b), tr) in cpu_fmm.m2l_tr
+            push!(m2l_trs, tr)
+            tid = length(m2l_trs)
+            push!(m2l_edges, (b, a, tid, false))
+            push!(m2l_edges, (a, b, tid, true))
+        end
+        m2l_batch = _ka_upload_edge_batch(ka, FT, m2l_trs, m2l_edges,
+            box_offs, box_ords, box_offs, box_ords)
+    else
+        box_d_tot = 0
+        m2m_leaf = near_batch
+        l2l_leaf = near_batch
+        m2l_batch = near_batch
+        m2m_levels = EBType[]
+        l2l_levels = EBType[]
+    end
+
+    # 3. Monomers & pre-inverted GPU leaf Block-Jacobi preconditioner
     mon = _ka_upload_monomers(ka, FT, cpu_fmm.ops, cpu_fmm.ranges)
     pc_cpu = cpu_fmm.precond
     n_leaves = length(pc_cpu.leaf_monomers)
@@ -2504,7 +2513,6 @@ function TransitionMatrices._ka_build_cluster_fmm_action(bk::KABackend{B, FT},
     row_leaf_pos = Vector{Int32}(undef, mon.d_tot)
     leaf_dims = Vector{Int32}(undef, n_leaves)
     leaf_inv_offs = Vector{Int32}(undef, n_leaves)
-    # leaf_row_map packs [offsets for 1:n_leaves; global row indices...]
     leaf_row_map = Vector{Int32}(undef, n_leaves + mon.d_tot)
     tot_inv = 0
     cur_map = n_leaves
@@ -2539,7 +2547,7 @@ function TransitionMatrices._ka_build_cluster_fmm_action(bk::KABackend{B, FT},
         _ka_upload(ka, leaf_row_map), liv_d)
 
     return _KAClusterFMMAction{B, FT, EBType, typeof(mon), typeof(precond)}(
-        ka, mon.d_tot, box_d_tot, m2m_leaf, m2m_levels, m2l_batch, l2l_levels,
+        ka, has_far, mon.d_tot, box_d_tot, m2m_leaf, m2m_levels, m2l_batch, l2l_levels,
         l2l_leaf, near_batch, mon, precond)
 end
 
@@ -2548,24 +2556,22 @@ function (fmm::_KAClusterFMMAction{B, FT})(P_host::AbstractMatrix{ComplexF64}) w
     CT = Complex{FT}
     K = size(P_host, 2)
     P_dev = _ka_upload(ka, CT.(P_host))
-    M_dev = KernelAbstractions.zeros(ka, CT, fmm.box_d_tot, K)
-    L_dev = KernelAbstractions.zeros(ka, CT, fmm.box_d_tot, K)
     H_dev = KernelAbstractions.zeros(ka, CT, fmm.d_tot, K)
     Y_dev = allocate(ka, CT, fmm.d_tot, K)
 
-    # 1. Upward M2M on GPU
-    _ka_apply_edge_batch!(ka, FT, M_dev, fmm.m2m_leaf, P_dev)
-    for lvl_batch in fmm.m2m_levels
-        _ka_apply_edge_batch!(ka, FT, M_dev, lvl_batch, M_dev)
+    if fmm.has_far
+        M_dev = KernelAbstractions.zeros(ka, CT, fmm.box_d_tot, K)
+        L_dev = KernelAbstractions.zeros(ka, CT, fmm.box_d_tot, K)
+        _ka_apply_edge_batch!(ka, FT, M_dev, fmm.m2m_leaf, P_dev)
+        for lvl_batch in fmm.m2m_levels
+            _ka_apply_edge_batch!(ka, FT, M_dev, lvl_batch, M_dev)
+        end
+        _ka_apply_edge_batch!(ka, FT, L_dev, fmm.m2l_batch, M_dev)
+        for lvl_batch in fmm.l2l_levels
+            _ka_apply_edge_batch!(ka, FT, L_dev, lvl_batch, L_dev)
+        end
+        _ka_apply_edge_batch!(ka, FT, H_dev, fmm.l2l_leaf, L_dev)
     end
-    # 2. Far M2L on GPU
-    _ka_apply_edge_batch!(ka, FT, L_dev, fmm.m2l_batch, M_dev)
-    # 3. Downward L2L on GPU
-    for lvl_batch in fmm.l2l_levels
-        _ka_apply_edge_batch!(ka, FT, L_dev, lvl_batch, L_dev)
-    end
-    _ka_apply_edge_batch!(ka, FT, H_dev, fmm.l2l_leaf, L_dev)
-    # 4. Near-field monomer pairs + apply (I - T H) on GPU
     _ka_apply_edge_batch!(ka, FT, H_dev, fmm.near_batch, P_dev)
     mon = fmm.monomers
     _ka_cluster_apply_monomers_kernel!(ka)(Y_dev, P_dev, H_dev,
