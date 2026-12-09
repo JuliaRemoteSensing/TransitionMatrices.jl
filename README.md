@@ -222,6 +222,13 @@ in-source docstrings and comments point to the specific equations used.
   and D. W. Mackowski, *MSTM Version 4.0*
   ([`dmckwski/MSTM`](https://github.com/dmckwski/MSTM)) — hierarchical octree
   multilevel translation (`linear_solver = :fmm`) and reference validation.
+- A. Egel, K. M. Czajkowski, D. Theobald, K. Ladutenko, A. S. Kuznetsov &
+  L. Pattelli, *SMUTHI: A python package for the simulation of light scattering
+  by multiple particles near or between planar interfaces*, JQSRT **273**,
+  107846 (2021),
+  [doi:10.1016/j.jqsrt.2021.107846](https://doi.org/10.1016/j.jqsrt.2021.107846)
+  — 1D radial lookup-table on-the-fly GPU pairwise VSWF coupling (`O(N_p N²)`
+  VRAM).
 
 **Standard HDF5 T-matrix data format** (`export_tmatrix`, `load_tmatrix`)
 

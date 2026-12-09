@@ -574,6 +574,79 @@ end
 
 # ── 5. Matrix-Free Pairwise (:gmres) and Octree Multilevel (:fmm) Actions ────
 
+const _CLUSTER_WIG_LOCK = ReentrantLock()
+
+# Precompute compact lab-frame Gaunt translation tables (cA, cB) for monomer orders <= N_max.
+# Returns (cA, cB, p0_A, cnt_A, p0_B, cnt_B) where:
+#   cA[t, i, j] multiplies h_p^{(1)}(kd) * Ybar_corr(p, m - μ) at p = p0_A[i,j] + 2*(t-1)
+#   cB[t, i, j] multiplies h_p^{(1)}(kd) * Ybar_corr(p, m - μ) at p = p0_B[i,j] + 2*(t-1)
+function _build_cluster_gaunt_tables(N_max::Int)
+    modes = collect(OrderDegreeIterator(N_max))
+    M = length(modes)
+    p_cap = N_max + 1
+    cA = zeros(ComplexF64, p_cap, M, M)
+    cB = zeros(ComplexF64, p_cap, M, M)
+    p0_A = zeros(Int32, M, M)
+    cnt_A = zeros(Int32, M, M)
+    p0_B = zeros(Int32, M, M)
+    cnt_B = zeros(Int32, M, M)
+
+    lock(_CLUSTER_WIG_LOCK) do
+        wig_table_init(2 * (2N_max + 2), 3)
+        wig_temp_init(2 * (2N_max + 2))
+        try
+            @inbounds for j in 1:M
+                n, m = modes[j]
+                for i in 1:M
+                    ν, μ = modes[i]
+                    q = m - μ
+                    aq = abs(q)
+                    pref = (isodd(μ) ? -1.0 : 1.0) * 0.5 *
+                           sqrt(Float64((2n + 1) * (2ν + 1)) /
+                                Float64(n * (n + 1) * ν * (ν + 1)))
+
+                    # A terms: p ∈ [abs(n-ν), n+ν], p >= |q|, n + ν + p even
+                    p_lo_a = max(abs(n - ν), aq)
+                    if isodd(n + ν + p_lo_a)
+                        p_lo_a += 1
+                    end
+                    p0_A[i, j] = Int32(p_lo_a)
+                    ka = 0
+                    for p in p_lo_a:2:(n + ν)
+                        ka += 1
+                        g = (2p + 1) * wig3jj(2n, 2ν, 2p, 0, 0, 0) *
+                            wig3jj(2n, 2ν, 2p, 2m, -2μ, -2q)
+                        cA[ka, i, j] = pref * (im^(ν - n + p)) *
+                                       Float64(n * (n + 1) + ν * (ν + 1) - p * (p + 1)) * g
+                    end
+                    cnt_A[i, j] = Int32(ka)
+
+                    # B terms: p ∈ [abs(n-ν)+1, n+ν-1], p >= |q|, n + ν + p odd
+                    p_lo_b = max(abs(n - ν) + 1, aq)
+                    if iseven(n + ν + p_lo_b)
+                        p_lo_b += 1
+                    end
+                    p0_B[i, j] = Int32(p_lo_b)
+                    kb = 0
+                    for p in p_lo_b:2:(n + ν - 1)
+                        kb += 1
+                        gB = (2p + 1) *
+                             sqrt(Float64((p * p - (n - ν)^2) * ((n + ν + 1)^2 - p * p))) *
+                             wig3jj(2n, 2ν, 2 * (p - 1), 0, 0, 0) *
+                             wig3jj(2n, 2ν, 2p, 2m, -2μ, -2q)
+                        cB[kb, i, j] = pref * (im^(ν - n + p)) * gB
+                    end
+                    cnt_B[i, j] = Int32(kb)
+                end
+            end
+        finally
+            wig_temp_free()
+            wig_table_free()
+        end
+    end
+    return cA, cB, p0_A, cnt_A, p0_B, cnt_B
+end
+
 struct _ClusterDirectAction
     ops::Vector{_MonomerOp}
     ranges::Vector{UnitRange{Int}}
@@ -1194,15 +1267,21 @@ function cluster_transition_matrix(Ts::AbstractVector{<:AbstractTransitionMatrix
         end
         lu!(M) \ B_loc
     elseif eff_solver === :gmres
-        pair_list = [(i, j) for i in 1:Np for j in (i + 1):Np]
-        pair_entries = Vector{Pair{Tuple{Int, Int}, _FactoredTranslator}}(undef, length(pair_list))
-        Threads.@threads for idx in eachindex(pair_list)
-            i, j = pair_list[idx]
-            pair_entries[idx] = (i, j) => _build_factored_translator(
-                pos_vec[i] - pos_vec[j], k, ops[i].N, ops[j].N; kind = :outgoing)
+        max_mon_N = maximum(op.N for op in ops)
+        act = if backend isa KABackend && max_mon_N ≤ 8 && Np ≥ 3
+            # SMUTHI-style on-the-fly GPU operator: O(N_p N²) VRAM, ~ms setup (no O(N_p²) CPU tables!)
+            _ka_build_cluster_smuthi_action(backend, ops, ranges, pos_vec, k)
+        else
+            pair_list = [(i, j) for i in 1:Np for j in (i + 1):Np]
+            pair_entries = Vector{Pair{Tuple{Int, Int}, _FactoredTranslator}}(undef, length(pair_list))
+            Threads.@threads for idx in eachindex(pair_list)
+                i, j = pair_list[idx]
+                pair_entries[idx] = (i, j) => _build_factored_translator(
+                    pos_vec[i] - pos_vec[j], k, ops[i].N, ops[j].N; kind = :outgoing)
+            end
+            cpu_act = _ClusterDirectAction(ops, ranges, Dict(pair_entries))
+            backend isa KABackend ? _ka_build_cluster_direct_action(backend, cpu_act) : cpu_act
         end
-        cpu_act = _ClusterDirectAction(ops, ranges, Dict(pair_entries))
-        act = backend isa KABackend ? _ka_build_cluster_direct_action(backend, cpu_act) : cpu_act
         sol = Matrix{ComplexF64}(undef, d_tot, my_ncols)
         bs = Int(block_size)
         for first in 1:bs:my_ncols
@@ -1483,11 +1562,28 @@ end
         radii = SVector(0.5, 0.5), linear_solver = :fmm, fmm_leaf_size = 1, backend = bk64)
     @test norm(T_far_leaf1_ka.container .- T_far_leaf1.container) / norm(T_far_leaf1.container) < 1e-12
 
-    # Float32 axial overflow detection (order-12 close monomers overflow Float32)
+    # Float32 axial overflow detection:
+    #   (a) N = 12 close pair exercises Rotation-Axial-Rotation KA fallback
+    #   (b) N = 8 very close triple exercises SMUTHI radial Hankel table overflow check
     T_o12 = MieTransitionMatrix{ComplexF64, 12}(0.10, 1.5 + 0.0im)
     @test_throws ArgumentError cluster_transition_matrix([T_o12, T_o12],
         [SVector(0.0, 0.0, 0.0), SVector(0.25, 0.0, 0.0)], λ, 2;
         linear_solver = :gmres, backend = bk32)
+    T_o8 = MieTransitionMatrix{ComplexF64, 8}(0.02, 1.5 + 0.0im)
+    @test_throws ArgumentError cluster_transition_matrix([T_o8, T_o8, T_o8],
+        [SVector(0.0, 0.0, 0.0), SVector(0.04, 0.0, 0.0), SVector(0.02, 0.035, 0.0)], λ, 2;
+        linear_solver = :gmres, backend = bk32)
+
+    # Equilateral triangle (d_min == d_max) + mixed monomer orders on SMUTHI KA64 & KA32
+    pos_eq = [SVector(0.0, 0.0, 0.0), SVector(1.0, 0.0, 0.0), SVector(0.5, sqrt(3) / 2, 0.0)]
+    Ts_mix = [MieTransitionMatrix{ComplexF64, 3}(0.35, 1.5 + 0.01im),
+              MieTransitionMatrix{ComplexF64, 4}(0.38, 1.45 + 0.01im),
+              MieTransitionMatrix{ComplexF64, 2}(0.30, 1.55 + 0.01im)]
+    T_eq_lu   = cluster_transition_matrix(Ts_mix, pos_eq, λ, 6; linear_solver = :lu)
+    T_eq_ka64 = cluster_transition_matrix(Ts_mix, pos_eq, λ, 6; linear_solver = :gmres, backend = bk64)
+    T_eq_ka32 = cluster_transition_matrix(Ts_mix, pos_eq, λ, 6; linear_solver = :gmres, backend = bk32)
+    @test norm(T_eq_ka64.container .- T_eq_lu.container) / norm(T_eq_lu.container) < 1e-7
+    @test norm(T_eq_ka32.container .- T_eq_lu.container) / norm(T_eq_lu.container) < 5e-5
 
     # Non-finite / non-positive wavelength rejection
     @test_throws ArgumentError cluster_transition_matrix([T_s, T_s], pos2, Inf, 2)

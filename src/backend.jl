@@ -90,6 +90,10 @@ function _ka_build_cluster_direct_action(backend::KABackend, cpu_act)
     error("KABackend requires the KernelAbstractions extension: run `using KernelAbstractions` first.")
 end
 
+function _ka_build_cluster_smuthi_action(backend::KABackend, ops, ranges, positions, k::Float64)
+    error("KABackend requires the KernelAbstractions extension: run `using KernelAbstractions` first.")
+end
+
 function _ka_build_cluster_fmm_action(backend::KABackend, cpu_fmm)
     error("KABackend requires the KernelAbstractions extension: run `using KernelAbstractions` first.")
 end
