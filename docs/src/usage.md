@@ -511,9 +511,9 @@ External modeling packages (such as `ParticleModels.jl` and
 
 - **Custom `AbstractShape{T, CT}`**: implement `rmin`, `rmax`,
   `refractive_index(shape, x)`, `volume_equivalent_radius`, and optionally
-  `has_symmetric_plane` (plus `gaussquad(shape, Ng)` for axisymmetric EBCM, or
-  `radial_value_and_gradient(shape, û)` — required by the cubed-sphere mesh
-  builder — for smooth star-shaped SIE).
+  `has_symmetric_plane` (plus `gaussquad(shape, Ng)` and `.m` for axisymmetric
+  EBCM, or `radial_value_and_gradient(shape, û)` and a constant interior
+  refractive index field `.m` for single-interface star-shaped SIE).
   All solvers follow Mishchenko's ``e^{-i\omega t}`` time-harmonic convention,
   where passive absorbing media have ``\operatorname{Im}(m) \ge 0``.
 - **Custom solvers**: subtype [`AbstractFixedSolver`](@ref) and dispatch

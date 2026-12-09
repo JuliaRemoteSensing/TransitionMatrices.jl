@@ -235,7 +235,7 @@ function _iitm_seed_coeffs(s::AbstractShape{T, CT}, k, rₘᵢₙ, nₘₐₓ) w
         end
     end
     m_seed = hasfield(typeof(s), :m) ? s.m :
-             refractive_index(s, SVector(zero(T), zero(T), zero(T)))
+             refractive_index(s, (zero(T), zero(T), zero(T)))
     return bhmie(T, k * rₘᵢₙ, m_seed; nₘₐₓ = nₘₐₓ)
 end
 

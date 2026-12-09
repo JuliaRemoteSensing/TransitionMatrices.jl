@@ -385,10 +385,14 @@ function transition_matrix(s::AbstractAxisymmetricShape, λ, slv::EBCM;
     return transition_matrix(s, λ, slv.nₘₐₓ, slv.Ng; stable = slv.stable, dist)
 end
 
-function transition_matrix(s::AbstractShape, λ, slv::IITM;
+function transition_matrix(s::AbstractShape{T}, λ, slv::IITM;
         backend::AbstractComputeBackend = CPUBackend(),
-        dist::AbstractDistribution = SerialDistribution())
-    rₘᵢₙ = slv.rₘᵢₙ === nothing ? rmin(s) : slv.rₘᵢₙ
+        dist::AbstractDistribution = SerialDistribution()) where {T}
+    # Built-in homogeneous shapes and CoreShellShape have exact analytic inscribed-sphere seeds;
+    # unrestricted external AbstractShape wrappers default to rₘᵢₙ = 0 so inhomogeneous interiors
+    # (e.g. core-shell or radial-gradient media) are always integrated faithfully from the origin.
+    default_rmin = (hasfield(typeof(s), :m) || s isa CoreShellShape) ? rmin(s) : zero(T)
+    rₘᵢₙ = slv.rₘᵢₙ === nothing ? default_rmin : slv.rₘᵢₙ
     if slv.Nφ === nothing
         return transition_matrix_iitm(s, λ, slv.nₘₐₓ, slv.Nr, slv.Nϑ; rₘᵢₙ, backend, dist)
     elseif s isa AbstractNFoldShape

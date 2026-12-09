@@ -138,7 +138,8 @@ function recommend_solver(shape::AbstractShape, λ::Real;
         Nr = max(10, ceil(Int, 2.0 * x) + 6)
         Nθ = max(20, 3 * N)
         Nφ = max(20, 3 * N)
-        IITM(N, Nr, Nθ, Nφ),
+        r_seed = hasfield(typeof(shape), :m) ? nothing : 0.0
+        IITM(N, Nr, Nθ, Nφ; rₘᵢₙ = r_seed),
             "General AbstractShape $(nameof(typeof(shape))) (x=$(round(x; digits=2))): IITM"
     end
 
@@ -171,7 +172,9 @@ end
     ch_small = Chebyshev(0.8, 0.1, 4, 1.5 + 0.01im)
     slv_ch_s = recommend_solver(ch_small, λ; nₘₐₓ = 4)
     @test slv_ch_s isa EBCM && !slv_ch_s.stable
-    @test scattering_cross_section(transition_matrix(ch_small, λ, slv_ch_s), λ) > 0.0
+    C_ch_ebcm = scattering_cross_section(transition_matrix(ch_small, λ, slv_ch_s), λ)
+    C_ch_iitm = scattering_cross_section(transition_matrix(ch_small, λ, IITM(4, 12, 32)), λ)
+    @test isapprox(C_ch_iitm, C_ch_ebcm; rtol = 2e-2)
     ch_big = Chebyshev(16.0, 0.05, 4, 1.5 + 0.01im)
     slv_ch_b = recommend_solver(ch_big, λ; nₘₐₓ = 3)
     @test slv_ch_b isa IITM && slv_ch_b.Nφ === nothing
@@ -207,20 +210,30 @@ end
     @test recommend_solver(cl81, λ; backend = bk64).linear_solver === :fmm
     @test recommend_solver(cl81, λ; backend = bk32).linear_solver === :gmres
 
-    # 5. SuperEllipsoid & custom external AbstractShape without `.m` -> IITM
+    # 5. SuperEllipsoid & custom external AbstractShape without `.m` -> IITM (rₘᵢₙ = 0 safe for inhomogeneous!)
     @test recommend_solver(SuperEllipsoid(0.6, 0.5, 0.4, 2.0, 2.0, 1.4 + 0.01im), λ) isa IITM
-    struct _ExtParticle <: AbstractShape{Float64, ComplexF64}
-        inner::Spheroid{Float64, ComplexF64}
+    struct _ExtParticle{S} <: AbstractShape{Float64, ComplexF64}
+        inner::S
     end
     TransitionMatrices.rmax(p::_ExtParticle) = rmax(p.inner)
     TransitionMatrices.rmin(p::_ExtParticle) = rmin(p.inner)
     TransitionMatrices.volume(p::_ExtParticle) = volume(p.inner)
     TransitionMatrices.volume_equivalent_radius(p::_ExtParticle) = volume_equivalent_radius(p.inner)
-    TransitionMatrices.refractive_index(p::_ExtParticle, x) = refractive_index(p.inner, x)
+    # Intentionally type x::NTuple{3, Float64} to verify tuple-consistent IITM queries
+    TransitionMatrices.refractive_index(p::_ExtParticle, x::NTuple{3, Float64}) = refractive_index(p.inner, x)
     ext_p = _ExtParticle(Spheroid(0.4, 0.5, 1.5 + 0.01im))
     slv_ext = recommend_solver(ext_p, λ; nₘₐₓ = 2)
-    @test slv_ext isa IITM
-    @test scattering_cross_section(transition_matrix(ext_p, λ, IITM(2, 4, 8, 8)), λ) > 0.0
+    @test slv_ext isa IITM && slv_ext.rₘᵢₙ == 0.0
+    @test scattering_cross_section(transition_matrix(ext_p, λ, IITM(2, 6, 8, 8)), λ) > 0.0
+    # Concentric core-shell wrapped without `.m`: rmin == rmax == 0.8, so rₘᵢₙ = 0 integrates BOTH core & shell!
+    ext_cs = _ExtParticle(cs)
+    C_cs_ref = scattering_cross_section(transition_matrix(cs, λ, IITM(3, 8, 12, 12)), λ)
+    C_cs_wrap = scattering_cross_section(transition_matrix(ext_cs, λ, IITM(3, 12, 12, 12)), λ)
+    @test isapprox(C_cs_wrap, C_cs_ref; rtol = 5e-2)
+    # Explicit rₘᵢₙ > 0 on tuple-only homogeneous wrapper matches built-in IITM seed identically
+    C_hom_seed = scattering_cross_section(transition_matrix(ext_p, λ, IITM(2, 4, 8, 8; rₘᵢₙ = rmin(ext_p))), λ)
+    C_hom_ref = scattering_cross_section(transition_matrix(ext_p.inner, λ, IITM(2, 4, 8, 8)), λ)
+    @test isapprox(C_hom_seed, C_hom_ref; rtol = 1e-12)
 
     # 6. Validation errors
     @test_throws ArgumentError recommend_solver(s_mild, 0.0)
