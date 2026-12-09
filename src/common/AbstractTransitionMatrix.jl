@@ -729,20 +729,25 @@ end
 
 @doc raw"""
 ```
-scattering_matrix(𝐓, λ, θs)
+scattering_matrix(𝐓, λ, θs; full = false)
 ```
 
-Calculate expansion coefficients first and then calculate scatterering matrix elements.
+Calculate expansion coefficients first and then calculate scattering matrix elements.
+When `full = true`, returns all 10 independent elements
+`[F₁₁, F₁₂, F₁₃, F₁₄, F₂₂, F₂₃, F₂₄, F₃₃, F₃₄, F₄₄]` including the chiral blocks.
 
 Parameters:
 
 - `𝐓`: The transition matrix.
 - `λ`: The wavelength.
 - `θs`: The scattering angles to be evaluated in degrees.
+- `full`: Include the 4 chiral elements `F₁₃, F₁₄, F₂₃, F₂₄`. Default to `false`.
 """
-function scattering_matrix(𝐓::AbstractTransitionMatrix, λ, θs::AbstractVector)
-    α₁, α₂, α₃, α₄, β₁, β₂ = expansion_coefficients(𝐓, λ)
-    return scattering_matrix(α₁, α₂, α₃, α₄, β₁, β₂, θs)
+function scattering_matrix(𝐓::AbstractTransitionMatrix, λ, θs::AbstractVector;
+        full::Bool = false)
+    # Preserve keyword-free dispatch to specialized O(N³) AxisymmetricTransitionMatrix path
+    coeffs = full ? expansion_coefficients(𝐓, λ; full = true) : expansion_coefficients(𝐓, λ)
+    return scattering_matrix(coeffs..., θs)
 end
 
 @doc raw"""
@@ -1011,5 +1016,79 @@ end
     T_rot = rotate(T_axi, RotZYZ(0.3, 0.7, 0.5))
     for (a, b) in zip(expansion_coefficients(T_axi, λ), expansion_coefficients(T_rot, λ))
         @test isapprox(a, b; atol = 1e-12)
+    end
+end
+
+@testitem "Real 3D chiral enantiomers (helical cluster and GaussianRandomSphere)" begin
+    using Rotations: RotZYZ
+    using TransitionMatrices: SVector, MieTransitionMatrix, GaussianRandomSphere,
+                              SurfaceIntegral, transition_matrix, cluster_transition_matrix,
+                              expansion_coefficients, scattering_matrix,
+                              scattering_cross_section, extinction_cross_section,
+                              asymmetry_parameter
+
+    # 1. Helical 4-sphere chiral cluster (L vs mirror-reflected R across z = 0)
+    λ_cl = π  # k = 2.0 for strong chiral signal
+    pos_L = [SVector(0.0, 0.0, 0.0), SVector(0.95, 0.0, 0.0),
+             SVector(0.95, 0.95, 0.45), SVector(0.15, 1.05, 1.25)]
+    pos_R = [SVector(p[1], p[2], -p[3]) for p in pos_L]
+    rads = [0.38, 0.44, 0.34, 0.41]
+    m_cl = 1.55 + 0.02im
+    Ts = [MieTransitionMatrix{ComplexF64, 5}(2π * r / λ_cl, m_cl) for r in rads]
+
+    T_L = cluster_transition_matrix(Ts, pos_L, λ_cl, 8; linear_solver = :lu)
+    T_R = cluster_transition_matrix(Ts, pos_R, λ_cl, 8; linear_solver = :lu)
+
+    # Achiral scalars are identical between enantiomers
+    @test isapprox(scattering_cross_section(T_L, λ_cl), scattering_cross_section(T_R, λ_cl); rtol = 1e-12)
+    @test isapprox(extinction_cross_section(T_L, λ_cl), extinction_cross_section(T_R, λ_cl); rtol = 1e-12)
+    @test isapprox(asymmetry_parameter(T_L, λ_cl), asymmetry_parameter(T_R, λ_cl); rtol = 1e-12)
+
+    cL = expansion_coefficients(T_L, λ_cl; full = true)
+    cR = expansion_coefficients(T_R, λ_cl; full = true)
+    # Even coefficients α₁..α₄, β₁..β₂ are identical; chiral β₃..β₆ are non-zero and flip sign
+    for i in 1:6
+        @test maximum(abs, cL[i] .- cR[i]) / max(1e-15, maximum(abs, cL[i])) < 1e-11
+    end
+    for i in 7:10
+        @test maximum(abs, cL[i]) > 5e-5
+        @test maximum(abs, cL[i] .+ cR[i]) / maximum(abs, cL[i]) < 1e-10
+    end
+
+    # Full 10-element scattering_matrix(..., full = true):
+    # columns = [F₁₁, F₁₂, F₁₃, F₁₄, F₂₂, F₂₃, F₂₄, F₃₃, F₃₄, F₄₄]
+    θs = collect(0.0:15.0:180.0)
+    FL = scattering_matrix(T_L, λ_cl, θs; full = true)
+    FR = scattering_matrix(T_R, λ_cl, θs; full = true)
+    @test size(FL) == (length(θs), 10)
+    for col in (1, 2, 5, 8, 9, 10)  # achiral blocks invariant
+        @test maximum(abs, FL[:, col] .- FR[:, col]) / max(1e-15, maximum(abs, FL[:, col])) < 1e-11
+    end
+    for col in (3, 4, 6, 7)         # chiral blocks F₁₃, F₁₄, F₂₃, F₂₄ flip sign (racemic sum = 0)
+        @test maximum(abs, FL[:, col]) > 5e-5
+        @test maximum(abs, FL[:, col] .+ FR[:, col]) / maximum(abs, FL[:, col]) < 1e-10
+    end
+
+    # 3D rigid rotation preserves ALL 10 coefficients including chiral β₃..β₆ signs
+    rot = RotZYZ(0.6, 1.1, -0.4)
+    T_L_rot = cluster_transition_matrix(Ts, [rot * p for p in pos_L], λ_cl, 8; linear_solver = :lu)
+    cL_rot = expansion_coefficients(T_L_rot, λ_cl; full = true)
+    for i in 1:10
+        @test maximum(abs, cL_rot[i] .- cL[i]) / maximum(abs, cL[i]) < 1e-10
+    end
+
+    # 2. Chiral single-particle GaussianRandomSphere via SurfaceIntegral (mirror z -> -z)
+    λ_g = 2π / 2.0
+    triplets_L = [(2, 1, 0.8), (2, -2, -0.7), (3, 2, 0.7), (3, -1, 0.6), (3, 3, -0.6)]
+    triplets_R = [(ℓ, ord, isodd(ℓ - abs(ord)) ? -val : val) for (ℓ, ord, val) in triplets_L]
+    grs_L = GaussianRandomSphere(1.0, 0.18, triplets_L, 1.5 + 0.02im)
+    grs_R = GaussianRandomSphere(1.0, 0.18, triplets_R, 1.5 + 0.02im)
+    slv_sie = SurfaceIntegral(4; subdivisions = 2, node_order = 3, public_order = 6,
+        near_order = 6, radiation_order = 6, linear_solver = :lu)
+    cgL = expansion_coefficients(transition_matrix(grs_L, λ_g, slv_sie), λ_g; full = true)
+    cgR = expansion_coefficients(transition_matrix(grs_R, λ_g, slv_sie), λ_g; full = true)
+    for i in 7:10
+        @test maximum(abs, cgL[i]) > 1e-5
+        @test maximum(abs, cgL[i] .+ cgR[i]) / maximum(abs, cgL[i]) < 1e-10
     end
 end

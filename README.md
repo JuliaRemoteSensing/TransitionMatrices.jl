@@ -194,6 +194,34 @@ in-source docstrings and comments point to the specific equations used.
   normalized Müller SIE solver, Duffy singular quadrature, two-interface
   coupling, incremental adaptive T-matrix construction, single-LU IITM feedback
   elimination, and streaming analytical orientation-averaging contractions.
+- J. M. Song & W. C. Chew, *Multilevel fast-multipole algorithm for solving
+  combined field integral equations of electromagnetic scattering*, Microw.
+  Opt. Technol. Lett. **10**(1), 14–19 (1995),
+  [doi:10.1002/mop.4650100107](https://doi.org/10.1002/mop.4650100107) — the
+  octree multilevel fast multipole algorithm (`linear_solver = :mlfma`).
+
+**Multi-particle cluster / superposition T-Matrix** (`ClusterShape`, `ClusterTMatrix`, `cluster_transition_matrix`, `vswf_translation_matrix`)
+
+- W. C. Chew, *Recurrence relations for three-dimensional scalar addition
+  theorem*, J. Electromagn. Waves Appl. **6**(2), 133–142 (1992),
+  [doi:10.1163/156939392X01075](https://doi.org/10.1163/156939392X01075) — the
+  `O(N³)` scalar axial translation recurrence.
+- D. W. Mackowski, *Calculation of total cross sections of multiple-sphere
+  clusters*, J. Opt. Soc. Am. A **11**(11), 2851–2861 (1994),
+  [doi:10.1364/JOSAA.11.002851](https://doi.org/10.1364/JOSAA.11.002851) — axial
+  VSWF translation recurrences and multiple-sphere superposition formalism.
+- D. W. Mackowski & M. I. Mishchenko, *Calculation of the T matrix and the
+  scattering matrix for ensembles of spheres*, J. Opt. Soc. Am. A **13**(11),
+  2266–2278 (1996),
+  [doi:10.1364/JOSAA.13.002266](https://doi.org/10.1364/JOSAA.13.002266) —
+  cluster T-matrix assembly and rotation–axial–rotation translation
+  factorization.
+- D. W. Mackowski & M. I. Mishchenko, *A multiple sphere T-matrix Fortran code
+  for use on parallel computer clusters*, JQSRT **112**(13), 2182–2192 (2011),
+  [doi:10.1016/j.jqsrt.2011.02.019](https://doi.org/10.1016/j.jqsrt.2011.02.019),
+  and D. W. Mackowski, *MSTM Version 4.0*
+  ([`dmckwski/MSTM`](https://github.com/dmckwski/MSTM)) — hierarchical octree
+  multilevel translation (`linear_solver = :fmm`) and reference validation.
 
 **Standard HDF5 T-matrix data format** (`export_tmatrix`, `load_tmatrix`)
 

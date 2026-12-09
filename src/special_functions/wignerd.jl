@@ -157,13 +157,26 @@ function _wigner_d_recursion_core!(d::AbstractVector{T}, m::Integer, n::Integer,
         end
         d[d_offset + sₘᵢₙ] = d₁
     else
-        normalization = abs(m) == sₘᵢₙ && abs(n) == sₘᵢₙ ? one(T) :
-                        _wigner_sqrt_constant(T,
-            factorial(T, 2sₘᵢₙ) /
-            factorial(T, abs(m - n)) /
-            factorial(T, abs(m + n)))
-        d₁ = sig * T(2)^(-sₘᵢₙ) * normalization *
-             (1 - cosϑ)^(abs(m - n) / 2) * (1 + cosϑ)^(abs(m + n) / 2)
+        a = abs(m - n)
+        b = abs(m + n)
+        # Compute sig * 2^(-sₘᵢₙ) * sqrt((2sₘᵢₙ)! / (a! b!)) * (1-cosϑ)^(a/2) * (1+cosϑ)^(b/2)
+        # = sig * sqrt(binomial(a+b, min(a,b))) * |sin(ϑ/2)|^a * |cos(ϑ/2)|^b
+        # via interleaved products so factorial(2sₘᵢₙ) never overflows Float64 for sₘᵢₙ ≥ 86.
+        sh = abs(sin(ϑ / 2))
+        ch = abs(cos(ϑ / 2))
+        k, big_p, fk, fb = a ≤ b ? (a, b, sh, ch) : (b, a, ch, sh)
+        d₁ = sig
+        rem_b = big_p
+        for i in 1:k
+            d₁ *= _wigner_sqrt_constant(T, (big_p + i) // i) * fk
+            if rem_b > 0
+                d₁ *= fb
+                rem_b -= 1
+            end
+        end
+        if rem_b > 0
+            d₁ *= fb^rem_b
+        end
         d[d_offset + sₘᵢₙ] = d₁
     end
 

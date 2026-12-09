@@ -6,7 +6,7 @@ using FastGaussQuadrature: FastGaussQuadrature
 import FFTW
 using ForwardDiff: ForwardDiff
 using GenericLinearAlgebra: Diagonal, GenericLinearAlgebra, cond, inv
-using LinearAlgebra: lu, mul!
+using LinearAlgebra: I, LU, lu, lu!, mul!, norm
 using OffsetArrays: OffsetArray
 using Rotations: Angle2d, Rotation, RotMatrix2, RotZYZ
 using StableTasks: StableTasks
@@ -30,6 +30,7 @@ include("EBCM/index.jl")
 include("IITM/index.jl")
 include("SIE/index.jl")
 include("solvers.jl")
+include("cluster.jl")
 include("io.jl")
 
 # Various types of transition matrices
@@ -59,7 +60,8 @@ export OrderDegreeIterator, rotate, amplitude_matrix, phase_matrix, scattering_m
        AbstractComputeBackend, CPUBackend, KABackend, gpu_backend,
        AbstractDistribution, SerialDistribution, MPIDistribution, mpi_distribution,
        AbstractSolver, AbstractFixedSolver, EBCM, IITM, ConformalIITM, ShMatrix,
-       SurfaceIntegral, AdaptiveSurfaceIntegral,
+       SurfaceIntegral, AdaptiveSurfaceIntegral, ClusterTMatrix,
+       cluster_transition_matrix, vswf_translation_matrix,
        Iterative, ConvergencePolicy,
        export_tmatrix, load_tmatrix
 
@@ -83,7 +85,7 @@ export AbstractShape, AbstractAxisymmetricShape, AbstractNFoldShape, volume,
        volume_equivalent_radius, has_symmetric_plane, refractive_index,
        rmin, rmax, Spheroid, Cylinder, Chebyshev, Prism, Bullet,
        SuperSpheroid, SuperEllipsoid, SuperSpheroidRevolved,
-       GaussianRandomSphere, CoreShellShape,
+       GaussianRandomSphere, CoreShellShape, ClusterShape,
        radial_value, radial_value_and_gradient
 
 # Re-exports. Double64 / Float128 / ComplexF128 are NOT re-exported — DoubleFloats and

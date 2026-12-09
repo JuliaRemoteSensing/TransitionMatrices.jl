@@ -285,6 +285,15 @@ end
         @test maximum(abs, T_ad_d.container .- T_ad_s.container) < 1e-12
     end
 
+    # F. Multi-particle cluster_transition_matrix across 2 ranks
+    T_m = MieTransitionMatrix{ComplexF64, 3}(0.4, 1.5 + 0.01im)
+    pos_cl = [(0.0, 0.0, -0.5), (0.0, 0.0, 0.5)]
+    T_cl_d = cluster_transition_matrix([T_m, T_m], pos_cl, λ, 5; linear_solver = :gmres, dist = d)
+    if r == 0
+        T_cl_s = cluster_transition_matrix([T_m, T_m], pos_cl, λ, 5; linear_solver = :gmres)
+        @test maximum(abs, T_cl_d.container .- T_cl_s.container) < 1e-11
+    end
+
     MPI.Finalize()
     """
     mktempdir() do dir
