@@ -14,7 +14,7 @@ include("common.jl")
 include("sie_direct.jl")
 include("iitm.jl")
 include("sie_mlfma.jl")
-include("cluster.jl")
-include("cluster_smuthi.jl")
+include("stmm_factored.jl")
+include("stmm_gaunt.jl")
 
 end # module TransitionMatricesKAExt

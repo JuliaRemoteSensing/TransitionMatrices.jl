@@ -285,13 +285,19 @@ end
         @test maximum(abs, T_ad_d.container .- T_ad_s.container) < 1e-12
     end
 
-    # F. Multi-particle cluster_transition_matrix across 2 ranks
+    # F. Multi-particle cluster_transition_matrix & cluster_scattering_properties across 2 ranks
     T_m = MieTransitionMatrix{ComplexF64, 3}(0.4, 1.5 + 0.01im)
     pos_cl = [(0.0, 0.0, -0.5), (0.0, 0.0, 0.5)]
     T_cl_d = cluster_transition_matrix([T_m, T_m], pos_cl, λ, 5; linear_solver = :gmres, dist = d)
+    pw_d = cluster_scattering_properties([T_m, T_m], pos_cl, λ; θs = [0.0, 90.0, 180.0],
+        n_orientations = 7, n_phi_scatter = 8, linear_solver = :gmres, gmres_tol = 1e-12, dist = d)
     if r == 0
         T_cl_s = cluster_transition_matrix([T_m, T_m], pos_cl, λ, 5; linear_solver = :gmres)
         @test maximum(abs, T_cl_d.container .- T_cl_s.container) < 1e-11
+        pw_s = cluster_scattering_properties([T_m, T_m], pos_cl, λ; θs = [0.0, 90.0, 180.0],
+            n_orientations = 7, n_phi_scatter = 8, linear_solver = :gmres, gmres_tol = 1e-12)
+        @test isapprox(pw_d.Cext, pw_s.Cext; rtol = 1e-10)
+        @test maximum(abs, pw_d.F .- pw_s.F) < 1e-10
     end
 
     MPI.Finalize()

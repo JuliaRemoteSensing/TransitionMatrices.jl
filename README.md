@@ -229,6 +229,12 @@ in-source docstrings and comments point to the specific equations used.
   [doi:10.1016/j.jqsrt.2021.107846](https://doi.org/10.1016/j.jqsrt.2021.107846)
   — 1D radial lookup-table on-the-fly GPU pairwise VSWF coupling (`O(N_p N²)`
   VRAM).
+- J. Markkanen & A. J. Yuffa, *Fast superposition T-matrix solution for
+  clusters with arbitrarily-shaped constituent particles*, JQSRT **189**,
+  181–188 (2017),
+  [doi:10.1016/j.jqsrt.2016.11.004](https://doi.org/10.1016/j.jqsrt.2016.11.004)
+  — diagonal plane-wave MLFMA (`linear_solver = :mlfma`) and large-cluster
+  plane-wave orientation averaging (`cluster_scattering_properties`).
 
 **Standard HDF5 T-matrix data format** (`export_tmatrix`, `load_tmatrix`)
 
