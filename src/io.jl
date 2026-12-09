@@ -297,6 +297,14 @@ function _solver_computation_spec(slv::SurfaceIntegral, ::AbstractTransitionMatr
     return (; method = "SIE, Normalized Müller Surface Integral Equation", params)
 end
 
+function _solver_computation_spec(slv::ClusterTMatrix, 𝐓::AbstractTransitionMatrix)
+    params = Pair{String, Any}[
+        "nmax" => Int64(order(𝐓)),
+        "linear_solver" => String(slv.linear_solver),
+    ]
+    return (; method = "MSTM, Multi-Particle Cluster T-Matrix", params)
+end
+
 function _solver_computation_spec(slv::AdaptiveSurfaceIntegral, 𝐓::AbstractTransitionMatrix)
     params = Pair{String, Any}[
         "nmax" => Int64(order(𝐓)),
