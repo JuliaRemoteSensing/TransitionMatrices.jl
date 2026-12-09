@@ -614,8 +614,10 @@ struct _ClusterFMMAction
     leaf_ids::Vector{Int}
     postorder::Vector{Int}          # leaves -> root (for M2M upward pass)
     preorder::Vector{Int}           # root -> leaves (for L2L downward pass)
-    m2m_monomer::Vector{_FactoredTranslator}          # monomer i -> its leaf center
-    m2m_child::Dict{Int, _FactoredTranslator}         # child box -> parent box
+    active_up::BitVector            # boxes needed along upward M2M paths to M2L sources
+    active_dn::BitVector            # boxes needed along downward L2L paths from M2L targets
+    m2m_monomer::Dict{Int, _FactoredTranslator}       # monomer i -> its leaf center (if active_up || active_dn)
+    m2m_child::Dict{Int, _FactoredTranslator}         # child box -> parent box (if active_up || active_dn)
     m2l_tr::Dict{Tuple{Int, Int}, _FactoredTranslator} # unordered {b1 < b2} -> r_{b1} - r_{b2}
     near_pairs::Vector{Vector{Int}}                   # near monomer j list per target monomer i
     near_tr::Dict{Tuple{Int, Int}, _FactoredTranslator} # unordered {i < j} -> r_i - r_j
@@ -628,6 +630,7 @@ function _build_cluster_fmm(ops::Vector{_MonomerOp}, ranges::Vector{UnitRange{In
     Np = length(ops)
     orders = [op.N for op in ops]
     nodes, root_id = _build_cluster_octree(positions, radii, orders, k; leaf_size, eta)
+    n_boxes = length(nodes)
 
     # Preorder / postorder traversals
     preorder = Int[]
@@ -643,8 +646,33 @@ function _build_cluster_fmm(ops::Vector{_MonomerOp}, ranges::Vector{UnitRange{In
     leaf_ids = [id for id in preorder if isempty(nodes[id].children)]
     has_far = any(nd -> !isempty(nd.far_boxes), nodes)
 
-    # Precompute M2M/L2L/M2L translators ONLY when the tree actually has far box pairs
+    # Mark ONLY boxes on paths feeding M2L sources (active_up) or receiving M2L targets (active_dn)
+    # so unused internal/root boxes (e.g. a giant root with no far interactions) never build translators!
+    active_up = falses(n_boxes)
+    active_dn = falses(n_boxes)
     if has_far
+        for node in nodes
+            isempty(node.far_boxes) && continue
+            active_dn[node.id] = true
+            for src_id in node.far_boxes
+                active_up[src_id] = true
+            end
+        end
+        # Propagate top-down: if a box needs multipoles (active_up) or receives locals (active_dn),
+        # all of its descendants participate in M2M / L2L!
+        for id in preorder
+            if active_up[id]
+                for cid in nodes[id].children
+                    active_up[cid] = true
+                end
+            end
+            if active_dn[id]
+                for cid in nodes[id].children
+                    active_dn[cid] = true
+                end
+            end
+        end
+
         monomer_leaf = Vector{Int}(undef, Np)
         for lid in leaf_ids
             for i in nodes[lid].monomers
@@ -652,14 +680,20 @@ function _build_cluster_fmm(ops::Vector{_MonomerOp}, ranges::Vector{UnitRange{In
             end
         end
 
-        m2m_monomer = Vector{_FactoredTranslator}(undef, Np)
-        Threads.@threads for i in 1:Np
+        active_monomers = [i for i in 1:Np if active_up[monomer_leaf[i]] || active_dn[monomer_leaf[i]]]
+        m2m_mon_list = Vector{Pair{Int, _FactoredTranslator}}(undef, length(active_monomers))
+        Threads.@threads for idx in eachindex(active_monomers)
+            i = active_monomers[idx]
             lid = monomer_leaf[i]
-            m2m_monomer[i] = _build_factored_translator(
+            m2m_mon_list[idx] = i => _build_factored_translator(
                 nodes[lid].center - positions[i], k, nodes[lid].order, ops[i].N; kind = :regular)
         end
+        m2m_monomer = Dict{Int, _FactoredTranslator}(m2m_mon_list)
 
-        child_ids = [id for id in preorder if nodes[id].parent != 0]
+        # Only build child <-> parent translators where BOTH child and parent are active on that pass!
+        child_ids = [id for id in preorder if nodes[id].parent != 0 &&
+                     ((active_up[id] && active_up[nodes[id].parent]) ||
+                      (active_dn[id] && active_dn[nodes[id].parent]))]
         m2m_child_list = Vector{Pair{Int, _FactoredTranslator}}(undef, length(child_ids))
         Threads.@threads for idx in eachindex(child_ids)
             cid = child_ids[idx]
@@ -687,7 +721,7 @@ function _build_cluster_fmm(ops::Vector{_MonomerOp}, ranges::Vector{UnitRange{In
         end
         m2l_tr = Dict{Tuple{Int, Int}, _FactoredTranslator}(m2l_list)
     else
-        m2m_monomer = _FactoredTranslator[]
+        m2m_monomer = Dict{Int, _FactoredTranslator}()
         m2m_child = Dict{Int, _FactoredTranslator}()
         m2l_tr = Dict{Tuple{Int, Int}, _FactoredTranslator}()
     end
@@ -748,7 +782,7 @@ function _build_cluster_fmm(ops::Vector{_MonomerOp}, ranges::Vector{UnitRange{In
     precond = _ClusterLeafPrecond(leaf_monomers, ranges, leaf_lu)
 
     return _ClusterFMMAction(has_far, ops, ranges, nodes, root_id, leaf_ids, postorder, preorder,
-        m2m_monomer, m2m_child, m2l_tr, near_pairs, near_tr, precond)
+        active_up, active_dn, m2m_monomer, m2m_child, m2l_tr, near_pairs, near_tr, precond)
 end
 
 function (fmm::_ClusterFMMAction)(P::AbstractMatrix{ComplexF64})
@@ -757,10 +791,12 @@ function (fmm::_ClusterFMMAction)(P::AbstractMatrix{ComplexF64})
     box_dim(id) = 2 * fmm.nodes[id].order * (fmm.nodes[id].order + 2)
 
     locals = if fmm.has_far
-        # 1. Upward M2M pass (monomers -> leaves -> internal boxes)
-        mpoles = [zeros(ComplexF64, box_dim(id), K) for id in 1:n_boxes]
+        # 1. Upward M2M pass (only active_up boxes!)
+        mpoles = [fmm.active_up[id] ? zeros(ComplexF64, box_dim(id), K) : Matrix{ComplexF64}(undef, 0, 0)
+                  for id in 1:n_boxes]
         Threads.@threads for li in eachindex(fmm.leaf_ids)
             lid = fmm.leaf_ids[li]
+            fmm.active_up[lid] || continue
             M_box = mpoles[lid]
             for i in fmm.nodes[lid].monomers
                 _apply_factored_translator!(M_box, fmm.m2m_monomer[i], view(P, fmm.ranges[i], :);
@@ -768,17 +804,20 @@ function (fmm::_ClusterFMMAction)(P::AbstractMatrix{ComplexF64})
             end
         end
         for id in fmm.postorder
+            fmm.active_up[id] || continue
             node = fmm.nodes[id]
             isempty(node.children) && continue
             M_box = mpoles[id]
             for cid in node.children
+                fmm.active_up[cid] || continue
                 _apply_factored_translator!(M_box, fmm.m2m_child[cid], mpoles[cid];
                     reverse_dir = false)
             end
         end
 
         # 2. M2L box-to-box far translations (parallel over target boxes)
-        locs = [zeros(ComplexF64, box_dim(id), K) for id in 1:n_boxes]
+        locs = [fmm.active_dn[id] ? zeros(ComplexF64, box_dim(id), K) : Matrix{ComplexF64}(undef, 0, 0)
+                for id in 1:n_boxes]
         Threads.@threads for id in 1:n_boxes
             node = fmm.nodes[id]
             isempty(node.far_boxes) && continue
@@ -794,12 +833,14 @@ function (fmm::_ClusterFMMAction)(P::AbstractMatrix{ComplexF64})
             end
         end
 
-        # 3. Downward L2L pass (root -> internal boxes -> leaves)
+        # 3. Downward L2L pass (only active_dn boxes!)
         for id in fmm.preorder
+            fmm.active_dn[id] || continue
             node = fmm.nodes[id]
             isempty(node.children) && continue
             L_parent = locs[id]
             for cid in node.children
+                fmm.active_dn[cid] || continue
                 _apply_factored_translator!(locs[cid], fmm.m2m_child[cid], L_parent;
                     reverse_dir = true)
             end
@@ -816,7 +857,7 @@ function (fmm::_ClusterFMMAction)(P::AbstractMatrix{ComplexF64})
         for i in fmm.nodes[lid].monomers
             rg_i = fmm.ranges[i]
             H_i = zeros(ComplexF64, length(rg_i), K)
-            if locals !== nothing
+            if locals !== nothing && fmm.active_dn[lid]
                 _apply_factored_translator!(H_i, fmm.m2m_monomer[i], locals[lid];
                     reverse_dir = true)
             end
@@ -988,12 +1029,15 @@ Supports `:lu` (direct exact solve), matrix-free `O(N³)` Rotation–Axial–Rot
 `:gmres` (exact pairwise operator to `gmres_tol`), MSTM v4 octree multilevel
 `:fmm` (requires explicit circumscribing `radii`; far pairs use finite-order box
 expansions whose truncation accuracy is controlled by `fmm_eta` independently of
-`gmres_tol`), and `:auto` selection, as well as GPU acceleration via
-`backend = gpu_backend(...)` (`:gmres`, Float64 `:fmm`, `:auto`) and MPI
-RHS-column parallelism via `dist`. When `gmres_tol = nothing` (default),
-automatically selects `1e-8` on `Float64` backends and `1e-5` on `Float32`
-backends (e.g. Metal). When `strict = true`, throws an error if any Block-GMRES
-block fails to converge within `gmres_maxiter`.
+`gmres_tol`), and `:auto` selection (`:lu` on CPU for `D ≤ 600`; `:fmm` for
+`N_p > 80` on `Float64` backends when `radii` is provided, falling back to
+`:gmres` whenever `radii === nothing` or on `Float32` GPUs — whereas
+[`ClusterTMatrix`](@ref) automatically supplies `radii = rmax.(c.shapes)`).
+Supports GPU acceleration via `backend = gpu_backend(...)` (`:gmres`, Float64
+`:fmm`, `:auto`) and MPI RHS-column parallelism via `dist`. When
+`gmres_tol = nothing` (default), automatically selects `1e-8` on `Float64`
+backends and `1e-5` on `Float32` backends (e.g. Metal). When `strict = true`,
+throws an error if any Block-GMRES block fails to converge within `gmres_maxiter`.
 """
 function cluster_transition_matrix(Ts::AbstractVector{<:AbstractTransitionMatrix},
         positions::AbstractVector, λ::Real, nₘₐₓ::Integer;
@@ -1041,7 +1085,10 @@ function cluster_transition_matrix(Ts::AbstractVector{<:AbstractTransitionMatrix
             "gmres_tol = $eff_tol is tighter than the 1e-5 precision floor of Float32 backends; omit `gmres_tol` for automatic selection, pass `gmres_tol ≥ 1e-5`, or use a Float64 backend"))
     end
 
-    k = 2π / Float64(λ)
+    λ_f = Float64(λ)
+    k = 2π / λ_f
+    (isfinite(λ_f) && λ_f > 0.0 && isfinite(k) && k > 0.0) ||
+        throw(ArgumentError("λ must be finite and positive, and k = 2π/λ must be finite and positive (got λ = $λ)"))
     pos_vec = [SVector{3, Float64}(Float64(p[1]), Float64(p[2]), Float64(p[3])) for p in positions]
     # Validate distinct monomer centers on every rank before MPI partitioning
     for i in 1:Np, j in (i + 1):Np
@@ -1185,7 +1232,7 @@ function cluster_transition_matrix(Ts::AbstractVector{<:AbstractTransitionMatrix
     end
 
     if strict && (eff_solver === :gmres || eff_solver === :fmm) && Np > 1
-        fail_flag = Float64[max_res_loc > eff_tol ? 1.0 : 0.0]
+        fail_flag = Float64[!(max_res_loc ≤ eff_tol) ? 1.0 : 0.0]
         dist_allreduce!(fail_flag, +, dist)
         if fail_flag[1] > 0.0
             error("cluster_transition_matrix Block-GMRES failed to reach gmres_tol = $eff_tol within $gmres_maxiter iterations (local max residual = $max_res_loc)")
@@ -1416,6 +1463,35 @@ end
         [SVector(-1000.0, 0.0, 0.0), SVector(1000.0, 0.0, 0.0)], λ, 1;
         radii = SVector(0.5, 0.5), linear_solver = :fmm, fmm_leaf_size = 4, backend = bk64)
     @test norm(T_far2_ka.container .- T_far2.container) / norm(T_far2.container) < 1e-12
+
+    # Asymmetric 4-sphere tree ({0, 2, 3, 5}, fmm_leaf_size = 1): verifies directed M2L edges (no double counting)
+    pos_asym = [SVector(0.0, 0.0, 0.0), SVector(2.0, 0.0, 0.0),
+                SVector(3.0, 0.0, 0.0), SVector(5.0, 0.0, 0.0)]
+    T_s3 = MieTransitionMatrix{ComplexF64, 3}(0.4, 1.5 + 0.01im)
+    T_as_cpu = cluster_transition_matrix(fill(T_s3, 4), pos_asym, λ, 5;
+        radii = fill(0.4, 4), linear_solver = :fmm, fmm_leaf_size = 1, fmm_eta = 1.25)
+    T_as_ka  = cluster_transition_matrix(fill(T_s3, 4), pos_asym, λ, 5;
+        radii = fill(0.4, 4), linear_solver = :fmm, fmm_leaf_size = 1, fmm_eta = 1.25, backend = bk64)
+    @test norm(T_as_ka.container .- T_as_cpu.container) / norm(T_as_cpu.container) < 1e-10
+
+    # Distant 2-monomer cluster with fmm_leaf_size = 1: leaves interact directly, root M2M/L2L is pruned!
+    T_far_leaf1 = cluster_transition_matrix([T_s, T_s],
+        [SVector(-1000.0, 0.0, 0.0), SVector(1000.0, 0.0, 0.0)], λ, 1;
+        radii = SVector(0.5, 0.5), linear_solver = :fmm, fmm_leaf_size = 1)
+    T_far_leaf1_ka = cluster_transition_matrix([T_s, T_s],
+        [SVector(-1000.0, 0.0, 0.0), SVector(1000.0, 0.0, 0.0)], λ, 1;
+        radii = SVector(0.5, 0.5), linear_solver = :fmm, fmm_leaf_size = 1, backend = bk64)
+    @test norm(T_far_leaf1_ka.container .- T_far_leaf1.container) / norm(T_far_leaf1.container) < 1e-12
+
+    # Float32 axial overflow detection (order-12 close monomers overflow Float32)
+    T_o12 = MieTransitionMatrix{ComplexF64, 12}(0.10, 1.5 + 0.0im)
+    @test_throws ArgumentError cluster_transition_matrix([T_o12, T_o12],
+        [SVector(0.0, 0.0, 0.0), SVector(0.25, 0.0, 0.0)], λ, 2;
+        linear_solver = :gmres, backend = bk32)
+
+    # Non-finite / non-positive wavelength rejection
+    @test_throws ArgumentError cluster_transition_matrix([T_s, T_s], pos2, Inf, 2)
+    @test_throws ArgumentError cluster_transition_matrix([T_s, T_s], pos2, 0.0, 2)
 
     # Strict mode rejects unconverged GMRES
     @test_throws ErrorException cluster_transition_matrix([T_s, T_s], pos2, λ, 3;

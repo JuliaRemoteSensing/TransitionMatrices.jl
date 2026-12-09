@@ -745,7 +745,8 @@ Parameters:
 """
 function scattering_matrix(𝐓::AbstractTransitionMatrix, λ, θs::AbstractVector;
         full::Bool = false)
-    coeffs = expansion_coefficients(𝐓, λ; full = full)
+    # Preserve keyword-free dispatch to specialized O(N³) AxisymmetricTransitionMatrix path
+    coeffs = full ? expansion_coefficients(𝐓, λ; full = true) : expansion_coefficients(𝐓, λ)
     return scattering_matrix(coeffs..., θs)
 end
 
