@@ -373,9 +373,9 @@ function vswf_translation_matrix(r_vec, k::Real, n_dst::Integer, n_src::Integer;
 end
 
 
-const _CLUSTER_WIG_LOCK = ReentrantLock()
-
 # Precompute compact lab-frame Gaunt translation tables (cA, cB) for monomer orders <= N_max.
+# Uses the shared process-wide `_WIGXJPF_LOCK` so concurrent `expansion_coefficients` calls
+# cannot race on Wigxjpf's global table.
 # Returns (cA, cB, p0_A, cnt_A, p0_B, cnt_B) where:
 #   cA[t, i, j] multiplies h_p^{(1)}(kd) * Ybar_corr(p, m - μ) at p = p0_A[i,j] + 2*(t-1)
 #   cB[t, i, j] multiplies h_p^{(1)}(kd) * Ybar_corr(p, m - μ) at p = p0_B[i,j] + 2*(t-1)
@@ -390,7 +390,7 @@ function _build_cluster_gaunt_tables(N_max::Int)
     p0_B = zeros(Int32, M, M)
     cnt_B = zeros(Int32, M, M)
 
-    lock(_CLUSTER_WIG_LOCK) do
+    lock(_WIGXJPF_LOCK) do
         wig_table_init(2 * (2N_max + 2), 3)
         wig_temp_init(2 * (2N_max + 2))
         try

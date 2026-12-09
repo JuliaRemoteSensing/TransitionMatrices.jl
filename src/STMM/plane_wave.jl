@@ -17,7 +17,7 @@ end
 """
     cluster_scattering_properties(Ts, positions, λ;
                                   θs = 0.0:1.0:180.0,
-                                  n_orientations = 32, n_phi_scatter = 16,
+                                  n_orientations = 32, n_phi_scatter = nothing,
                                   n_theta_quad = nothing,
                                   radii = nothing,
                                   linear_solver = :auto, gmres_tol = nothing,
@@ -36,9 +36,11 @@ over a quasi-Monte-Carlo Fibonacci sphere, composes with any cluster solver
 (`:auto`, `:lu`, `:gmres` [including SMUTHI GPU on Metal/CUDA], `:fmm`,
 `:mlfma`), and shards incident orientations across MPI ranks via `dist`.
 
-When `n_theta_quad = nothing` (default), selects `max(32, max_monomer_order + 4)`
-Gauss–Legendre polar nodes so the `Csca` and `g` integrals accurately resolve
-any monomer truncation order.
+When `n_theta_quad = nothing` or `n_phi_scatter = nothing` (defaults), sizes
+the scattered-direction polar and azimuthal quadrature from both the largest
+monomer truncation order and the cluster's electrical bounding diameter `k * D`
+so rapid inter-particle interference fringes are resolved. Pass explicit
+`n_theta_quad` / `n_phi_scatter` to override or check convergence.
 
 Returns a `NamedTuple` with fields:
 - `Cext`, `Csca`, `Cabs`, `albedo`, `g`: orientation-averaged optical scalars
@@ -51,7 +53,7 @@ function cluster_scattering_properties(Ts::AbstractVector{<:AbstractTransitionMa
         positions::AbstractVector, λ::Real;
         θs::AbstractVector{<:Real} = 0.0:1.0:180.0,
         n_orientations::Integer = 32,
-        n_phi_scatter::Integer = 16,
+        n_phi_scatter::Union{Nothing, Integer} = nothing,
         n_theta_quad::Union{Nothing, Integer} = nothing,
         radii::Union{Nothing, AbstractVector{<:Real}} = nothing,
         linear_solver::Symbol = :auto,
@@ -70,10 +72,10 @@ function cluster_scattering_properties(Ts::AbstractVector{<:AbstractTransitionMa
     Np ≥ 1 || throw(ArgumentError("cluster_scattering_properties requires at least one monomer"))
     length(positions) == Np ||
         throw(ArgumentError("Length of positions ($(length(positions))) must match Ts ($Np)"))
+    all(isfinite, θs) ||
+        throw(ArgumentError("θs must contain only finite angles"))
     n_or = Int(n_orientations)
-    n_psi = Int(n_phi_scatter)
     n_or ≥ 1 || throw(ArgumentError("n_orientations must be ≥ 1"))
-    n_psi ≥ 1 || throw(ArgumentError("n_phi_scatter must be ≥ 1"))
     linear_solver in (:auto, :lu, :gmres, :fmm, :mlfma) ||
         throw(ArgumentError("linear_solver must be :auto, :lu, :gmres, :fmm, or :mlfma, got :$linear_solver"))
     restart_i = Int(gmres_restart)
@@ -111,11 +113,7 @@ function cluster_scattering_properties(Ts::AbstractVector{<:AbstractTransitionMa
     k = 2π / λ_f
     (isfinite(λ_f) && λ_f > 0.0 && isfinite(k) && k > 0.0) ||
         throw(ArgumentError("λ must be finite and positive"))
-    pos_vec = [SVector{3, Float64}(Float64(p[1]), Float64(p[2]), Float64(p[3])) for p in positions]
-    for i in 1:Np, j in (i + 1):Np
-        norm(pos_vec[i] - pos_vec[j]) > 0.0 ||
-            throw(ArgumentError("Monomers $i and $j have coincident center positions"))
-    end
+    pos_vec = _validate_cluster_positions(positions)
     rads_vec = if radii !== nothing
         rv = Vector{Float64}(radii)
         length(rv) == Np || throw(ArgumentError("Length of radii must match Ts ($Np)"))
@@ -139,11 +137,21 @@ function cluster_scattering_properties(Ts::AbstractVector{<:AbstractTransitionMa
     d_tot = cur
     max_mon_N = maximum(op.N for op in ops)
 
-    # Ensure polar quadrature resolves at least monomer scattering degree 2 * max_mon_N
+    # Size default polar & azimuthal quadrature from BOTH monomer order AND cluster extent k*D
+    # (computed in O(N_p) from bounding-box diagonal) to resolve inter-monomer interference fringes!
+    xmin = minimum(p[1] for p in pos_vec); xmax = maximum(p[1] for p in pos_vec)
+    ymin = minimum(p[2] for p in pos_vec); ymax = maximum(p[2] for p in pos_vec)
+    zmin = minimum(p[3] for p in pos_vec); zmax = maximum(p[3] for p in pos_vec)
+    D_cl = hypot(xmax - xmin, ymax - ymin, zmax - zmin) +
+           (rads_vec === nothing ? 0.0 : 2.0 * maximum(rads_vec))
+    kD = k * D_cl
+
     min_tq = max(4, max_mon_N + 1)
-    n_tq = n_theta_quad === nothing ? max(32, max_mon_N + 4) : Int(n_theta_quad)
+    n_tq = n_theta_quad === nothing ? max(32, max_mon_N + 4, ceil(Int, 2.0 * kD + 8.0)) : Int(n_theta_quad)
     n_tq ≥ min_tq || throw(ArgumentError(
         "n_theta_quad ($n_tq) must be ≥ $min_tq to accurately integrate monomer order $max_mon_N"))
+    n_psi = n_phi_scatter === nothing ? max(16, ceil(Int, kD + 8.0)) : Int(n_phi_scatter)
+    n_psi ≥ 1 || throw(ArgumentError("n_phi_scatter must be ≥ 1"))
 
     eff_solver = if linear_solver === :auto
         if !(backend isa KABackend) && d_tot ≤ 600
@@ -201,10 +209,11 @@ function cluster_scattering_properties(Ts::AbstractVector{<:AbstractTransitionMa
     n_θ_all = length(θ_all)
     ψs = [(j - 1) * 2π / n_psi for j in 1:n_psi]
 
-    # Bound per-orientation far-field pattern scratch to <= 16 MiB even for high-order monomers
+    # Bound per-orientation far-field pattern scratch strictly <= 16 MiB by tiling flattened (iθ, iψ) dirs
     max_dim = 2 * max_mon_N * (max_mon_N + 2)
-    bytes_per_θ = 2 * n_psi * max_dim * sizeof(ComplexF64)
-    θ_tile = clamp(fld(16 * 1024 * 1024, max(1, bytes_per_θ)), 1, max(1, n_θ_all))
+    n_dir_total = n_θ_all * n_psi
+    bytes_per_dir = 2 * max_dim * sizeof(ComplexF64)
+    dir_tile = clamp(fld(16 * 1024 * 1024, max(1, bytes_per_dir)), 1, max(1, n_dir_total))
 
     Cext_sum = 0.0
     Z_sum = zeros(Float64, n_θ_all, 16)
@@ -241,32 +250,31 @@ function cluster_scattering_properties(Ts::AbstractVector{<:AbstractTransitionMa
             end
             Cext_thr[a] = (2π / (k * k)) * imag(Eθ_fwd_1 + Eφ_fwd_2)
 
-            # 2. Evaluate scattered directions in bounded polar tiles (<= 16 MiB scratch)
+            # 2. Evaluate scattered directions in strictly <= 16 MiB flattened (iθ, iψ) tiles
             Za = Z_thr[a]
-            for θ_first in 1:θ_tile:n_θ_all
-                θ_last = min(θ_first + θ_tile - 1, n_θ_all)
-                n_θ_blk = θ_last - θ_first + 1
-                n_dir = n_θ_blk * n_psi
+            for d_first in 1:dir_tile:n_dir_total
+                d_last = min(d_first + dir_tile - 1, n_dir_total)
+                n_dir = d_last - d_first + 1
                 θ_sca_v = Vector{Float64}(undef, n_dir)
                 φ_sca_v = Vector{Float64}(undef, n_dir)
                 k̂_sca_v = Vector{SVector{3, Float64}}(undef, n_dir)
                 p_sca_v = Vector{SVector{3, Float64}}(undef, n_dir)
                 s_prp_v = Vector{SVector{3, Float64}}(undef, n_dir)
-                @inbounds for ii in 1:n_θ_blk
-                    st, ct = sincos(θ_all[θ_first + ii - 1])
-                    for iψ in 1:n_psi
-                        sψ, cψ = sincos(ψs[iψ])
-                        p_inc = cψ * eθ_inc + sψ * eφ_inc
-                        s_prp = -sψ * eθ_inc + cψ * eφ_inc
-                        k̂_s = ct * k̂_inc + st * p_inc
-                        p_s = -st * k̂_inc + ct * p_inc
-                        idx = (ii - 1) * n_psi + iψ
-                        k̂_sca_v[idx] = k̂_s
-                        p_sca_v[idx] = p_s
-                        s_prp_v[idx] = s_prp
-                        θ_sca_v[idx] = acos(clamp(k̂_s[3], -1.0, 1.0))
-                        φ_sca_v[idx] = atan(k̂_s[2], k̂_s[1])
-                    end
+                @inbounds for idx in 1:n_dir
+                    gidx = d_first + idx - 1
+                    iθ = fld(gidx - 1, n_psi) + 1
+                    iψ = mod(gidx - 1, n_psi) + 1
+                    st, ct = sincos(θ_all[iθ])
+                    sψ, cψ = sincos(ψs[iψ])
+                    p_inc = cψ * eθ_inc + sψ * eφ_inc
+                    s_prp = -sψ * eθ_inc + cψ * eφ_inc
+                    k̂_s = ct * k̂_inc + st * p_inc
+                    p_s = -st * k̂_inc + ct * p_inc
+                    k̂_sca_v[idx] = k̂_s
+                    p_sca_v[idx] = p_s
+                    s_prp_v[idx] = s_prp
+                    θ_sca_v[idx] = acos(clamp(k̂_s[3], -1.0, 1.0))
+                    φ_sca_v[idx] = atan(k̂_s[2], k̂_s[1])
                 end
                 Fθ_s, Fφ_s = _vswf_farfield_patterns_pts(max_mon_N, θ_sca_v, φ_sca_v)
 
@@ -287,29 +295,28 @@ function cluster_scattering_properties(Ts::AbstractVector{<:AbstractTransitionMa
                     end
                 end
 
-                @inbounds for ii in 1:n_θ_blk
-                    iθ = θ_first + ii - 1
-                    for iψ in 1:n_psi
-                        idx = (ii - 1) * n_psi + iψ
-                        sψ, cψ = sincos(ψs[iψ])
-                        _, eθ_s, eφ_s = _sph_unit_vectors(θ_sca_v[idx], φ_sca_v[idx])
-                        p_s = p_sca_v[idx]
-                        s_p = s_prp_v[idx]
-                        eθ_par = cψ * Eθ_s[idx, 1] + sψ * Eθ_s[idx, 2]
-                        eφ_par = cψ * Eφ_s[idx, 1] + sψ * Eφ_s[idx, 2]
-                        eθ_prp = -sψ * Eθ_s[idx, 1] + cψ * Eθ_s[idx, 2]
-                        eφ_prp = -sψ * Eφ_s[idx, 1] + cψ * Eφ_s[idx, 2]
-                        d_pθ = dot(p_s, eθ_s); d_pφ = dot(p_s, eφ_s)
-                        d_sθ = dot(s_p, eθ_s); d_sφ = dot(s_p, eφ_s)
-                        S_mat = SMatrix{2, 2, ComplexF64}(
-                            inv_k * (d_pθ * eθ_par + d_pφ * eφ_par),
-                            inv_k * (d_sθ * eθ_par + d_sφ * eφ_par),
-                            inv_k * (d_pθ * eθ_prp + d_pφ * eφ_prp),
-                            inv_k * (d_sθ * eθ_prp + d_sφ * eφ_prp))
-                        Z_loc = phase_matrix(S_mat)
-                        for col in 1:4, row in 1:4
-                            Za[iθ, (col - 1) * 4 + row] += Z_loc[row, col]
-                        end
+                @inbounds for idx in 1:n_dir
+                    gidx = d_first + idx - 1
+                    iθ = fld(gidx - 1, n_psi) + 1
+                    iψ = mod(gidx - 1, n_psi) + 1
+                    sψ, cψ = sincos(ψs[iψ])
+                    _, eθ_s, eφ_s = _sph_unit_vectors(θ_sca_v[idx], φ_sca_v[idx])
+                    p_s = p_sca_v[idx]
+                    s_p = s_prp_v[idx]
+                    eθ_par = cψ * Eθ_s[idx, 1] + sψ * Eθ_s[idx, 2]
+                    eφ_par = cψ * Eφ_s[idx, 1] + sψ * Eφ_s[idx, 2]
+                    eθ_prp = -sψ * Eθ_s[idx, 1] + cψ * Eθ_s[idx, 2]
+                    eφ_prp = -sψ * Eφ_s[idx, 1] + cψ * Eφ_s[idx, 2]
+                    d_pθ = dot(p_s, eθ_s); d_pφ = dot(p_s, eφ_s)
+                    d_sθ = dot(s_p, eθ_s); d_sφ = dot(s_p, eφ_s)
+                    S_mat = SMatrix{2, 2, ComplexF64}(
+                        inv_k * (d_pθ * eθ_par + d_pφ * eφ_par),
+                        inv_k * (d_sθ * eθ_par + d_sφ * eφ_par),
+                        inv_k * (d_pθ * eθ_prp + d_pφ * eφ_prp),
+                        inv_k * (d_sθ * eθ_prp + d_sφ * eφ_prp))
+                    Z_loc = phase_matrix(S_mat)
+                    for col in 1:4, row in 1:4
+                        Za[iθ, (col - 1) * 4 + row] += Z_loc[row, col]
                     end
                 end
             end
@@ -355,7 +362,7 @@ end
 function cluster_scattering_properties(c::ClusterShape, λ::Real, slv::ClusterTMatrix;
         θs::AbstractVector{<:Real} = 0.0:1.0:180.0,
         n_orientations::Integer = 32,
-        n_phi_scatter::Integer = 16,
+        n_phi_scatter::Union{Nothing, Integer} = nothing,
         n_theta_quad::Union{Nothing, Integer} = nothing,
         full::Bool = false,
         backend::AbstractComputeBackend = CPUBackend(),

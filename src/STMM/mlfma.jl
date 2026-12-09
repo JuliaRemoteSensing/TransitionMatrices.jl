@@ -118,12 +118,21 @@ function _build_cluster_mlfma(ops::Vector{_MonomerOp}, ranges::Vector{UnitRange{
         L_by_lvl[lvl] = L_lvl
     end
 
-    # Re-classify interactions with level-aligned + Rokhlin-stability admissibility:
+    # Check which levels fit within the dense leaf-pattern memory budget (<= 256 MiB)
+    max_dim = 2 * max_mon_N * (max_mon_N + 2)
+    pat_budget_bytes = 256 * 1024 * 1024
+    lvl_fits_budget = Dict{Int, Bool}()
+    for (lvl, L_lvl) in L_by_lvl
+        q_lvl = (L_lvl + 1) * (2 * L_lvl + 2)
+        lvl_fits_budget[lvl] = 2 * q_lvl * max_dim * sizeof(ComplexF64) ≤ pat_budget_bytes
+    end
+
+    # Re-classify interactions with level-aligned + Rokhlin-stability + memory admissibility:
     #   1. Always split the shallower internal box first (keeps M2L strictly same-level
-    #      without expanding unbalanced cross-level pairs into quadratic near-field!).
+    #      without expanding unbalanced cross-level pairs into quadratic near-field).
     #   2. Accept (id1, id2) as a Rokhlin MLFMA far pair ONLY when depth_of[id1] == depth_of[id2],
-    #      dist > eta_eff * (R1 + R2), AND L_by_lvl[lvl] <= _rokhlin_max_stable_order(k * dist)
-    #      (never dropping required bandwidth terms!).
+    #      dist > eta_eff * (R1 + R2), k * dist >= 1.0 (avoids sub-wavelength Hankel cancellation),
+    #      L_by_lvl[lvl] <= _rokhlin_max_stable_order(k * dist), and level patterns fit <= 256 MiB.
     for nd in nodes
         empty!(nd.far_boxes)
         empty!(nd.near_leaves)
@@ -142,10 +151,12 @@ function _build_cluster_mlfma(ops::Vector{_MonomerOp}, ranges::Vector{UnitRange{
         end
         d1 = depth_of[id1]; d2 = depth_of[id2]
         l1 = isempty(n1.children); l2 = isempty(n2.children)
-        if d1 == d2
+        if d1 == d2 && lvl_fits_budget[d1]
             dist = norm(n1.center - n2.center)
+            kd = k * dist
             if dist > eta_eff * (n1.radius + n2.radius) &&
-               L_by_lvl[d1] ≤ _rokhlin_max_stable_order(k * dist)
+               kd ≥ 1.0 &&
+               L_by_lvl[d1] ≤ _rokhlin_max_stable_order(kd)
                 push!(n1.far_boxes, id2)
                 return
             end

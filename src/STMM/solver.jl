@@ -1,5 +1,27 @@
 # ── 3. Shared Coupled Cluster Linear-System Solver ───────────────────────────
 
+# O(N_p) finite & distinct monomer-center validation (treats -0.0 and 0.0 as equal)
+function _validate_cluster_positions(positions::AbstractVector)
+    Np = length(positions)
+    pos_vec = Vector{SVector{3, Float64}}(undef, Np)
+    seen = Dict{Tuple{Float64, Float64, Float64}, Int}()
+    sizehint!(seen, Np)
+    @inbounds for i in 1:Np
+        p = positions[i]
+        x = Float64(p[1]) + 0.0
+        y = Float64(p[2]) + 0.0
+        z = Float64(p[3]) + 0.0
+        (isfinite(x) && isfinite(y) && isfinite(z)) ||
+            throw(ArgumentError("Monomer $i has non-finite center coordinates ($x, $y, $z)"))
+        key = (x, y, z)
+        prev = get(seen, key, 0)
+        prev == 0 || throw(ArgumentError("Monomers $prev and $i have coincident center positions"))
+        seen[key] = i
+        pos_vec[i] = SVector{3, Float64}(x, y, z)
+    end
+    return pos_vec
+end
+
 function _cluster_solve_rhs(ops::Vector{_MonomerOp}, ranges::Vector{UnitRange{Int}},
         pos_vec::Vector{SVector{3, Float64}}, rads_vec::Union{Nothing, Vector{Float64}},
         k::Float64, B_loc::Matrix{ComplexF64}, eff_solver::Symbol;
@@ -9,66 +31,88 @@ function _cluster_solve_rhs(ops::Vector{_MonomerOp}, ranges::Vector{UnitRange{In
     Np = length(ops)
     d_tot, my_ncols = size(B_loc)
     max_res_loc = 0.0
-    P_loc = if Np == 1 || my_ncols == 0
-        B_loc
-    elseif eff_solver === :lu
-        M = Matrix{ComplexF64}(I, d_tot, d_tot)
-        pair_list = [(i, j) for i in 1:Np for j in (i + 1):Np]
-        pair_trs = Vector{_FactoredTranslator}(undef, length(pair_list))
-        Threads.@threads for idx in eachindex(pair_list)
-            i, j = pair_list[idx]
-            pair_trs[idx] = _build_factored_translator(pos_vec[i] - pos_vec[j], k,
-                ops[i].N, ops[j].N; kind = :outgoing)
-        end
-        for (idx, (i, j)) in enumerate(pair_list)
-            tr = pair_trs[idx]
-            d_i, d_j = ops[i].dim, ops[j].dim
-            Hij = zeros(ComplexF64, d_i, d_j)
-            _apply_factored_translator!(Hij, tr, Matrix{ComplexF64}(I, d_j, d_j); reverse_dir = false)
-            _apply_monomer!(view(M, ranges[i], ranges[j]), ops[i], Hij;
-                alpha = -one(ComplexF64), beta = zero(ComplexF64))
-            Hji = zeros(ComplexF64, d_j, d_i)
-            _apply_factored_translator!(Hji, tr, Matrix{ComplexF64}(I, d_i, d_i); reverse_dir = true)
-            _apply_monomer!(view(M, ranges[j], ranges[i]), ops[j], Hji;
-                alpha = -one(ComplexF64), beta = zero(ComplexF64))
-        end
-        lu!(M) \ B_loc
-    else
-        op, precond = if eff_solver === :gmres
-            max_mon_N = maximum(op.N for op in ops)
-            if backend isa KABackend && max_mon_N ≤ 8 && Np ≥ 3
-                _ka_build_cluster_smuthi_action(backend, ops, ranges, pos_vec, k), identity
-            else
-                pair_list = [(i, j) for i in 1:Np for j in (i + 1):Np]
-                pair_entries = Vector{Pair{Tuple{Int, Int}, _FactoredTranslator}}(undef, length(pair_list))
-                Threads.@threads for idx in eachindex(pair_list)
-                    i, j = pair_list[idx]
-                    pair_entries[idx] = (i, j) => _build_factored_translator(
-                        pos_vec[i] - pos_vec[j], k, ops[i].N, ops[j].N; kind = :outgoing)
-                end
-                cpu_act = _ClusterDirectAction(ops, ranges, Dict(pair_entries))
-                (backend isa KABackend ? _ka_build_cluster_direct_action(backend, cpu_act) : cpu_act), identity
-            end
-        elseif eff_solver === :fmm
-            cpu_fmm = _build_cluster_fmm(ops, ranges, pos_vec, rads_vec::Vector{Float64}, k;
-                leaf_size = leaf_i, eta = eta_f)
-            fmm_op = backend isa KABackend ? _ka_build_cluster_fmm_action(backend, cpu_fmm) : cpu_fmm
-            fmm_op, fmm_op.precond
-        else # :mlfma
-            mlf_op = _build_cluster_mlfma(ops, ranges, pos_vec, rads_vec::Vector{Float64}, k;
-                leaf_size = leaf_i, eta = eta_f, digits = digits_i)
-            mlf_op, mlf_op.precond
-        end
+    local_err = nothing
+    P_loc = B_loc
 
-        sol = Matrix{ComplexF64}(undef, d_tot, my_ncols)
-        for first in 1:bs_i:my_ncols
-            last = min(first + bs_i - 1, my_ncols)
-            X_blk, _, res_blk = _sie_block_gmres(op, Matrix{ComplexF64}(view(B_loc, :, first:last));
-                precond = precond, restart = restart_i, maxiter = maxiter_i, tol = eff_tol)
-            max_res_loc = max(max_res_loc, res_blk)
-            sol[:, first:last] .= X_blk
+    function _run_local_solve()
+        if Np == 1 || my_ncols == 0
+            return B_loc
+        elseif eff_solver === :lu
+            M = Matrix{ComplexF64}(I, d_tot, d_tot)
+            pair_list = [(i, j) for i in 1:Np for j in (i + 1):Np]
+            pair_trs = Vector{_FactoredTranslator}(undef, length(pair_list))
+            Threads.@threads for idx in eachindex(pair_list)
+                i, j = pair_list[idx]
+                pair_trs[idx] = _build_factored_translator(pos_vec[i] - pos_vec[j], k,
+                    ops[i].N, ops[j].N; kind = :outgoing)
+            end
+            for (idx, (i, j)) in enumerate(pair_list)
+                tr = pair_trs[idx]
+                d_i, d_j = ops[i].dim, ops[j].dim
+                Hij = zeros(ComplexF64, d_i, d_j)
+                _apply_factored_translator!(Hij, tr, Matrix{ComplexF64}(I, d_j, d_j); reverse_dir = false)
+                _apply_monomer!(view(M, ranges[i], ranges[j]), ops[i], Hij;
+                    alpha = -one(ComplexF64), beta = zero(ComplexF64))
+                Hji = zeros(ComplexF64, d_j, d_i)
+                _apply_factored_translator!(Hji, tr, Matrix{ComplexF64}(I, d_i, d_i); reverse_dir = true)
+                _apply_monomer!(view(M, ranges[j], ranges[i]), ops[j], Hji;
+                    alpha = -one(ComplexF64), beta = zero(ComplexF64))
+            end
+            return lu!(M) \ B_loc
+        else
+            op, precond = if eff_solver === :gmres
+                max_mon_N = maximum(op.N for op in ops)
+                if backend isa KABackend && max_mon_N ≤ 8 && Np ≥ 3
+                    _ka_build_cluster_smuthi_action(backend, ops, ranges, pos_vec, k), identity
+                else
+                    pair_list = [(i, j) for i in 1:Np for j in (i + 1):Np]
+                    pair_entries = Vector{Pair{Tuple{Int, Int}, _FactoredTranslator}}(undef, length(pair_list))
+                    Threads.@threads for idx in eachindex(pair_list)
+                        i, j = pair_list[idx]
+                        pair_entries[idx] = (i, j) => _build_factored_translator(
+                            pos_vec[i] - pos_vec[j], k, ops[i].N, ops[j].N; kind = :outgoing)
+                    end
+                    cpu_act = _ClusterDirectAction(ops, ranges, Dict(pair_entries))
+                    (backend isa KABackend ? _ka_build_cluster_direct_action(backend, cpu_act) : cpu_act), identity
+                end
+            elseif eff_solver === :fmm
+                cpu_fmm = _build_cluster_fmm(ops, ranges, pos_vec, rads_vec::Vector{Float64}, k;
+                    leaf_size = leaf_i, eta = eta_f)
+                fmm_op = backend isa KABackend ? _ka_build_cluster_fmm_action(backend, cpu_fmm) : cpu_fmm
+                fmm_op, fmm_op.precond
+            else # :mlfma
+                mlf_op = _build_cluster_mlfma(ops, ranges, pos_vec, rads_vec::Vector{Float64}, k;
+                    leaf_size = leaf_i, eta = eta_f, digits = digits_i)
+                mlf_op, mlf_op.precond
+            end
+
+            sol = Matrix{ComplexF64}(undef, d_tot, my_ncols)
+            for first in 1:bs_i:my_ncols
+                last = min(first + bs_i - 1, my_ncols)
+                X_blk, _, res_blk = _sie_block_gmres(op, Matrix{ComplexF64}(view(B_loc, :, first:last));
+                    precond = precond, restart = restart_i, maxiter = maxiter_i, tol = eff_tol)
+                max_res_loc = max(max_res_loc, res_blk)
+                sol[:, first:last] .= X_blk
+            end
+            return sol
         end
-        sol
+    end
+
+    if dist_size(dist) > 1
+        try
+            P_loc = _run_local_solve()
+        catch err
+            local_err = err
+        end
+        # Coordinate rank-local failures across ALL ranks before any collective result gather
+        err_flag = Float64[local_err === nothing ? 0.0 : 1.0]
+        dist_allreduce!(err_flag, +, dist)
+        if err_flag[1] > 0.0
+            local_err !== nothing && throw(local_err)
+            error("Cluster solve failed on another MPI rank")
+        end
+    else
+        P_loc = _run_local_solve()
     end
 
     if strict && (eff_solver === :gmres || eff_solver === :fmm || eff_solver === :mlfma) && Np > 1
@@ -149,7 +193,8 @@ end
     ClusterTMatrix(nₘₐₓ, monomer_solver;
                    linear_solver = :auto, gmres_tol = nothing,
                    gmres_restart = 40, gmres_maxiter = 200, block_size = 16,
-                   fmm_leaf_size = 4, fmm_eta = 1.25, strict = false)
+                   fmm_leaf_size = 4, fmm_eta = 1.25, mlfma_digits = 6,
+                   strict = false)
 
 Multi-particle cluster T-matrix solver (MSTM v4-inspired) for [`ClusterShape`](@ref).
 Computes each unique constituent monomer T-matrix using `monomer_solver`
@@ -161,13 +206,18 @@ matrices directly to [`cluster_transition_matrix`](@ref).
 
 Available `linear_solver` modes:
 - `:lu`: exact dense LU factorization of `I - T H` (CPU only)
-- `:gmres`: matrix-free `O(N³)` Rotation–Axial–Rotation pairwise action +
-  Block-GMRES (CPU and GPU `KABackend`)
-- `:fmm`: MSTM v4 hierarchical octree multilevel translation (M2M → M2L → L2L)
-  with leaf Block-Jacobi preconditioned Block-GMRES (`O(N_p log N_p)`; CPU and
-  `Float64` GPU `KABackend`)
+- `:gmres`: matrix-free `O(N³)` Rotation–Axial–Rotation pairwise action on CPU
+  (and SMUTHI-style `O(N_p N²)` VRAM on-the-fly GPU coupling on `KABackend`)
+- `:fmm`: MSTM v4 hierarchical octree multilevel multipole translation
+  (M2M → M2L → L2L) with leaf Block-Jacobi preconditioned Block-GMRES
+  (`O(N_p log N_p)`; CPU and `Float64` GPU `KABackend`)
+- `:mlfma`: FaSTMM / MSTM v4 diagonal plane-wave Rokhlin MLFMA with leaf
+  Block-Jacobi preconditioned Block-GMRES (`O(L²)` diagonal M2L, controlled by
+  `mlfma_digits = 6`; `CPUBackend()` only; `ClusterShape` automatically supplies
+  monomer circumscribing radii)
 - `:auto` (default): selects `:lu` for small CPU systems (`D ≤ 600`), `:gmres`
-  for `Float32` GPUs or `N_p ≤ 80`, and `:fmm` for larger aggregates.
+  for `Float32` GPUs or `N_p ≤ 80`, and `:fmm` for larger aggregates (does not
+  auto-select `:mlfma`).
 
 When `strict = true`, throws an error if any Block-GMRES block fails to reach
 `gmres_tol` within `gmres_maxiter` iterations.
@@ -223,7 +273,7 @@ end
                               linear_solver = :auto, gmres_tol = nothing,
                               gmres_restart = 40, gmres_maxiter = 200,
                               block_size = 16, fmm_leaf_size = 4, fmm_eta = 1.25,
-                              strict = false,
+                              mlfma_digits = 6, strict = false,
                               backend = CPUBackend(),
                               dist = SerialDistribution()) -> TransitionMatrix{ComplexF64, nₘₐₓ}
 
@@ -232,14 +282,17 @@ order `nₘₐₓ` for a collection of precomputed monomer T-matrices `Ts` (any 
 `MieTransitionMatrix`, `AxisymmetricTransitionMatrix`, or general
 `TransitionMatrix`) located at 3D `positions`, at host-medium wavelength `λ`.
 
-Supports `:lu` (direct exact solve), matrix-free `O(N³)` Rotation–Axial–Rotation
-`:gmres` (exact pairwise operator to `gmres_tol`), MSTM v4 octree multilevel
-`:fmm` (requires explicit circumscribing `radii`; far pairs use finite-order box
-expansions whose truncation accuracy is controlled by `fmm_eta` independently of
-`gmres_tol`), and `:auto` selection (`:lu` on CPU for `D ≤ 600`; `:fmm` for
-`N_p > 80` on `Float64` backends when `radii` is provided, falling back to
-`:gmres` whenever `radii === nothing` or on `Float32` GPUs — whereas
-[`ClusterTMatrix`](@ref) automatically supplies `radii = rmax.(c.shapes)`).
+Supports `:lu` (direct exact solve, CPU only), matrix-free `:gmres` (exact
+pairwise operator to `gmres_tol`, with SMUTHI-style on-the-fly GPU coupling on
+`KABackend`), MSTM v4 octree multilevel multipole `:fmm` (requires explicit
+circumscribing `radii`; far pairs use finite-order box expansions controlled by
+`fmm_eta` independently of `gmres_tol`), FaSTMM diagonal plane-wave `:mlfma`
+(`CPUBackend()` only, requires explicit circumscribing `radii`, bandwidth
+controlled by `mlfma_digits = 6`; [`ClusterTMatrix`](@ref) supplies radii
+automatically from `rmax.(c.shapes)`), and `:auto` selection (`:lu` on CPU for
+`D ≤ 600`; `:fmm` for `N_p > 80` on `Float64` backends when `radii` is provided,
+falling back to `:gmres` whenever `radii === nothing` or on `Float32` GPUs;
+`:auto` does not select `:mlfma`).
 Supports GPU acceleration via `backend = gpu_backend(...)` (`:gmres`, Float64
 `:fmm`, `:auto`) and MPI RHS-column parallelism via `dist`. When
 `gmres_tol = nothing` (default), automatically selects `1e-8` on `Float64`
@@ -307,12 +360,7 @@ function cluster_transition_matrix(Ts::AbstractVector{<:AbstractTransitionMatrix
     k = 2π / λ_f
     (isfinite(λ_f) && λ_f > 0.0 && isfinite(k) && k > 0.0) ||
         throw(ArgumentError("λ must be finite and positive, and k = 2π/λ must be finite and positive (got λ = $λ)"))
-    pos_vec = [SVector{3, Float64}(Float64(p[1]), Float64(p[2]), Float64(p[3])) for p in positions]
-    # Validate distinct monomer centers on every rank before MPI partitioning
-    for i in 1:Np, j in (i + 1):Np
-        norm(pos_vec[i] - pos_vec[j]) > 0.0 ||
-            throw(ArgumentError("Monomers $i and $j have coincident center positions"))
-    end
+    pos_vec = _validate_cluster_positions(positions)
 
     rads_vec = if radii !== nothing
         rv = Vector{Float64}(radii)

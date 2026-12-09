@@ -260,13 +260,20 @@ end
     @test norm(T32_mlf.container .- T32_gm.container) / norm(T32_gm.container) < 5e-5
     @test isapprox(scattering_cross_section(T32_mlf, λ), scattering_cross_section(T32_gm, λ); rtol = 5e-5)
 
-    # Sub-wavelength pair (kd = 1, order = 5): MLFMA admissibility demotes to exact near-field (no dropped terms!)
+    # Sub-wavelength pairs: (a) kd = 1, order = 5; (b) electrically close dipole pair kd = 1e-5, order = 1
     T_o5 = mie_T(0.3, 1.5 + 0.01im, 5)
     pos_sub = [SVector(0.0, 0.0, 0.0), SVector(0.0, 0.0, 1.0)]
     T_sub_lu  = cluster_transition_matrix([T_o5, T_o5], pos_sub, λ, 6; linear_solver = :lu)
     T_sub_mlf = cluster_transition_matrix([T_o5, T_o5], pos_sub, λ, 6;
         radii = [0.3, 0.3], linear_solver = :mlfma, fmm_leaf_size = 1)
     @test norm(T_sub_mlf.container .- T_sub_lu.container) / norm(T_sub_lu.container) < 1e-7
+
+    T_dip = mie_T(2.5e-6, 1.5 + 0.01im, 1)
+    pos_dip = [SVector(0.0, 0.0, 0.0), SVector(0.0, 0.0, 1e-5)]
+    T_dip_lu  = cluster_transition_matrix([T_dip, T_dip], pos_dip, λ, 2; linear_solver = :lu)
+    T_dip_mlf = cluster_transition_matrix([T_dip, T_dip], pos_dip, λ, 2;
+        radii = [2.5e-6, 2.5e-6], linear_solver = :mlfma, fmm_leaf_size = 1)
+    @test norm(T_dip_mlf.container .- T_dip_lu.container) / norm(T_dip_lu.container) < 1e-10
 
     # Unbalanced tree (5 collinear spheres) exercises level-aligned MLFMA interaction
     pos_unb = [SVector(0.0, 0.0, 0.0), SVector(1.5, 0.0, 0.0), SVector(3.0, 0.0, 0.0),
@@ -395,8 +402,11 @@ end
     @test_throws ArgumentError cluster_scattering_properties(T4, pos4, λ; radii = [0.4], linear_solver = :fmm)
     @test_throws ArgumentError cluster_scattering_properties(T4, pos4, λ; radii = fill(-0.4, 4), linear_solver = :fmm)
     @test_throws ArgumentError cluster_scattering_properties(T4, pos4, 0.0)
+    @test_throws ArgumentError cluster_scattering_properties(T4, pos4, λ; θs = [0.0, Inf])
     @test_throws ArgumentError cluster_scattering_properties([T4[1], T4[1]],
-        [SVector(0.0, 0.0, 0.0), SVector(0.0, 0.0, 0.0)], λ)
+        [SVector(-0.0, 0.0, 0.0), SVector(0.0, 0.0, 0.0)], λ)
+    @test_throws ArgumentError cluster_scattering_properties([T4[1], T4[1]],
+        [SVector(NaN, 0.0, 0.0), SVector(1.0, 0.0, 0.0)], λ)
     @test_throws ArgumentError cluster_scattering_properties(T4, pos4, λ;
         radii = rad4, linear_solver = :mlfma, backend = bk64)
     @test_throws ArgumentError cluster_scattering_properties(T4, pos4, λ;
