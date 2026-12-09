@@ -325,15 +325,78 @@ end
         θs = [0.0, 90.0, 180.0], n_orientations = 8, n_phi_scatter = 8)
     @test res_cl.Cext > res_cl.Csca > 0.0
 
-    # 4. Validation errors (including n_theta_quad floor, overflow mlfma_digits, backend guards, strict)
+    # 4. Unbalanced 3-level MLFMA tree, Np == 1 plane-wave, :auto dispatch (d_tot > 600 & KA),
+    #    ClusterShape GPU monomer forwarding, and full validation branch coverage
+    pos_unb3 = [SVector(0.0, 0.0, 0.0), SVector(1.2, 0.0, 0.0), SVector(0.0, 1.2, 0.0),
+                SVector(1.2, 1.2, 0.0), SVector(0.6, 0.6, 1.2), SVector(10.0, 0.0, 0.0),
+                SVector(11.5, 0.0, 0.0), SVector(25.0, 0.0, 0.0)]
+    T8_u = fill(mie_T(0.35, 1.5 + 0.01im, 2), 8)
+    T8_u_lu  = cluster_transition_matrix(T8_u, pos_unb3, λ, 4; linear_solver = :lu)
+    T8_u_mlf = cluster_transition_matrix(T8_u, pos_unb3, λ, 4;
+        radii = fill(0.35, 8), linear_solver = :mlfma, fmm_leaf_size = 2)
+    T8_u_fmm = cluster_transition_matrix(T8_u, pos_unb3, λ, 4;
+        radii = fill(0.35, 8), linear_solver = :fmm, fmm_leaf_size = 2)
+    @test norm(T8_u_mlf.container .- T8_u_lu.container) / norm(T8_u_lu.container) < 1e-4
+    @test norm(T8_u_fmm.container .- T8_u_lu.container) / norm(T8_u_lu.container) < 1e-4
+
+    # Single-monomer plane-wave averaging (Np == 1) matches Mie cross sections
+    res_1 = cluster_scattering_properties([T4[1]], [SVector(0.0, 0.0, 0.0)], λ;
+        θs = [0.0, 90.0, 180.0], n_orientations = 4, n_phi_scatter = 4)
+    @test isapprox(res_1.Cext, extinction_cross_section(T4[1], λ); rtol = 1e-10)
+    @test isapprox(res_1.Csca, scattering_cross_section(T4[1], λ); rtol = 1e-10)
+
+    # :auto routing on KABackend (routes to :gmres) and ClusterShape with ConformalIITM on bk64
+    T_auto_ka = cluster_transition_matrix([T4[1], T4[2]], pos4[1:2], λ, 4;
+        linear_solver = :auto, backend = bk64)
+    @test all(isfinite, T_auto_ka.container)
+    res_auto_ka = cluster_scattering_properties([T4[1], T4[2]], pos4[1:2], λ;
+        θs = [0.0, 180.0], n_orientations = 2, n_phi_scatter = 4,
+        linear_solver = :auto, backend = bk64)
+    @test res_auto_ka.Cext > 0.0
+    cl2_ka = ClusterShape([Spheroid(0.35, 0.35, 1.5 + 0.01im), Spheroid(0.35, 0.35, 1.5 + 0.01im)],
+        [SVector(0.0, 0.0, -0.5), SVector(0.0, 0.0, 0.5)])
+    res_cl_ka = cluster_scattering_properties(cl2_ka, λ,
+        ClusterTMatrix(4, TransitionMatrices.IITM(2, 4, 8); linear_solver = :gmres);
+        θs = [0.0, 180.0], n_orientations = 2, n_phi_scatter = 4, backend = bk64)
+    @test res_cl_ka.Cext > 0.0
+    T_cl_ka = transition_matrix(cl2_ka, λ,
+        ClusterTMatrix(4, TransitionMatrices.IITM(2, 4, 8); linear_solver = :gmres); backend = bk64)
+    @test all(isfinite, T_cl_ka.container)
+
+    # :auto on CPU with d_tot > 600 routes to :gmres (without radii)
+    T_o7 = mie_T(0.4, 1.5 + 0.01im, 7) # dim = 2 * 7 * 9 = 126 -> 5 monomers = 630 > 600
+    pos5_big = [SVector(1.5 * i, 0.0, 0.0) for i in 0:4]
+    T5_auto = cluster_transition_matrix(fill(T_o7, 5), pos5_big, λ, 2; linear_solver = :auto)
+    @test all(isfinite, T5_auto.container)
+    res5_auto = cluster_scattering_properties(fill(T_o7, 5), pos5_big, λ;
+        θs = [0.0, 180.0], n_orientations = 2, n_phi_scatter = 4, linear_solver = :auto)
+    @test res5_auto.Cext > 0.0
+
+    # Validation errors (including n_theta_quad floor, overflow mlfma_digits, backend guards, strict)
+    @test_throws ArgumentError ClusterShape([Spheroid(0.4, 0.4, 1.5 + 0.0im)], pos4[1:2])
+    @test_throws ArgumentError ClusterTMatrix(4, EBCM(3, 20); mlfma_digits = 1)
+    @test_throws ArgumentError ClusterTMatrix(4, EBCM(3, 20); gmres_tol = 2.0)
+    @test_throws ArgumentError transition_matrix(cl2_ka, λ, ClusterTMatrix(4, [EBCM(2, 16)]))
+    @test_throws ArgumentError cluster_scattering_properties(cl2_ka, λ, ClusterTMatrix(4, [EBCM(2, 16)]))
     @test_throws ArgumentError cluster_transition_matrix(T16, pos16, λ, 4; linear_solver = :mlfma)
+    @test_throws ArgumentError cluster_transition_matrix(T16, pos16, λ, 4;
+        radii = [0.4], linear_solver = :fmm)
+    @test_throws ArgumentError cluster_transition_matrix(T16, pos16, λ, 4;
+        radii = fill(-0.4, 16), linear_solver = :fmm)
     @test_throws ArgumentError cluster_transition_matrix(T16, pos16, λ, 4;
         radii = r16, linear_solver = :mlfma, backend = bk64)
     @test_throws InexactError cluster_transition_matrix(T16, pos16, λ, 4;
         radii = r16, linear_solver = :mlfma, mlfma_digits = big(typemax(Int)) + 1)
     @test_throws ArgumentError cluster_scattering_properties(T4, pos4, λ; n_orientations = 0)
+    @test_throws ArgumentError cluster_scattering_properties(T4, pos4, λ; n_phi_scatter = 0)
     @test_throws ArgumentError cluster_scattering_properties(T4, pos4, λ; n_theta_quad = 4)
+    @test_throws ArgumentError cluster_scattering_properties(T4, pos4, λ; linear_solver = :bogus)
     @test_throws ArgumentError cluster_scattering_properties(T4, pos4, λ; linear_solver = :mlfma)
+    @test_throws ArgumentError cluster_scattering_properties(T4, pos4, λ; radii = [0.4], linear_solver = :fmm)
+    @test_throws ArgumentError cluster_scattering_properties(T4, pos4, λ; radii = fill(-0.4, 4), linear_solver = :fmm)
+    @test_throws ArgumentError cluster_scattering_properties(T4, pos4, 0.0)
+    @test_throws ArgumentError cluster_scattering_properties([T4[1], T4[1]],
+        [SVector(0.0, 0.0, 0.0), SVector(0.0, 0.0, 0.0)], λ)
     @test_throws ArgumentError cluster_scattering_properties(T4, pos4, λ;
         radii = rad4, linear_solver = :mlfma, backend = bk64)
     @test_throws ArgumentError cluster_scattering_properties(T4, pos4, λ;
