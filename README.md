@@ -50,9 +50,13 @@ g    = asymmetry_parameter(𝐓, 2π)
     - Spheroids, Cylinders, Chebyshev particles, and revolved super-spheroids (`SuperSpheroidRevolved`)
   - Non-axisymmetric, faceted, and internally inhomogeneous shapes (via IITM, `ConformalIITM`, `SurfaceIntegral`, and `AdaptiveSurfaceIntegral`)
     - Regular `N`-fold prisms (`Prism`), pyramid-capped bullets (`Bullet`), `SuperSpheroid`, `SuperEllipsoid`, `GaussianRandomSphere`, and two-interface `CoreShellShape`
+  - Multi-particle clusters & arbitrary non-spherical aggregates (`src/STMM/`: `ClusterShape`, `ClusterTMatrix`, `cluster_transition_matrix`, `cluster_scattering_properties`, `vswf_translation_matrix`)
+    - Exact `O(N³)` Mackowski/Chew axial recurrence, Rotation–Axial–Rotation `:gmres`, SMUTHI-style `O(N_p N²)` VRAM on-the-fly GPU coupling, MSTM v4 octree `:fmm`, FaSTMM diagonal plane-wave `:mlfma`, and Fibonacci QMC plane-wave orientation averaging
+  - Transparent solver recommendation via `recommend_solver(shape, λ; backend, rtol, explain)`
+- Portable GPU (`KernelAbstractions.jl`: Apple Metal, CUDA, AMDGPU) and distributed MPI (`MPI.jl`) extensions with zero core dependencies
 - Calculate far-field scattering properties and near-field maps using the T-Matrix
   - Cross sections, single scattering albedo (SSA), and asymmetry parameter
-  - Amplitude, phase (Mueller), and orientation-averaged scattering matrices
+  - Amplitude, phase (Mueller), and orientation-averaged scattering matrices (including full 10-element chiral matrices via `full = true`)
   - Incident, scattered, total, and internal electromagnetic near fields
 - Standard HDF5 `.tmat.h5` export and import (`export_tmatrix`, `load_tmatrix`)
   via the optional `HDF5.jl` extension (compatible with TERMS, `treams`, and the
@@ -63,6 +67,7 @@ g    = asymmetry_parameter(𝐓, 2π)
   - Analytical EBCM slices for spheroids, cylinders, and Chebyshev particles
   - Analytical fixed-geometry IITM material/wavelength slices for axisymmetric,
     n-fold, and arbitrary-shape solvers
+  - Implicit-adjoint SIE linearization (`SIELinearization`) for smooth non-axisymmetric shapes and eccentric core-shell particles
 
 Compared to existing packages, `TransitionMatrices.jl` is special in that it is generic and supports various floating-point types, e.g.:
 

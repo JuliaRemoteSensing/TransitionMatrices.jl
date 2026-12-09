@@ -429,3 +429,93 @@ gradient = round.(ForwardDiff.gradient(f, [2.0, 3.0, 1.311, 0.02, 2π]); digits 
  -45.845687597164
   -9.066448506675
 ```
+
+For smooth non-axisymmetric shapes (`GaussianRandomSphere`) and eccentric
+two-interface `CoreShellShape`, use [`SIELinearization`](@ref) — an implicit
+adjoint backend that performs a single `ComplexF64` LU factorization plus one
+forward and one adjoint solve regardless of the number of parameters.
+
+## Solver recommendation (`recommend_solver`)
+
+Not sure which solver or discretization parameters fit a given geometry and
+hardware backend? Call [`recommend_solver`](@ref) to obtain a concrete,
+inspectable [`AbstractFixedSolver`](@ref) instance (no opaque black-box wrapper):
+
+```julia
+slv, reason = recommend_solver(shape, λ; backend = CPUBackend(), rtol = 1e-4, explain = true)
+𝐓 = transition_matrix(shape, λ, slv)
+```
+
+## Multi-particle clusters / aggregates (STMM)
+
+`TransitionMatrices.jl` implements a general Superposition T-Matrix Method
+(`src/STMM/`) supporting clusters of **arbitrary monomers** (spheres,
+spheroids, hexagonal prisms, `GaussianRandomSphere`, `CoreShellShape`, and
+individually rotated or heterogeneous mixtures):
+
+```julia
+# 1. High-level ClusterShape + ClusterTMatrix (automatically deduplicates identical monomers)
+s1 = Spheroid(0.4, 0.6, 1.45 + 0.01im)
+s2 = Prism(6, 0.35, 0.5, 1.4 + 0.02im)
+cl = ClusterShape([s1, s2], [(-0.8, 0.0, 0.0), (0.8, 0.0, 0.0)])
+𝐓  = transition_matrix(cl, 2π, ClusterTMatrix(7, [EBCM(4, 32), ConformalIITM(4, 6, 10)]))
+
+# 2. Direct API with precomputed / individually rotated monomer T-matrices
+𝐓1 = rotate(transition_matrix(s1, 2π, EBCM(4, 32)), RotZYZ(0.3, 0.8, -0.5))
+𝐓2 = transition_matrix(s2, 2π, ConformalIITM(4, 6, 10))
+𝐓c = cluster_transition_matrix([𝐓1, 𝐓2], [(-0.8, 0.0, 0.0), (0.8, 0.0, 0.0)], 2π, 7;
+    linear_solver = :auto) # :lu | :gmres | :fmm | :mlfma | :auto
+
+# 3. Large-cluster plane-wave QMC orientation averaging (avoids full 2M_c × 2M_c cluster T-matrix)
+res = cluster_scattering_properties([𝐓1, 𝐓2], [(-0.8, 0.0, 0.0), (0.8, 0.0, 0.0)], 2π;
+    n_orientations = 32, full = true) # returns (; Cext, Csca, Cabs, albedo, g, F)
+```
+
+For chiral clusters or asymmetric rough particles, pass `full = true` to
+[`scattering_matrix`](@ref) or [`expansion_coefficients`](@ref) to obtain all
+10 independent Mueller matrix elements including the chiral blocks
+`F₁₃, F₁₄, F₂₃, F₂₄`.
+
+## GPU (`KernelAbstractions.jl`) and MPI (`MPI.jl`)
+
+Both GPU and distributed MPI backends are zero-core-dependency package
+extensions:
+
+```julia
+# Portable GPU acceleration (Apple Metal, NVIDIA CUDA, AMD ROCm, KA-CPU)
+using KernelAbstractions, Metal # or CUDA / AMDGPU
+bk = gpu_backend(Metal.MetalBackend())
+
+# Supported across SIE (:gmres, Float64 :mlfma), IITM, ConformalIITM, and STMM (:gmres, Float64 :fmm)
+𝐓_sie = transition_matrix(grs, λ, SurfaceIntegral(6; linear_solver = :gmres); backend = bk)
+𝐓_cl  = cluster_transition_matrix(Ts, positions, λ, 6; linear_solver = :gmres, backend = bk)
+
+# Distributed MPI parallelism (orthogonally composes with GPU backends)
+using MPI
+MPI.Init()
+dist = mpi_distribution(MPI.COMM_WORLD)
+𝐓_mpi = transition_matrix(s, λ, EBCM(12, 64); dist = dist)
+```
+
+High-order diagonal plane-wave MLFMA (`:mlfma`) and octree multipole `:fmm` on
+GPU require `Float64` precision (CUDA / AMDGPU / `KernelAbstractions.CPU()`)
+due to Hankel cancellation; on `Float32` GPUs (such as Apple Metal), use
+`linear_solver = :gmres` (which uses the cancellation-free Taylor SIE kernel
+and SMUTHI on-the-fly `O(N_p N²)` VRAM cluster kernel).
+
+## Extending `TransitionMatrices.jl` (custom shapes & solvers)
+
+External modeling packages (such as `ParticleModels.jl` and
+`BoundaryTMatrixMethods.jl`) can plug directly into `TransitionMatrices.jl`:
+
+- **Custom `AbstractShape{T, CT}`**: implement `rmin`, `rmax`,
+  `refractive_index(shape, x)`, `volume_equivalent_radius`, and optionally
+  `has_symmetric_plane` (plus `gaussquad(shape, Ng)` for axisymmetric EBCM, or
+  `radial_value` / `radial_value_and_gradient` for smooth star-shaped SIE).
+  All solvers follow Mishchenko's ``e^{-i\omega t}`` time-harmonic convention,
+  where passive absorbing media have ``\operatorname{Im}(m) \ge 0``.
+- **Custom solvers**: subtype [`AbstractFixedSolver`](@ref) and dispatch
+  `TransitionMatrices.transition_matrix(shape, λ, slv)` returning an
+  [`AbstractTransitionMatrix`](@ref) to compose automatically with
+  [`ClusterTMatrix`](@ref), [`export_tmatrix`](@ref), and all far-field /
+  near-field post-processing utilities.

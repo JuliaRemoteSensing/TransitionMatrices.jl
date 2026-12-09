@@ -6,6 +6,57 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-09
+
+### Added
+
+- **High-order Normalized Müller Surface Integral Equation (`src/SIE/`)**:
+  - `SurfaceIntegral` and `AdaptiveSurfaceIntegral` solvers, `prepare_sie` /
+    `SIEPreparation`, `GaussianRandomSphere`, and two-interface eccentric
+    `CoreShellShape` with cubed-sphere Nyström discretization, Duffy singular
+    quadrature, `:lu`, `:mixed_lu`, matrix-free Block-GMRES `:gmres`, and
+    octree diagonal plane-wave `:mlfma`.
+  - **Implicit-adjoint differentiable SIE (`SIELinearization`)**: computes exact
+    T-matrix and observable (`Csca`, `Cext`, `Cabs`, `albedo`, `g`) gradients
+    for smooth shapes (`Spheroid`, `Chebyshev`, `GaussianRandomSphere`,
+    eccentric `CoreShellShape`) with a single `ComplexF64` LU factorization plus
+    one forward and one adjoint solve regardless of parameter count.
+- **Multi-particle Superposition T-Matrix Method (`src/STMM/`)**:
+  - `ClusterShape`, `ClusterTMatrix`, `cluster_transition_matrix`,
+    `cluster_scattering_properties`, and `vswf_translation_matrix` for arbitrary
+    heterogeneous and rotated non-spherical monomers.
+  - `O(N³)` Mackowski/Chew scalar-to-vector axial recurrence, Rotation–Axial–Rotation
+    `:gmres`, MSTM v4 spatial octree multipole `:fmm` with leaf Block-Jacobi
+    preconditioning, FaSTMM diagonal plane-wave `:mlfma`, and Fibonacci QMC
+    plane-wave orientation averaging (cross-validated against official Fortran
+    MSTM v4.0.2).
+- **Portable GPU (`ext/TransitionMatricesKAExt/`) & Distributed MPI (`ext/TransitionMatricesMPIExt.jl`)**:
+  - Zero-core-dependency `KernelAbstractions.jl` backend (`gpu_backend`,
+    `KABackend`) supporting Apple Metal, NVIDIA CUDA, AMD ROCm, and KA-CPU across
+    SIE (`:gmres` and `Float64` `:mlfma`), `IITM`, `ConformalIITM`, and STMM
+    (including SMUTHI-style `O(N_p N²)` VRAM on-the-fly GPU pairwise coupling and
+    `Float64` `:fmm`).
+  - Zero-core-dependency `MPI.jl` distribution (`mpi_distribution`,
+    `MPIDistribution`) across EBCM, IITM, `ConformalIITM`, SIE, STMM, and
+    streaming `expansion_coefficients`, orthogonally composable with GPU backends.
+- **Transparent solver recommendation (`recommend_solver`)**: returns concrete,
+  inspectable `AbstractFixedSolver` instances (with optional `explain = true`)
+  for all built-in shapes, `ClusterShape`, and arbitrary external `AbstractShape`
+  implementations.
+- **Full chiral scattering matrix convenience**: `scattering_matrix(𝐓, λ, θs; full = true)`
+  returns all 10 independent Mueller elements including `F₁₃, F₁₄, F₂₃, F₂₄`,
+  backed by real 3D chiral enantiomer parity tests.
+
+### Fixed
+
+- Preserved `|k| > N` azimuthal modes and streaming memory efficiency in general
+  `expansion_coefficients` (Bi & Yang 2014).
+- Replaced raw `factorial(2sₘᵢₙ)` ratio in `wigner_d_recursion!` with an
+  overflow-free interleaved half-angle binomial product so high-order rotations
+  (`s ≥ 86`) stay finite across `Float64`, `Double64`, `Arb`, and `Dual`.
+- Added promoting constructors on `Spheroid`, `Chebyshev`, `GaussianRandomSphere`,
+  and `CoreShellShape` for single-variable `ForwardDiff.Dual` differentiation.
+
 ## [0.7.0] - 2026-12-08
 
 ### Added
