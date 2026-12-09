@@ -472,9 +472,10 @@ res = cluster_scattering_properties([𝐓1, 𝐓2], [(-0.8, 0.0, 0.0), (0.8, 0.0
 ```
 
 For chiral clusters or asymmetric rough particles, pass `full = true` to
-[`scattering_matrix`](@ref) or [`expansion_coefficients`](@ref) to obtain all
-10 independent Mueller matrix elements including the chiral blocks
-`F₁₃, F₁₄, F₂₃, F₂₄`.
+[`scattering_matrix`](@ref) to obtain all 10 independent Mueller matrix
+elements including the chiral blocks `F₁₃, F₁₄, F₂₃, F₂₄`, or pass `full = true`
+to [`expansion_coefficients`](@ref) to obtain all 10 generalized spherical
+function expansion coefficient arrays (`α₁..α₄, β₁..β₆`).
 
 ## GPU (`KernelAbstractions.jl`) and MPI (`MPI.jl`)
 
@@ -511,7 +512,8 @@ External modeling packages (such as `ParticleModels.jl` and
 - **Custom `AbstractShape{T, CT}`**: implement `rmin`, `rmax`,
   `refractive_index(shape, x)`, `volume_equivalent_radius`, and optionally
   `has_symmetric_plane` (plus `gaussquad(shape, Ng)` for axisymmetric EBCM, or
-  `radial_value` / `radial_value_and_gradient` for smooth star-shaped SIE).
+  `radial_value_and_gradient(shape, û)` — required by the cubed-sphere mesh
+  builder — for smooth star-shaped SIE).
   All solvers follow Mishchenko's ``e^{-i\omega t}`` time-harmonic convention,
   where passive absorbing media have ``\operatorname{Im}(m) \ge 0``.
 - **Custom solvers**: subtype [`AbstractFixedSolver`](@ref) and dispatch

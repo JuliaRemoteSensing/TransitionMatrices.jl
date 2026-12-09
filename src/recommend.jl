@@ -20,7 +20,8 @@ short explanation of the selection.
 Selection summary:
 - `Spheroid`: [`EBCM`](@ref) (`stable = true` `F⁺` for aspect ratio `> 2` or
   `x > 20`, classic `EBCM` otherwise).
-- `Chebyshev`, `SuperSpheroidRevolved`: [`EBCM`](@ref) (stabilized for `x > 15`).
+- `Chebyshev`, `SuperSpheroidRevolved`: [`EBCM`](@ref) (`stable = false`) for
+  `x ≤ 15`, and axisymmetric [`IITM`](@ref) for `x > 15`.
 - `Cylinder`, `Prism`, `Bullet`: [`ConformalIITM`](@ref) for faceted /
   piecewise-smooth boundaries.
 - `GaussianRandomSphere`, `CoreShellShape`: [`SurfaceIntegral`](@ref) with
@@ -93,11 +94,17 @@ function recommend_solver(shape::AbstractShape, λ::Real;
         EBCM(N, Ng; stable = use_stable),
             "Spheroid (aspect=$(round(ar; digits=2)), x=$(round(x; digits=2))): EBCM(stable=$use_stable)"
     elseif shape isa Chebyshev || shape isa SuperSpheroidRevolved
-        use_stable = x > 15.0
-        Ng = max(32, 5 * N)
-        isodd(Ng) && (Ng += 1)
-        EBCM(N, Ng; stable = use_stable),
-            "Smooth axisymmetric $(nameof(typeof(shape))) (x=$(round(x; digits=2))): EBCM(stable=$use_stable)"
+        if x ≤ 15.0
+            Ng = max(32, 5 * N)
+            isodd(Ng) && (Ng += 1)
+            EBCM(N, Ng; stable = false),
+                "Smooth axisymmetric $(nameof(typeof(shape))) (x=$(round(x; digits=2))): EBCM"
+        else
+            Nr = max(12, ceil(Int, 2.0 * x) + 6)
+            Nθ = max(32, 4 * N)
+            IITM(N, Nr, Nθ),
+                "Large axisymmetric $(nameof(typeof(shape))) (x=$(round(x; digits=2)) > 15): axisymmetric IITM"
+        end
     elseif shape isa Cylinder || shape isa Prism || shape isa Bullet
         Nr = max(6, ceil(Int, 1.5 * x) + 4)
         Nt = max(10, ceil(Int, 2.0 * N) + 4)
@@ -109,7 +116,8 @@ function recommend_solver(shape::AbstractShape, λ::Real;
         pord = max(6, nord + 2)
         n_ifaces = shape isa CoreShellShape ? 2 : 1
         n_unk = 4 * n_ifaces * 6 * sub * sub * nord * nord
-        lossless_single = (shape isa GaussianRandomSphere) && iszero(imag(shape.m))
+        lossless_single = (shape isa GaussianRandomSphere) &&
+                          real(shape.m) > 0 && iszero(imag(shape.m))
         lslv = if is_gpu
             (lossless_single && !is_fp32 && n_unk ≥ 4000) ? :mlfma : :gmres
         else
@@ -159,21 +167,29 @@ end
     @test slv_e isa EBCM && slv_e.stable
     @test scattering_cross_section(transition_matrix(s_mild, λ, slv_m), λ) > 0.0
 
-    # 2. Chebyshev -> EBCM; Cylinder / Prism / Bullet -> ConformalIITM
-    @test recommend_solver(Chebyshev(0.8, 0.1, 4, 1.5 + 0.01im), λ) isa EBCM
+    # 2. Chebyshev -> EBCM (x <= 15) / axisymmetric IITM (x > 15); Cylinder / Prism / Bullet -> ConformalIITM
+    ch_small = Chebyshev(0.8, 0.1, 4, 1.5 + 0.01im)
+    slv_ch_s = recommend_solver(ch_small, λ; nₘₐₓ = 4)
+    @test slv_ch_s isa EBCM && !slv_ch_s.stable
+    @test scattering_cross_section(transition_matrix(ch_small, λ, slv_ch_s), λ) > 0.0
+    ch_big = Chebyshev(16.0, 0.05, 4, 1.5 + 0.01im)
+    slv_ch_b = recommend_solver(ch_big, λ; nₘₐₓ = 3)
+    @test slv_ch_b isa IITM && slv_ch_b.Nφ === nothing
     @test recommend_solver(Cylinder(0.5, 1.0, 1.5 + 0.01im), λ) isa ConformalIITM
     @test recommend_solver(Prism(6, 0.4, 0.8, 1.4 + 0.01im), λ) isa ConformalIITM
     @test recommend_solver(Bullet(6, 0.4, 0.6, 0.4, 1.4 + 0.01im), λ) isa ConformalIITM
 
-    # 3. GaussianRandomSphere & CoreShellShape -> SurfaceIntegral (CPU :lu / :mlfma / :gmres, GPU :gmres / :mlfma)
+    # 3. GaussianRandomSphere & CoreShellShape -> SurfaceIntegral (CPU :lu / :mlfma / :gmres, GPU :gmres)
     grs_lossy = GaussianRandomSphere(0.8, 0.08, [(2, 0, 0.5)], 1.45 + 0.02im)
     grs_big_lossless = GaussianRandomSphere(7.0, 0.05, [(2, 0, 0.5)], 1.45 + 0.0im)
+    grs_big_neg_re = GaussianRandomSphere(7.0, 0.0, [(2, 0, 0.5)], -1.45 + 0.0im)
     grs_big_lossy = GaussianRandomSphere(7.0, 0.05, [(2, 0, 0.5)], 1.45 + 0.02im)
     cs = CoreShellShape(Spheroid(0.8, 0.8, 1.4 + 0.01im), Spheroid(0.4, 0.4, 1.6 + 0.02im))
     slv_grs = recommend_solver(grs_lossy, λ; nₘₐₓ = 3)
     @test slv_grs isa SurfaceIntegral && slv_grs.linear_solver === :lu
     @test recommend_solver(grs_lossy, λ; backend = bk32).linear_solver === :gmres
     @test recommend_solver(grs_big_lossless, λ).linear_solver === :mlfma
+    @test recommend_solver(grs_big_neg_re, λ).linear_solver === :gmres
     @test recommend_solver(grs_big_lossy, λ).linear_solver === :gmres
     @test recommend_solver(grs_big_lossless, λ; rtol = 1e-6, backend = bk64).linear_solver === :gmres
     @test recommend_solver(cs, λ) isa SurfaceIntegral
@@ -201,7 +217,10 @@ end
     TransitionMatrices.volume(p::_ExtParticle) = volume(p.inner)
     TransitionMatrices.volume_equivalent_radius(p::_ExtParticle) = volume_equivalent_radius(p.inner)
     TransitionMatrices.refractive_index(p::_ExtParticle, x) = refractive_index(p.inner, x)
-    @test recommend_solver(_ExtParticle(s_mild), λ) isa IITM
+    ext_p = _ExtParticle(Spheroid(0.4, 0.5, 1.5 + 0.01im))
+    slv_ext = recommend_solver(ext_p, λ; nₘₐₓ = 2)
+    @test slv_ext isa IITM
+    @test scattering_cross_section(transition_matrix(ext_p, λ, IITM(2, 4, 8, 8)), λ) > 0.0
 
     # 6. Validation errors
     @test_throws ArgumentError recommend_solver(s_mild, 0.0)

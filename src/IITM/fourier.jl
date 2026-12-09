@@ -234,7 +234,9 @@ function _iitm_seed_coeffs(s::AbstractShape{T, CT}, k, rₘᵢₙ, nₘₐₓ) w
             return bhmie(T, k * rₘᵢₙ, s.inner.m; nₘₐₓ = nₘₐₓ)
         end
     end
-    return bhmie(T, k * rₘᵢₙ, s.m; nₘₐₓ = nₘₐₓ)
+    m_seed = hasfield(typeof(s), :m) ? s.m :
+             refractive_index(s, SVector(zero(T), zero(T), zero(T)))
+    return bhmie(T, k * rₘᵢₙ, m_seed; nₘₐₓ = nₘₐₓ)
 end
 
 function _iitm_riccati_step(::Type{CT}, 𝐓, 𝐔, 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ, s_curr, s_ratio, degs, wri,
