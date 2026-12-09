@@ -30,11 +30,9 @@ function _vswf_farfield_patterns_grid(N::Int, θs::Vector{Float64}, φs::Vector{
     γ_n = [sqrt(Float64(2n + 1) / (4π * n * (n + 1))) for n in 1:N]
     facM_n = [(-im)^(n + 1) * γ_n[n] for n in 1:N]
     facN_n = [(-im)^n * γ_n[n] for n in 1:N]
-    eimφ = [cis(m * φ) for φ in φs, m in (-N):N] # Nφ × (2N+1)
+    eimφ = [cis(m * φ) for φ in φs, m in (-N):N]
 
     for (iθ, θ) in enumerate(θs)
-        sinθ = sin(θ)
-        # Precompute (π_mn, τ_mn) for all modes at polar angle θ
         π_vec = Vector{Float64}(undef, M)
         τ_vec = Vector{Float64}(undef, M)
         d_by_m = Vector{Vector{Float64}}(undef, 2N + 1)
@@ -97,7 +95,6 @@ function _vswf_farfield_patterns_pts(N::Int, θs::AbstractVector{Float64},
     for q in 1:Q
         θ = θs[q]
         φ = φs[q]
-        sinθ = sin(θ)
         d_by_m = Vector{Vector{Float64}}(undef, 2N + 1)
         der_by_m = Vector{Vector{Float64}}(undef, 2N + 1)
         for m in (-N):N
@@ -145,7 +142,6 @@ struct _ClusterMLFMAAction
     root_id::Int
     leaf_ids::Vector{Int}
     depth_of::Vector{Int}
-    max_depth::Int
     active_up::BitVector
     active_dn::BitVector
     levels::Dict{Int, _ClusterMLFMALevel}
@@ -154,7 +150,6 @@ struct _ClusterMLFMAAction
     interp_mats_t::Dict{Int, Vector{Matrix{ComplexF64}}}
     leaf_pat_θ::Dict{Int, Matrix{ComplexF64}}          # leaf level -> Fθ (Q_leaf × 2M)
     leaf_pat_φ::Dict{Int, Matrix{ComplexF64}}
-    monomer_leaf::Vector{Int}
     monomer_shift::Vector{Vector{ComplexF64}}          # exp(-i k ŝ · (r_i - c_leaf))
     child_shift::Dict{Int, Vector{ComplexF64}}         # exp(-i k ŝ · (c_child - c_parent))
     near_pairs::Vector{Vector{Int}}
@@ -169,18 +164,22 @@ function _cluster_mlfma_bandwidth(kR::Float64, max_mon_N::Int, digits::Int)
     return max(2 * max_mon_N + 2, L_ex, 6)
 end
 
+# Maximum stable Rokhlin Hankel degree at electrical separation kd (prevents Hankel explosion)
+@inline _rokhlin_max_stable_order(kd::Float64) =
+    max(2, floor(Int, kd + 1.8 * cbrt(max(kd, 1.0)) + 6.0))
+
+# Evaluate exact Rokhlin diagonal transfer T_L(kd, ŝ) * weights[q] for all ℓ = 0:L
+# (caller guarantees L <= _rokhlin_max_stable_order(kd) via MLFMA admissibility).
 function _rokhlin_transfer_vec(d_vec::SVector{3, Float64}, k::Float64, L::Int,
         s_hat::Vector{SVector{3, Float64}}, weights::Vector{Float64})
     d = norm(d_vec)
     d̂ = d_vec / d
     kd = k * d
-    # Cap Rokhlin sum order strictly below the Hankel explosion threshold for small kd
-    L_eff = min(L, max(2, floor(Int, kd + 1.8 * cbrt(max(kd, 1.0)) + 6.0)))
-    ψ, _ = riccatibesselj(L_eff, estimate_riccatibesselj_extra_terms(L_eff, kd), kd)
-    χ, _ = riccatibessely(L_eff, kd)
-    h_tab = Vector{ComplexF64}(undef, L_eff + 1)
+    ψ, _ = riccatibesselj(L, estimate_riccatibesselj_extra_terms(L, kd), kd)
+    χ, _ = riccatibessely(L, kd)
+    h_tab = Vector{ComplexF64}(undef, L + 1)
     h_tab[1] = (sin(kd) - im * cos(kd)) / kd
-    @inbounds for ℓ in 1:L_eff
+    @inbounds for ℓ in 1:L
         h_tab[ℓ + 1] = (ψ[ℓ] + im * χ[ℓ]) / kd
     end
     Q = length(s_hat)
@@ -191,7 +190,7 @@ function _rokhlin_transfer_vec(d_vec::SVector{3, Float64}, k::Float64, L::Int,
         P1 = u
         acc = h_tab[1] * P0 + im * 3.0 * h_tab[2] * P1
         i_pow = -1.0 + 0.0im
-        for ℓ in 2:L_eff
+        for ℓ in 2:L
             P2 = ((2ℓ - 1) * u * P1 - (ℓ - 1) * P0) / ℓ
             acc += i_pow * (2ℓ + 1) * h_tab[ℓ + 1] * P2
             P0, P1 = P1, P2
@@ -229,43 +228,79 @@ function _build_cluster_mlfma(ops::Vector{_MonomerOp}, ranges::Vector{UnitRange{
         pid = nodes[id].parent
         depth_of[id] = pid == 0 ? 0 : depth_of[pid] + 1
     end
-    max_depth = maximum(depth_of)
-    has_far = any(nd -> !isempty(nd.far_boxes), nodes)
 
-    # Promote any cross-level far box pairs on unbalanced trees into leaf near_leaves
-    # so every M2L transfer is strictly same-level.
-    function _subtree_leaves!(out::Vector{Int}, id::Int)
-        ch = nodes[id].children
-        if isempty(ch)
-            push!(out, id)
-        else
-            for c in ch
-                _subtree_leaves!(out, c)
-            end
+    # Precompute level-wise Rokhlin bandwidths across all depths so admissibility can verify
+    # that every MLFMA far pair is BOTH same-level AND stable for its full bandwidth L_lvl!
+    max_depth = maximum(depth_of)
+    L_by_lvl = Dict{Int, Int}()
+    for lvl in max_depth:-1:0
+        b_lvl = [id for id in 1:n_boxes if depth_of[id] == lvl]
+        isempty(b_lvl) && continue
+        R_max_lvl = maximum(nodes[id].radius for id in b_lvl)
+        L_lvl = _cluster_mlfma_bandwidth(k * R_max_lvl, max_mon_N, digits)
+        if haskey(L_by_lvl, lvl + 1)
+            L_lvl = max(L_lvl, L_by_lvl[lvl + 1])
         end
-        return out
+        L_by_lvl[lvl] = L_lvl
     end
-    if has_far
-        for node in nodes
-            isempty(node.far_boxes) && continue
-            same_lvl = Int[]
-            for src_id in node.far_boxes
-                if depth_of[src_id] == depth_of[node.id]
-                    push!(same_lvl, src_id)
-                else
-                    dst_leaves = _subtree_leaves!(Int[], node.id)
-                    src_leaves = _subtree_leaves!(Int[], src_id)
-                    for dl in dst_leaves, sl in src_leaves
-                        push!(nodes[dl].near_leaves, sl)
-                    end
+
+    # Re-classify interactions with level-aligned + Rokhlin-stability admissibility:
+    #   1. Always split the shallower internal box first (keeps M2L strictly same-level
+    #      without expanding unbalanced cross-level pairs into quadratic near-field!).
+    #   2. Accept (id1, id2) as a Rokhlin MLFMA far pair ONLY when depth_of[id1] == depth_of[id2],
+    #      dist > eta_eff * (R1 + R2), AND L_by_lvl[lvl] <= _rokhlin_max_stable_order(k * dist)
+    #      (never dropping required bandwidth terms!).
+    for nd in nodes
+        empty!(nd.far_boxes)
+        empty!(nd.near_leaves)
+    end
+    function _interact_mlfma(id1::Int, id2::Int)
+        n1 = nodes[id1]; n2 = nodes[id2]
+        if id1 == id2
+            if isempty(n1.children)
+                push!(n1.near_leaves, id1)
+            else
+                for c1 in n1.children, c2 in n1.children
+                    _interact_mlfma(c1, c2)
                 end
             end
-            if length(same_lvl) != length(node.far_boxes)
-                empty!(node.far_boxes)
-                append!(node.far_boxes, same_lvl)
+            return
+        end
+        d1 = depth_of[id1]; d2 = depth_of[id2]
+        l1 = isempty(n1.children); l2 = isempty(n2.children)
+        if d1 == d2
+            dist = norm(n1.center - n2.center)
+            if dist > eta_eff * (n1.radius + n2.radius) &&
+               L_by_lvl[d1] ≤ _rokhlin_max_stable_order(k * dist)
+                push!(n1.far_boxes, id2)
+                return
+            end
+        end
+        if l1 && l2
+            push!(n1.near_leaves, id2)
+        elseif d1 < d2 && !l1
+            for c1 in n1.children
+                _interact_mlfma(c1, id2)
+            end
+        elseif d2 < d1 && !l2
+            for c2 in n2.children
+                _interact_mlfma(id1, c2)
+            end
+        elseif !l1 && !l2
+            for c1 in n1.children, c2 in n2.children
+                _interact_mlfma(c1, c2)
+            end
+        elseif !l1
+            for c1 in n1.children
+                _interact_mlfma(c1, id2)
+            end
+        else
+            for c2 in n2.children
+                _interact_mlfma(id1, c2)
             end
         end
     end
+    _interact_mlfma(root_id, root_id)
 
     active_up = falses(n_boxes)
     active_dn = falses(n_boxes)
@@ -292,13 +327,6 @@ function _build_cluster_mlfma(ops::Vector{_MonomerOp}, ranges::Vector{UnitRange{
         end
     end
 
-    monomer_leaf = Vector{Int}(undef, Np)
-    for lid in leaf_ids
-        for i in nodes[lid].monomers
-            monomer_leaf[i] = lid
-        end
-    end
-
     levels = Dict{Int, _ClusterMLFMALevel}()
     interp_modes = Dict{Int, Vector{Int}}()
     interp_mats = Dict{Int, Vector{Matrix{ComplexF64}}}()
@@ -310,17 +338,6 @@ function _build_cluster_mlfma(ops::Vector{_MonomerOp}, ranges::Vector{UnitRange{
 
     if has_far
         active_lvls = sort!(unique([depth_of[id] for id in 1:n_boxes if active_up[id] || active_dn[id]]))
-        L_by_lvl = Dict{Int, Int}()
-        for lvl in reverse(active_lvls)
-            b_lvl = [id for id in 1:n_boxes if depth_of[id] == lvl && (active_up[id] || active_dn[id])]
-            R_max_lvl = maximum(nodes[id].radius for id in b_lvl)
-            L_lvl = _cluster_mlfma_bandwidth(k * R_max_lvl, max_mon_N, digits)
-            if haskey(L_by_lvl, lvl + 1)
-                L_lvl = max(L_lvl, L_by_lvl[lvl + 1])
-            end
-            L_by_lvl[lvl] = L_lvl
-        end
-
         for lvl in active_lvls
             b_lvl = [id for id in 1:n_boxes if depth_of[id] == lvl && (active_up[id] || active_dn[id])]
             L_lvl = L_by_lvl[lvl]
@@ -389,7 +406,7 @@ function _build_cluster_mlfma(ops::Vector{_MonomerOp}, ranges::Vector{UnitRange{
         end
     end
 
-    # Near-field monomer pairs & leaf Block-Jacobi preconditioner (reused verbatim from FMM)
+    # Near-field monomer pairs & leaf Block-Jacobi preconditioner
     near_pairs = [Int[] for _ in 1:Np]
     near_pair_set = Set{Tuple{Int, Int}}()
     for lid in leaf_ids
@@ -445,8 +462,8 @@ function _build_cluster_mlfma(ops::Vector{_MonomerOp}, ranges::Vector{UnitRange{
     precond = _ClusterLeafPrecond(leaf_monomers, ranges, leaf_lu)
 
     return _ClusterMLFMAAction(has_far, ops, ranges, nodes, root_id, leaf_ids, depth_of,
-        max_depth, active_up, active_dn, levels, interp_modes, interp_mats, interp_mats_t,
-        leaf_pat_θ, leaf_pat_φ, monomer_leaf, monomer_shift, child_shift, near_pairs, near_tr, precond)
+        active_up, active_dn, levels, interp_modes, interp_mats, interp_mats_t,
+        leaf_pat_θ, leaf_pat_φ, monomer_shift, child_shift, near_pairs, near_tr, precond)
 end
 
 function (mlf::_ClusterMLFMAAction)(P::AbstractMatrix{ComplexF64})
@@ -603,7 +620,90 @@ function (mlf::_ClusterMLFMAAction)(P::AbstractMatrix{ComplexF64})
     return Y
 end
 
-# ── 3. FaSTMM Large-Cluster Plane-Wave Orientation-Averaged Solver ───────────
+# ── 3. Shared Coupled Cluster Linear-System Solver ───────────────────────────
+
+function _cluster_solve_rhs(ops::Vector{_MonomerOp}, ranges::Vector{UnitRange{Int}},
+        pos_vec::Vector{SVector{3, Float64}}, rads_vec::Union{Nothing, Vector{Float64}},
+        k::Float64, B_loc::Matrix{ComplexF64}, eff_solver::Symbol;
+        eff_tol::Float64, restart_i::Int, maxiter_i::Int, bs_i::Int,
+        leaf_i::Int, eta_f::Float64, digits_i::Int, strict::Bool,
+        backend::AbstractComputeBackend, dist::AbstractDistribution)
+    Np = length(ops)
+    d_tot, my_ncols = size(B_loc)
+    max_res_loc = 0.0
+    P_loc = if Np == 1 || my_ncols == 0
+        B_loc
+    elseif eff_solver === :lu
+        M = Matrix{ComplexF64}(I, d_tot, d_tot)
+        pair_list = [(i, j) for i in 1:Np for j in (i + 1):Np]
+        pair_trs = Vector{_FactoredTranslator}(undef, length(pair_list))
+        Threads.@threads for idx in eachindex(pair_list)
+            i, j = pair_list[idx]
+            pair_trs[idx] = _build_factored_translator(pos_vec[i] - pos_vec[j], k,
+                ops[i].N, ops[j].N; kind = :outgoing)
+        end
+        for (idx, (i, j)) in enumerate(pair_list)
+            tr = pair_trs[idx]
+            d_i, d_j = ops[i].dim, ops[j].dim
+            Hij = zeros(ComplexF64, d_i, d_j)
+            _apply_factored_translator!(Hij, tr, Matrix{ComplexF64}(I, d_j, d_j); reverse_dir = false)
+            _apply_monomer!(view(M, ranges[i], ranges[j]), ops[i], Hij;
+                alpha = -one(ComplexF64), beta = zero(ComplexF64))
+            Hji = zeros(ComplexF64, d_j, d_i)
+            _apply_factored_translator!(Hji, tr, Matrix{ComplexF64}(I, d_i, d_i); reverse_dir = true)
+            _apply_monomer!(view(M, ranges[j], ranges[i]), ops[j], Hji;
+                alpha = -one(ComplexF64), beta = zero(ComplexF64))
+        end
+        lu!(M) \ B_loc
+    else
+        op, precond = if eff_solver === :gmres
+            max_mon_N = maximum(op.N for op in ops)
+            if backend isa KABackend && max_mon_N ≤ 8 && Np ≥ 3
+                _ka_build_cluster_smuthi_action(backend, ops, ranges, pos_vec, k), identity
+            else
+                pair_list = [(i, j) for i in 1:Np for j in (i + 1):Np]
+                pair_entries = Vector{Pair{Tuple{Int, Int}, _FactoredTranslator}}(undef, length(pair_list))
+                Threads.@threads for idx in eachindex(pair_list)
+                    i, j = pair_list[idx]
+                    pair_entries[idx] = (i, j) => _build_factored_translator(
+                        pos_vec[i] - pos_vec[j], k, ops[i].N, ops[j].N; kind = :outgoing)
+                end
+                cpu_act = _ClusterDirectAction(ops, ranges, Dict(pair_entries))
+                (backend isa KABackend ? _ka_build_cluster_direct_action(backend, cpu_act) : cpu_act), identity
+            end
+        elseif eff_solver === :fmm
+            cpu_fmm = _build_cluster_fmm(ops, ranges, pos_vec, rads_vec::Vector{Float64}, k;
+                leaf_size = leaf_i, eta = eta_f)
+            fmm_op = backend isa KABackend ? _ka_build_cluster_fmm_action(backend, cpu_fmm) : cpu_fmm
+            fmm_op, fmm_op.precond
+        else # :mlfma
+            mlf_op = _build_cluster_mlfma(ops, ranges, pos_vec, rads_vec::Vector{Float64}, k;
+                leaf_size = leaf_i, eta = eta_f, digits = digits_i)
+            mlf_op, mlf_op.precond
+        end
+
+        sol = Matrix{ComplexF64}(undef, d_tot, my_ncols)
+        for first in 1:bs_i:my_ncols
+            last = min(first + bs_i - 1, my_ncols)
+            X_blk, _, res_blk = _sie_block_gmres(op, Matrix{ComplexF64}(view(B_loc, :, first:last));
+                precond = precond, restart = restart_i, maxiter = maxiter_i, tol = eff_tol)
+            max_res_loc = max(max_res_loc, res_blk)
+            sol[:, first:last] .= X_blk
+        end
+        sol
+    end
+
+    if strict && (eff_solver === :gmres || eff_solver === :fmm || eff_solver === :mlfma) && Np > 1
+        fail_flag = Float64[!(max_res_loc ≤ eff_tol) ? 1.0 : 0.0]
+        dist_allreduce!(fail_flag, +, dist)
+        if fail_flag[1] > 0.0
+            error("Cluster Block-GMRES failed to reach gmres_tol = $eff_tol within $maxiter_i iterations (local max residual = $max_res_loc)")
+        end
+    end
+    return P_loc
+end
+
+# ── 4. FaSTMM Large-Cluster Plane-Wave Orientation-Averaged Solver ───────────
 
 # Quasi-Monte-Carlo Fibonacci equal-area spherical directions (θ_k, φ_k)
 function _fibonacci_sphere_angles(n_orient::Int)
@@ -623,7 +723,7 @@ end
     cluster_scattering_properties(Ts, positions, λ;
                                   θs = 0.0:1.0:180.0,
                                   n_orientations = 32, n_phi_scatter = 16,
-                                  n_theta_quad = 32,
+                                  n_theta_quad = nothing,
                                   radii = nothing,
                                   linear_solver = :auto, gmres_tol = nothing,
                                   gmres_restart = 40, gmres_maxiter = 200,
@@ -641,6 +741,10 @@ over a quasi-Monte-Carlo Fibonacci sphere, composes with any cluster solver
 (`:auto`, `:lu`, `:gmres` [including SMUTHI GPU on Metal/CUDA], `:fmm`,
 `:mlfma`), and shards incident orientations across MPI ranks via `dist`.
 
+When `n_theta_quad = nothing` (default), selects `max(32, max_monomer_order + 4)`
+Gauss–Legendre polar nodes so the `Csca` and `g` integrals accurately resolve
+any monomer truncation order.
+
 Returns a `NamedTuple` with fields:
 - `Cext`, `Csca`, `Cabs`, `albedo`, `g`: orientation-averaged optical scalars
 - `F`: `(length(θs), full ? 10 : 6)` orientation-averaged Mueller scattering
@@ -653,7 +757,7 @@ function cluster_scattering_properties(Ts::AbstractVector{<:AbstractTransitionMa
         θs::AbstractVector{<:Real} = 0.0:1.0:180.0,
         n_orientations::Integer = 32,
         n_phi_scatter::Integer = 16,
-        n_theta_quad::Integer = 32,
+        n_theta_quad::Union{Nothing, Integer} = nothing,
         radii::Union{Nothing, AbstractVector{<:Real}} = nothing,
         linear_solver::Symbol = :auto,
         gmres_tol::Union{Nothing, Real} = nothing,
@@ -673,20 +777,23 @@ function cluster_scattering_properties(Ts::AbstractVector{<:AbstractTransitionMa
         throw(ArgumentError("Length of positions ($(length(positions))) must match Ts ($Np)"))
     n_or = Int(n_orientations)
     n_psi = Int(n_phi_scatter)
-    n_tq = Int(n_theta_quad)
     n_or ≥ 1 || throw(ArgumentError("n_orientations must be ≥ 1"))
     n_psi ≥ 1 || throw(ArgumentError("n_phi_scatter must be ≥ 1"))
-    n_tq ≥ 4 || throw(ArgumentError("n_theta_quad must be ≥ 4"))
     linear_solver in (:auto, :lu, :gmres, :fmm, :mlfma) ||
         throw(ArgumentError("linear_solver must be :auto, :lu, :gmres, :fmm, or :mlfma, got :$linear_solver"))
-    gmres_restart ≥ 1 || throw(ArgumentError("gmres_restart must be ≥ 1"))
-    gmres_maxiter ≥ 1 || throw(ArgumentError("gmres_maxiter must be ≥ 1"))
-    block_size ≥ 1 || throw(ArgumentError("block_size must be ≥ 1"))
-    fmm_leaf_size ≥ 1 || throw(ArgumentError("fmm_leaf_size must be ≥ 1"))
+    restart_i = Int(gmres_restart)
+    maxiter_i = Int(gmres_maxiter)
+    bs_i = Int(block_size)
+    leaf_i = Int(fmm_leaf_size)
+    digits_i = Int(mlfma_digits)
+    restart_i ≥ 1 || throw(ArgumentError("gmres_restart must be ≥ 1"))
+    maxiter_i ≥ 1 || throw(ArgumentError("gmres_maxiter must be ≥ 1"))
+    bs_i ≥ 1 || throw(ArgumentError("block_size must be ≥ 1"))
+    leaf_i ≥ 1 || throw(ArgumentError("fmm_leaf_size must be ≥ 1"))
+    digits_i ≥ 2 || throw(ArgumentError("mlfma_digits must be ≥ 2"))
     eta_f = Float64(fmm_eta)
     (isfinite(eta_f) && eta_f ≥ 1.0) ||
         throw(ArgumentError("fmm_eta must be finite and ≥ 1.0"))
-    mlfma_digits ≥ 2 || throw(ArgumentError("mlfma_digits must be ≥ 2"))
 
     is_fp32 = backend_precision(backend) === Float32
     if backend isa KABackend && linear_solver === :lu
@@ -737,6 +844,12 @@ function cluster_scattering_properties(Ts::AbstractVector{<:AbstractTransitionMa
     d_tot = cur
     max_mon_N = maximum(op.N for op in ops)
 
+    # Ensure polar quadrature resolves at least monomer scattering degree 2 * max_mon_N
+    min_tq = max(4, max_mon_N + 1)
+    n_tq = n_theta_quad === nothing ? max(32, max_mon_N + 4) : Int(n_theta_quad)
+    n_tq ≥ min_tq || throw(ArgumentError(
+        "n_theta_quad ($n_tq) must be ≥ $min_tq to accurately integrate monomer order $max_mon_N"))
+
     eff_solver = if linear_solver === :auto
         if !(backend isa KABackend) && d_tot ≤ 600
             :lu
@@ -756,8 +869,6 @@ function cluster_scattering_properties(Ts::AbstractVector{<:AbstractTransitionMa
     n_my_or = length(my_or)
     my_ncols = 2 * n_my_or
 
-    # Assemble incident plane-wave RHS for local orientations:
-    #   A_i^{(θ,φ)}(θ_inc, φ_inc) = (-4π i) * exp(i k ŝ_inc · r_i) * [F_θ(ŝ_inc)ᴴ, F_φ(ŝ_inc)ᴴ]
     B_loc = zeros(ComplexF64, d_tot, my_ncols)
     if n_my_or > 0
         θ_my = θ_inc_all[my_or]
@@ -782,96 +893,11 @@ function cluster_scattering_properties(Ts::AbstractVector{<:AbstractTransitionMa
         end
     end
 
-    # Solve (I - T H) P_loc = B_loc reusing the exact cluster linear solvers!
-    max_res_loc = 0.0
-    P_loc = if Np == 1 || my_ncols == 0
-        B_loc
-    elseif eff_solver === :lu
-        M = Matrix{ComplexF64}(I, d_tot, d_tot)
-        pair_list = [(i, j) for i in 1:Np for j in (i + 1):Np]
-        pair_trs = Vector{_FactoredTranslator}(undef, length(pair_list))
-        Threads.@threads for idx in eachindex(pair_list)
-            i, j = pair_list[idx]
-            pair_trs[idx] = _build_factored_translator(pos_vec[i] - pos_vec[j], k,
-                ops[i].N, ops[j].N; kind = :outgoing)
-        end
-        for (idx, (i, j)) in enumerate(pair_list)
-            tr = pair_trs[idx]
-            d_i, d_j = ops[i].dim, ops[j].dim
-            Hij = zeros(ComplexF64, d_i, d_j)
-            _apply_factored_translator!(Hij, tr, Matrix{ComplexF64}(I, d_j, d_j); reverse_dir = false)
-            _apply_monomer!(view(M, ranges[i], ranges[j]), ops[i], Hij;
-                alpha = -one(ComplexF64), beta = zero(ComplexF64))
-            Hji = zeros(ComplexF64, d_j, d_i)
-            _apply_factored_translator!(Hji, tr, Matrix{ComplexF64}(I, d_i, d_i); reverse_dir = true)
-            _apply_monomer!(view(M, ranges[j], ranges[i]), ops[j], Hji;
-                alpha = -one(ComplexF64), beta = zero(ComplexF64))
-        end
-        lu!(M) \ B_loc
-    elseif eff_solver === :gmres
-        act = if backend isa KABackend && max_mon_N ≤ 8 && Np ≥ 3
-            _ka_build_cluster_smuthi_action(backend, ops, ranges, pos_vec, k)
-        else
-            pair_list = [(i, j) for i in 1:Np for j in (i + 1):Np]
-            pair_entries = Vector{Pair{Tuple{Int, Int}, _FactoredTranslator}}(undef, length(pair_list))
-            Threads.@threads for idx in eachindex(pair_list)
-                i, j = pair_list[idx]
-                pair_entries[idx] = (i, j) => _build_factored_translator(
-                    pos_vec[i] - pos_vec[j], k, ops[i].N, ops[j].N; kind = :outgoing)
-            end
-            cpu_act = _ClusterDirectAction(ops, ranges, Dict(pair_entries))
-            backend isa KABackend ? _ka_build_cluster_direct_action(backend, cpu_act) : cpu_act
-        end
-        sol = Matrix{ComplexF64}(undef, d_tot, my_ncols)
-        bs = Int(block_size)
-        for first in 1:bs:my_ncols
-            last = min(first + bs - 1, my_ncols)
-            X_blk, _, res_blk = _sie_block_gmres(act, Matrix{ComplexF64}(view(B_loc, :, first:last));
-                restart = Int(gmres_restart), maxiter = Int(gmres_maxiter), tol = eff_tol)
-            max_res_loc = max(max_res_loc, res_blk)
-            sol[:, first:last] .= X_blk
-        end
-        sol
-    elseif eff_solver === :fmm
-        cpu_fmm = _build_cluster_fmm(ops, ranges, pos_vec, rads_vec::Vector{Float64}, k;
-            leaf_size = Int(fmm_leaf_size), eta = eta_f)
-        fmm_op = backend isa KABackend ? _ka_build_cluster_fmm_action(backend, cpu_fmm) : cpu_fmm
-        sol = Matrix{ComplexF64}(undef, d_tot, my_ncols)
-        bs = Int(block_size)
-        for first in 1:bs:my_ncols
-            last = min(first + bs - 1, my_ncols)
-            X_blk, _, res_blk = _sie_block_gmres(fmm_op, Matrix{ComplexF64}(view(B_loc, :, first:last));
-                precond = fmm_op.precond, restart = Int(gmres_restart),
-                maxiter = Int(gmres_maxiter), tol = eff_tol)
-            max_res_loc = max(max_res_loc, res_blk)
-            sol[:, first:last] .= X_blk
-        end
-        sol
-    else # :mlfma
-        mlf_op = _build_cluster_mlfma(ops, ranges, pos_vec, rads_vec::Vector{Float64}, k;
-            leaf_size = Int(fmm_leaf_size), eta = eta_f, digits = Int(mlfma_digits))
-        sol = Matrix{ComplexF64}(undef, d_tot, my_ncols)
-        bs = Int(block_size)
-        for first in 1:bs:my_ncols
-            last = min(first + bs - 1, my_ncols)
-            X_blk, _, res_blk = _sie_block_gmres(mlf_op, Matrix{ComplexF64}(view(B_loc, :, first:last));
-                precond = mlf_op.precond, restart = Int(gmres_restart),
-                maxiter = Int(gmres_maxiter), tol = eff_tol)
-            max_res_loc = max(max_res_loc, res_blk)
-            sol[:, first:last] .= X_blk
-        end
-        sol
-    end
+    # Solve (I - T H) P_loc = B_loc via shared cluster linear solver helper
+    P_loc = _cluster_solve_rhs(ops, ranges, pos_vec, rads_vec, k, B_loc, eff_solver;
+        eff_tol, restart_i, maxiter_i, bs_i, leaf_i, eta_f, digits_i, strict, backend, dist)
 
-    if strict && (eff_solver === :gmres || eff_solver === :fmm || eff_solver === :mlfma) && Np > 1
-        fail_flag = Float64[!(max_res_loc ≤ eff_tol) ? 1.0 : 0.0]
-        dist_allreduce!(fail_flag, +, dist)
-        if fail_flag[1] > 0.0
-            error("cluster_scattering_properties Block-GMRES failed to reach gmres_tol = $eff_tol")
-        end
-    end
-
-    # Build combined polar evaluation list: Gauss-Legendre angles (for Csca, g) + user θs (for F)
+    # Combined polar list: Gauss-Legendre angles (for Csca, g) + user θs (for F)
     xs_q, ws_q = FastGaussQuadrature.gausslegendre(n_tq)
     θ_quad = acos.(xs_q)
     θ_user = deg2rad.(Float64.(θs))
@@ -880,7 +906,11 @@ function cluster_scattering_properties(Ts::AbstractVector{<:AbstractTransitionMa
     n_θ_all = length(θ_all)
     ψs = [(j - 1) * 2π / n_psi for j in 1:n_psi]
 
-    # Accumulate Cext (optical theorem) and Z_avg[iθ, 1..16] over local orientations × n_psi planes
+    # Bound per-orientation far-field pattern scratch to <= 16 MiB even for high-order monomers
+    max_dim = 2 * max_mon_N * (max_mon_N + 2)
+    bytes_per_θ = 2 * n_psi * max_dim * sizeof(ComplexF64)
+    θ_tile = clamp(fld(16 * 1024 * 1024, max(1, bytes_per_θ)), 1, max(1, n_θ_all))
+
     Cext_sum = 0.0
     Z_sum = zeros(Float64, n_θ_all, 16)
     inv_k = 1.0 / k
@@ -891,16 +921,15 @@ function cluster_scattering_properties(Ts::AbstractVector{<:AbstractTransitionMa
     if n_my_or > 0
         θ_my = θ_inc_all[my_or]
         φ_my = φ_inc_all[my_or]
-        # Thread-local accumulation over orientations
         Cext_thr = zeros(Float64, n_my_or)
         Z_thr = [zeros(Float64, n_θ_all, 16) for _ in 1:n_my_or]
         Threads.@threads for a in 1:n_my_or
             θi = θ_my[a]
             φi = φ_my[a]
             k̂_inc, eθ_inc, eφ_inc = _sph_unit_vectors(θi, φi)
-            P_a = view(P_loc, :, (2a - 1):(2a)) # d_tot × 2
+            P_a = view(P_loc, :, (2a - 1):(2a))
 
-            # 1. Optical theorem at forward direction k̂_inc:
+            # 1. Optical theorem at forward direction k̂_inc
             Fθ_fwd, Fφ_fwd = _vswf_farfield_patterns_pts(max_mon_N, [θi], [φi])
             Eθ_fwd_1 = zero(ComplexF64); Eφ_fwd_2 = zero(ComplexF64)
             @inbounds for i in 1:Np
@@ -917,73 +946,76 @@ function cluster_scattering_properties(Ts::AbstractVector{<:AbstractTransitionMa
             end
             Cext_thr[a] = (2π / (k * k)) * imag(Eθ_fwd_1 + Eφ_fwd_2)
 
-            # 2. Evaluate all (n_θ_all × n_psi) scattered directions in one batched call!
-            n_dir = n_θ_all * n_psi
-            θ_sca_v = Vector{Float64}(undef, n_dir)
-            φ_sca_v = Vector{Float64}(undef, n_dir)
-            k̂_sca_v = Vector{SVector{3, Float64}}(undef, n_dir)
-            p_sca_v = Vector{SVector{3, Float64}}(undef, n_dir)
-            s_prp_v = Vector{SVector{3, Float64}}(undef, n_dir)
-            @inbounds for iθ in 1:n_θ_all
-                st, ct = sincos(θ_all[iθ])
-                for iψ in 1:n_psi
-                    sψ, cψ = sincos(ψs[iψ])
-                    p_inc = cψ * eθ_inc + sψ * eφ_inc
-                    s_prp = -sψ * eθ_inc + cψ * eφ_inc
-                    k̂_s = ct * k̂_inc + st * p_inc
-                    p_s = -st * k̂_inc + ct * p_inc
-                    idx = (iθ - 1) * n_psi + iψ
-                    k̂_sca_v[idx] = k̂_s
-                    p_sca_v[idx] = p_s
-                    s_prp_v[idx] = s_prp
-                    θ_sca_v[idx] = acos(clamp(k̂_s[3], -1.0, 1.0))
-                    φ_sca_v[idx] = atan(k̂_s[2], k̂_s[1])
-                end
-            end
-            Fθ_s, Fφ_s = _vswf_farfield_patterns_pts(max_mon_N, θ_sca_v, φ_sca_v)
-
-            # Sum far-field spherical (E_θ, E_φ) across all monomers for both incident pols
-            Eθ_s = zeros(ComplexF64, n_dir, 2)
-            Eφ_s = zeros(ComplexF64, n_dir, 2)
-            for i in 1:Np
-                dim_i = ops[i].dim
-                Pi = view(P_a, ranges[i], :)
-                ri = pos_vec[i]
-                tθ = view(Fθ_s, :, 1:dim_i) * Pi
-                tφ = view(Fφ_s, :, 1:dim_i) * Pi
-                @inbounds for idx in 1:n_dir
-                    ph = cis(-k * dot(k̂_sca_v[idx], ri))
-                    Eθ_s[idx, 1] += ph * tθ[idx, 1]
-                    Eθ_s[idx, 2] += ph * tθ[idx, 2]
-                    Eφ_s[idx, 1] += ph * tφ[idx, 1]
-                    Eφ_s[idx, 2] += ph * tφ[idx, 2]
-                end
-            end
-
-            # Project onto scattering plane (p_sca, s_perp) and accumulate Mueller Z
+            # 2. Evaluate scattered directions in bounded polar tiles (<= 16 MiB scratch)
             Za = Z_thr[a]
-            @inbounds for iθ in 1:n_θ_all, iψ in 1:n_psi
-                idx = (iθ - 1) * n_psi + iψ
-                sψ, cψ = sincos(ψs[iψ])
-                _, eθ_s, eφ_s = _sph_unit_vectors(θ_sca_v[idx], φ_sca_v[idx])
-                p_s = p_sca_v[idx]
-                s_p = s_prp_v[idx]
-                # Incident basis rotation: E_far(P_par) = cψ E(1) + sψ E(2), E_far(P_perp) = -sψ E(1) + cψ E(2)
-                eθ_par = cψ * Eθ_s[idx, 1] + sψ * Eθ_s[idx, 2]
-                eφ_par = cψ * Eφ_s[idx, 1] + sψ * Eφ_s[idx, 2]
-                eθ_prp = -sψ * Eθ_s[idx, 1] + cψ * Eθ_s[idx, 2]
-                eφ_prp = -sψ * Eφ_s[idx, 1] + cψ * Eφ_s[idx, 2]
-                # Dot with (p_s, s_p)
-                d_pθ = dot(p_s, eθ_s); d_pφ = dot(p_s, eφ_s)
-                d_sθ = dot(s_p, eθ_s); d_sφ = dot(s_p, eφ_s)
-                S_mat = SMatrix{2, 2, ComplexF64}(
-                    inv_k * (d_pθ * eθ_par + d_pφ * eφ_par),
-                    inv_k * (d_sθ * eθ_par + d_sφ * eφ_par),
-                    inv_k * (d_pθ * eθ_prp + d_pφ * eφ_prp),
-                    inv_k * (d_sθ * eθ_prp + d_sφ * eφ_prp))
-                Z_loc = phase_matrix(S_mat)
-                for col in 1:4, row in 1:4
-                    Za[iθ, (col - 1) * 4 + row] += Z_loc[row, col]
+            for θ_first in 1:θ_tile:n_θ_all
+                θ_last = min(θ_first + θ_tile - 1, n_θ_all)
+                n_θ_blk = θ_last - θ_first + 1
+                n_dir = n_θ_blk * n_psi
+                θ_sca_v = Vector{Float64}(undef, n_dir)
+                φ_sca_v = Vector{Float64}(undef, n_dir)
+                k̂_sca_v = Vector{SVector{3, Float64}}(undef, n_dir)
+                p_sca_v = Vector{SVector{3, Float64}}(undef, n_dir)
+                s_prp_v = Vector{SVector{3, Float64}}(undef, n_dir)
+                @inbounds for ii in 1:n_θ_blk
+                    st, ct = sincos(θ_all[θ_first + ii - 1])
+                    for iψ in 1:n_psi
+                        sψ, cψ = sincos(ψs[iψ])
+                        p_inc = cψ * eθ_inc + sψ * eφ_inc
+                        s_prp = -sψ * eθ_inc + cψ * eφ_inc
+                        k̂_s = ct * k̂_inc + st * p_inc
+                        p_s = -st * k̂_inc + ct * p_inc
+                        idx = (ii - 1) * n_psi + iψ
+                        k̂_sca_v[idx] = k̂_s
+                        p_sca_v[idx] = p_s
+                        s_prp_v[idx] = s_prp
+                        θ_sca_v[idx] = acos(clamp(k̂_s[3], -1.0, 1.0))
+                        φ_sca_v[idx] = atan(k̂_s[2], k̂_s[1])
+                    end
+                end
+                Fθ_s, Fφ_s = _vswf_farfield_patterns_pts(max_mon_N, θ_sca_v, φ_sca_v)
+
+                Eθ_s = zeros(ComplexF64, n_dir, 2)
+                Eφ_s = zeros(ComplexF64, n_dir, 2)
+                for i in 1:Np
+                    dim_i = ops[i].dim
+                    Pi = view(P_a, ranges[i], :)
+                    ri = pos_vec[i]
+                    tθ = view(Fθ_s, :, 1:dim_i) * Pi
+                    tφ = view(Fφ_s, :, 1:dim_i) * Pi
+                    @inbounds for idx in 1:n_dir
+                        ph = cis(-k * dot(k̂_sca_v[idx], ri))
+                        Eθ_s[idx, 1] += ph * tθ[idx, 1]
+                        Eθ_s[idx, 2] += ph * tθ[idx, 2]
+                        Eφ_s[idx, 1] += ph * tφ[idx, 1]
+                        Eφ_s[idx, 2] += ph * tφ[idx, 2]
+                    end
+                end
+
+                @inbounds for ii in 1:n_θ_blk
+                    iθ = θ_first + ii - 1
+                    for iψ in 1:n_psi
+                        idx = (ii - 1) * n_psi + iψ
+                        sψ, cψ = sincos(ψs[iψ])
+                        _, eθ_s, eφ_s = _sph_unit_vectors(θ_sca_v[idx], φ_sca_v[idx])
+                        p_s = p_sca_v[idx]
+                        s_p = s_prp_v[idx]
+                        eθ_par = cψ * Eθ_s[idx, 1] + sψ * Eθ_s[idx, 2]
+                        eφ_par = cψ * Eφ_s[idx, 1] + sψ * Eφ_s[idx, 2]
+                        eθ_prp = -sψ * Eθ_s[idx, 1] + cψ * Eθ_s[idx, 2]
+                        eφ_prp = -sψ * Eφ_s[idx, 1] + cψ * Eφ_s[idx, 2]
+                        d_pθ = dot(p_s, eθ_s); d_pφ = dot(p_s, eφ_s)
+                        d_sθ = dot(s_p, eθ_s); d_sφ = dot(s_p, eφ_s)
+                        S_mat = SMatrix{2, 2, ComplexF64}(
+                            inv_k * (d_pθ * eθ_par + d_pφ * eφ_par),
+                            inv_k * (d_sθ * eθ_par + d_sφ * eφ_par),
+                            inv_k * (d_pθ * eθ_prp + d_pφ * eφ_prp),
+                            inv_k * (d_sθ * eθ_prp + d_sφ * eφ_prp))
+                        Z_loc = phase_matrix(S_mat)
+                        for col in 1:4, row in 1:4
+                            Za[iθ, (col - 1) * 4 + row] += Z_loc[row, col]
+                        end
+                    end
                 end
             end
         end
@@ -993,7 +1025,6 @@ function cluster_scattering_properties(Ts::AbstractVector{<:AbstractTransitionMa
         end
     end
 
-    # Reduce across MPI ranks
     if dist_size(dist) > 1
         c_buf = Float64[Cext_sum]
         dist_allreduce!(c_buf, +, dist)
@@ -1004,7 +1035,6 @@ function cluster_scattering_properties(Ts::AbstractVector{<:AbstractTransitionMa
     Cext = Cext_sum / n_or
     Z_avg = Z_sum ./ (n_or * n_psi)
 
-    # Integrate Csca and g on Gauss-Legendre polar grid (indices 1:n_tq)
     Csca = 0.0
     g_num = 0.0
     @inbounds for i in 1:n_tq
@@ -1016,7 +1046,6 @@ function cluster_scattering_properties(Ts::AbstractVector{<:AbstractTransitionMa
     ω = Cext == 0.0 ? 0.0 : Csca / Cext
     g_asym = Csca == 0.0 ? 0.0 : g_num / Csca
 
-    # Extract normalized Mueller scattering matrix F = (4π / Csca) * Z at user θs
     F = Matrix{Float64}(undef, n_u, length(pairs_out))
     scale_F = Csca == 0.0 ? 0.0 : 4π / Csca
     @inbounds for (k_col, (r_i, c_j)) in enumerate(pairs_out)
@@ -1032,7 +1061,7 @@ function cluster_scattering_properties(c::ClusterShape, λ::Real, slv::ClusterTM
         θs::AbstractVector{<:Real} = 0.0:1.0:180.0,
         n_orientations::Integer = 32,
         n_phi_scatter::Integer = 16,
-        n_theta_quad::Integer = 32,
+        n_theta_quad::Union{Nothing, Integer} = nothing,
         full::Bool = false,
         backend::AbstractComputeBackend = CPUBackend(),
         dist::AbstractDistribution = SerialDistribution())
@@ -1077,25 +1106,35 @@ end
     λ = 2π
     mie_T(r, m, n) = MieTransitionMatrix{ComplexF64, n}(r, m)
 
-    # 1. Diagonal plane-wave cluster :mlfma vs exact :lu on 16-sphere 3D cluster
-    pos16 = [SVector(1.5 * ix, 1.5 * iy, 1.5 * iz) for ix in 0:1, iy in 0:1, iz in 0:3][:]
-    r16 = fill(0.4, 16)
-    T16 = fill(mie_T(0.4, 1.5 + 0.01im, 3), 16)
-    T16_lu  = cluster_transition_matrix(T16, pos16, λ, 6; radii = r16, linear_solver = :lu)
-    T16_mlf = cluster_transition_matrix(T16, pos16, λ, 6; radii = r16, linear_solver = :mlfma,
-        mlfma_digits = 6, fmm_leaf_size = 4)
-    @test norm(T16_mlf.container .- T16_lu.container) / norm(T16_lu.container) < 1e-5
-    @test isapprox(scattering_cross_section(T16_mlf, λ), scattering_cross_section(T16_lu, λ); rtol = 1e-5)
+    # 1. Multilevel (3-level) diagonal plane-wave cluster :mlfma vs exact :lu
+    #    32-sphere (2×4×4) cluster with leaf_size = 2 exercises upward M2M & downward L2L resampling!
+    pos32 = [SVector(1.6 * ix, 1.6 * iy, 1.6 * iz) for ix in 0:1, iy in 0:3, iz in 0:3][:]
+    r32 = fill(0.4, 32)
+    T32 = fill(mie_T(0.4, 1.5 + 0.01im, 2), 32)
+    T32_gm  = cluster_transition_matrix(T32, pos32, λ, 5; radii = r32, linear_solver = :gmres, gmres_tol = 1e-8)
+    T32_mlf = cluster_transition_matrix(T32, pos32, λ, 5; radii = r32, linear_solver = :mlfma,
+        mlfma_digits = 5, fmm_leaf_size = 2)
+    @test norm(T32_mlf.container .- T32_gm.container) / norm(T32_gm.container) < 5e-5
+    @test isapprox(scattering_cross_section(T32_mlf, λ), scattering_cross_section(T32_gm, λ); rtol = 5e-5)
 
-    # ClusterShape + ClusterTMatrix(..., linear_solver = :mlfma) + no-far-boxes fast path
-    sp = Spheroid(0.4, 0.4, 1.5 + 0.01im)
-    cl2 = ClusterShape([sp, sp], [SVector(0.0, 0.0, -0.6), SVector(0.0, 0.0, 0.6)])
-    T2_lu  = transition_matrix(cl2, λ, ClusterTMatrix(5, EBCM(3, 24); linear_solver = :lu))
-    T2_mlf = transition_matrix(cl2, λ, ClusterTMatrix(5, EBCM(3, 24); linear_solver = :mlfma))
-    @test norm(T2_mlf.container .- T2_lu.container) / norm(T2_lu.container) < 1e-7
+    # Sub-wavelength pair (kd = 1, order = 5): MLFMA admissibility demotes to exact near-field (no dropped terms!)
+    T_o5 = mie_T(0.3, 1.5 + 0.01im, 5)
+    pos_sub = [SVector(0.0, 0.0, 0.0), SVector(0.0, 0.0, 1.0)]
+    T_sub_lu  = cluster_transition_matrix([T_o5, T_o5], pos_sub, λ, 6; linear_solver = :lu)
+    T_sub_mlf = cluster_transition_matrix([T_o5, T_o5], pos_sub, λ, 6;
+        radii = [0.3, 0.3], linear_solver = :mlfma, fmm_leaf_size = 1)
+    @test norm(T_sub_mlf.container .- T_sub_lu.container) / norm(T_sub_lu.container) < 1e-7
+
+    # Unbalanced tree (5 collinear spheres) exercises level-aligned MLFMA interaction
+    pos_unb = [SVector(0.0, 0.0, 0.0), SVector(1.5, 0.0, 0.0), SVector(3.0, 0.0, 0.0),
+               SVector(4.5, 0.0, 0.0), SVector(12.0, 0.0, 0.0)]
+    T5 = fill(mie_T(0.4, 1.5 + 0.01im, 2), 5)
+    T5_lu  = cluster_transition_matrix(T5, pos_unb, λ, 5; linear_solver = :lu)
+    T5_mlf = cluster_transition_matrix(T5, pos_unb, λ, 5;
+        radii = fill(0.4, 5), linear_solver = :mlfma, fmm_leaf_size = 1)
+    @test norm(T5_mlf.container .- T5_lu.container) / norm(T5_lu.container) < 5e-5
 
     # 2. cluster_scattering_properties (Fibonacci QMC plane-wave) vs exact cluster_transition_matrix
-    #    including chiral blocks (full = true) and exact poles θ = 0°, 180°
     pos4 = [SVector(0.0, 0.0, 0.0), SVector(0.95, 0.0, 0.0),
             SVector(0.95, 0.95, 0.45), SVector(0.15, 1.05, 1.25)]
     rad4 = [0.38, 0.44, 0.34, 0.41]
@@ -1117,8 +1156,9 @@ end
     @test isapprox(res_pw.g, g_ref; atol = 2e-3)
     @test maximum(abs, res_pw.F[:, 1] .- F_ref[:, 1]) / maximum(abs, F_ref[:, 1]) < 2e-3
 
-    # 3. cluster_scattering_properties composes with ClusterShape, :mlfma, :fmm, and KA GPU (:gmres)
+    # 3. Composition with ClusterShape, :mlfma, :fmm, and KA GPU (:gmres)
     bk64 = gpu_backend(KernelAbstractions.CPU())
+    bk32 = gpu_backend(KernelAbstractions.CPU(); precision = Float32)
     res_ka = cluster_scattering_properties(T4, pos4, λ; θs = θs, n_orientations = 16,
         n_phi_scatter = 8, linear_solver = :gmres, backend = bk64)
     res_cpu = cluster_scattering_properties(T4, pos4, λ; θs = θs, n_orientations = 16,
@@ -1127,6 +1167,9 @@ end
     @test isapprox(res_ka.Cext, res_cpu.Cext; rtol = 1e-7)
     @test isapprox(res_ka.Csca, res_cpu.Csca; rtol = 1e-7)
 
+    pos16 = [SVector(1.5 * ix, 1.5 * iy, 1.5 * iz) for ix in 0:1, iy in 0:1, iz in 0:3][:]
+    r16 = fill(0.4, 16)
+    T16 = fill(mie_T(0.4, 1.5 + 0.01im, 3), 16)
     res_mlf = cluster_scattering_properties(T16, pos16, λ; θs = [0.0, 90.0, 180.0],
         n_orientations = 8, n_phi_scatter = 8, radii = r16, linear_solver = :mlfma)
     res_fmm = cluster_scattering_properties(T16, pos16, λ; θs = [0.0, 90.0, 180.0],
@@ -1139,12 +1182,23 @@ end
         θs = [0.0, 90.0, 180.0], n_orientations = 8, n_phi_scatter = 8)
     @test res_cl.Cext > res_cl.Csca > 0.0
 
-    # 4. Validation errors
+    # 4. Validation errors (including n_theta_quad floor, overflow mlfma_digits, backend guards, strict)
     @test_throws ArgumentError cluster_transition_matrix(T16, pos16, λ, 4; linear_solver = :mlfma)
     @test_throws ArgumentError cluster_transition_matrix(T16, pos16, λ, 4;
         radii = r16, linear_solver = :mlfma, backend = bk64)
+    @test_throws InexactError cluster_transition_matrix(T16, pos16, λ, 4;
+        radii = r16, linear_solver = :mlfma, mlfma_digits = big(typemax(Int)) + 1)
     @test_throws ArgumentError cluster_scattering_properties(T4, pos4, λ; n_orientations = 0)
+    @test_throws ArgumentError cluster_scattering_properties(T4, pos4, λ; n_theta_quad = 4)
     @test_throws ArgumentError cluster_scattering_properties(T4, pos4, λ; linear_solver = :mlfma)
     @test_throws ArgumentError cluster_scattering_properties(T4, pos4, λ;
         radii = rad4, linear_solver = :mlfma, backend = bk64)
+    @test_throws ArgumentError cluster_scattering_properties(T4, pos4, λ;
+        linear_solver = :lu, backend = bk64)
+    @test_throws ArgumentError cluster_scattering_properties(T4, pos4, λ;
+        radii = rad4, linear_solver = :fmm, backend = bk32)
+    @test_throws ArgumentError cluster_scattering_properties(T4, pos4, λ;
+        linear_solver = :gmres, gmres_tol = 1e-7, backend = bk32)
+    @test_throws ErrorException cluster_scattering_properties(T4, pos4, λ;
+        n_orientations = 2, linear_solver = :gmres, gmres_tol = 1e-14, gmres_maxiter = 1, strict = true)
 end

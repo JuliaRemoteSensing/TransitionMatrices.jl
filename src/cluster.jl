@@ -1138,11 +1138,16 @@ function cluster_transition_matrix(Ts::AbstractVector{<:AbstractTransitionMatrix
     n_cl ≥ 1 || throw(ArgumentError("nₘₐₓ must be ≥ 1"))
     linear_solver in (:auto, :lu, :gmres, :fmm, :mlfma) ||
         throw(ArgumentError("linear_solver must be :auto, :lu, :gmres, :fmm, or :mlfma, got :$linear_solver"))
-    gmres_restart ≥ 1 || throw(ArgumentError("gmres_restart must be ≥ 1"))
-    gmres_maxiter ≥ 1 || throw(ArgumentError("gmres_maxiter must be ≥ 1"))
-    block_size ≥ 1 || throw(ArgumentError("block_size must be ≥ 1"))
-    fmm_leaf_size ≥ 1 || throw(ArgumentError("fmm_leaf_size must be ≥ 1"))
-    mlfma_digits ≥ 2 || throw(ArgumentError("mlfma_digits must be ≥ 2"))
+    restart_i = Int(gmres_restart)
+    maxiter_i = Int(gmres_maxiter)
+    bs_i = Int(block_size)
+    leaf_i = Int(fmm_leaf_size)
+    digits_i = Int(mlfma_digits)
+    restart_i ≥ 1 || throw(ArgumentError("gmres_restart must be ≥ 1"))
+    maxiter_i ≥ 1 || throw(ArgumentError("gmres_maxiter must be ≥ 1"))
+    bs_i ≥ 1 || throw(ArgumentError("block_size must be ≥ 1"))
+    leaf_i ≥ 1 || throw(ArgumentError("fmm_leaf_size must be ≥ 1"))
+    digits_i ≥ 2 || throw(ArgumentError("mlfma_digits must be ≥ 2"))
     eta_f = Float64(fmm_eta)
     (isfinite(eta_f) && eta_f ≥ 1.0) ||
         throw(ArgumentError("fmm_eta must be finite and ≥ 1.0 (got $fmm_eta)"))
@@ -1248,98 +1253,9 @@ function cluster_transition_matrix(Ts::AbstractVector{<:AbstractTransitionMatrix
         end
     end
 
-    # Solve (I - T H) P_loc = B_loc
-    max_res_loc = 0.0
-    P_loc = if Np == 1 || my_ncols == 0
-        B_loc
-    elseif eff_solver === :lu
-        M = Matrix{ComplexF64}(I, d_tot, d_tot)
-        pair_list = [(i, j) for i in 1:Np for j in (i + 1):Np]
-        pair_trs = Vector{_FactoredTranslator}(undef, length(pair_list))
-        Threads.@threads for idx in eachindex(pair_list)
-            i, j = pair_list[idx]
-            pair_trs[idx] = _build_factored_translator(pos_vec[i] - pos_vec[j], k,
-                ops[i].N, ops[j].N; kind = :outgoing)
-        end
-        for (idx, (i, j)) in enumerate(pair_list)
-            tr = pair_trs[idx]
-            d_i, d_j = ops[i].dim, ops[j].dim
-            Hij = zeros(ComplexF64, d_i, d_j)
-            _apply_factored_translator!(Hij, tr, Matrix{ComplexF64}(I, d_j, d_j); reverse_dir = false)
-            _apply_monomer!(view(M, ranges[i], ranges[j]), ops[i], Hij;
-                alpha = -one(ComplexF64), beta = zero(ComplexF64))
-
-            Hji = zeros(ComplexF64, d_j, d_i)
-            _apply_factored_translator!(Hji, tr, Matrix{ComplexF64}(I, d_i, d_i); reverse_dir = true)
-            _apply_monomer!(view(M, ranges[j], ranges[i]), ops[j], Hji;
-                alpha = -one(ComplexF64), beta = zero(ComplexF64))
-        end
-        lu!(M) \ B_loc
-    elseif eff_solver === :gmres
-        max_mon_N = maximum(op.N for op in ops)
-        act = if backend isa KABackend && max_mon_N ≤ 8 && Np ≥ 3
-            # SMUTHI-style on-the-fly GPU operator: O(N_p N²) VRAM, ~ms setup (no O(N_p²) CPU tables!)
-            _ka_build_cluster_smuthi_action(backend, ops, ranges, pos_vec, k)
-        else
-            pair_list = [(i, j) for i in 1:Np for j in (i + 1):Np]
-            pair_entries = Vector{Pair{Tuple{Int, Int}, _FactoredTranslator}}(undef, length(pair_list))
-            Threads.@threads for idx in eachindex(pair_list)
-                i, j = pair_list[idx]
-                pair_entries[idx] = (i, j) => _build_factored_translator(
-                    pos_vec[i] - pos_vec[j], k, ops[i].N, ops[j].N; kind = :outgoing)
-            end
-            cpu_act = _ClusterDirectAction(ops, ranges, Dict(pair_entries))
-            backend isa KABackend ? _ka_build_cluster_direct_action(backend, cpu_act) : cpu_act
-        end
-        sol = Matrix{ComplexF64}(undef, d_tot, my_ncols)
-        bs = Int(block_size)
-        for first in 1:bs:my_ncols
-            last = min(first + bs - 1, my_ncols)
-            X_blk, _, res_blk = _sie_block_gmres(act, Matrix{ComplexF64}(view(B_loc, :, first:last));
-                restart = Int(gmres_restart), maxiter = Int(gmres_maxiter),
-                tol = eff_tol)
-            max_res_loc = max(max_res_loc, res_blk)
-            sol[:, first:last] .= X_blk
-        end
-        sol
-    elseif eff_solver === :fmm # MSTM v4 octree M2M -> M2L -> L2L + leaf Block-Jacobi + Block-GMRES
-        cpu_fmm = _build_cluster_fmm(ops, ranges, pos_vec, rads_vec::Vector{Float64}, k;
-            leaf_size = Int(fmm_leaf_size), eta = eta_f)
-        fmm_op = backend isa KABackend ? _ka_build_cluster_fmm_action(backend, cpu_fmm) : cpu_fmm
-        sol = Matrix{ComplexF64}(undef, d_tot, my_ncols)
-        bs = Int(block_size)
-        for first in 1:bs:my_ncols
-            last = min(first + bs - 1, my_ncols)
-            X_blk, _, res_blk = _sie_block_gmres(fmm_op, Matrix{ComplexF64}(view(B_loc, :, first:last));
-                precond = fmm_op.precond, restart = Int(gmres_restart),
-                maxiter = Int(gmres_maxiter), tol = eff_tol)
-            max_res_loc = max(max_res_loc, res_blk)
-            sol[:, first:last] .= X_blk
-        end
-        sol
-    else # :mlfma (FaSTMM / MSTM v4 diagonal plane-wave MLFMA + leaf Block-Jacobi)
-        mlf_op = _build_cluster_mlfma(ops, ranges, pos_vec, rads_vec::Vector{Float64}, k;
-            leaf_size = Int(fmm_leaf_size), eta = eta_f, digits = Int(mlfma_digits))
-        sol = Matrix{ComplexF64}(undef, d_tot, my_ncols)
-        bs = Int(block_size)
-        for first in 1:bs:my_ncols
-            last = min(first + bs - 1, my_ncols)
-            X_blk, _, res_blk = _sie_block_gmres(mlf_op, Matrix{ComplexF64}(view(B_loc, :, first:last));
-                precond = mlf_op.precond, restart = Int(gmres_restart),
-                maxiter = Int(gmres_maxiter), tol = eff_tol)
-            max_res_loc = max(max_res_loc, res_blk)
-            sol[:, first:last] .= X_blk
-        end
-        sol
-    end
-
-    if strict && (eff_solver === :gmres || eff_solver === :fmm || eff_solver === :mlfma) && Np > 1
-        fail_flag = Float64[!(max_res_loc ≤ eff_tol) ? 1.0 : 0.0]
-        dist_allreduce!(fail_flag, +, dist)
-        if fail_flag[1] > 0.0
-            error("cluster_transition_matrix Block-GMRES failed to reach gmres_tol = $eff_tol within $gmres_maxiter iterations (local max residual = $max_res_loc)")
-        end
-    end
+    # Solve (I - T H) P_loc = B_loc via shared cluster linear solver helper
+    P_loc = _cluster_solve_rhs(ops, ranges, pos_vec, rads_vec, k, B_loc, eff_solver;
+        eff_tol, restart_i, maxiter_i, bs_i, leaf_i, eta_f, digits_i, strict, backend, dist)
 
     # Project local scattered monomer coefficients back to cluster origin r0:
     #   T_loc = ∑_i J(r0 - r_i) * P_loc^{(i)}
