@@ -6,7 +6,7 @@ using FastGaussQuadrature: FastGaussQuadrature
 import FFTW
 using ForwardDiff: ForwardDiff
 using GenericLinearAlgebra: Diagonal, GenericLinearAlgebra, cond, inv
-using LinearAlgebra: I, LU, lu, lu!, mul!, norm
+using LinearAlgebra: I, LU, dot, lu, lu!, mul!, norm
 using OffsetArrays: OffsetArray
 using Rotations: Angle2d, Rotation, RotMatrix2, RotZYZ
 using StableTasks: StableTasks
@@ -31,6 +31,7 @@ include("IITM/index.jl")
 include("SIE/index.jl")
 include("solvers.jl")
 include("cluster.jl")
+include("cluster_fast.jl")
 include("io.jl")
 
 # Various types of transition matrices
@@ -61,7 +62,7 @@ export OrderDegreeIterator, rotate, amplitude_matrix, phase_matrix, scattering_m
        AbstractDistribution, SerialDistribution, MPIDistribution, mpi_distribution,
        AbstractSolver, AbstractFixedSolver, EBCM, IITM, ConformalIITM, ShMatrix,
        SurfaceIntegral, AdaptiveSurfaceIntegral, ClusterTMatrix,
-       cluster_transition_matrix, vswf_translation_matrix,
+       cluster_transition_matrix, cluster_scattering_properties, vswf_translation_matrix,
        Iterative, ConvergencePolicy,
        export_tmatrix, load_tmatrix
 

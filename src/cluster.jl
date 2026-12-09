@@ -1051,6 +1051,7 @@ struct ClusterTMatrix{MS} <: AbstractFixedSolver
     block_size::Int
     fmm_leaf_size::Int
     fmm_eta::Float64
+    mlfma_digits::Int
     strict::Bool
 end
 
@@ -1062,14 +1063,16 @@ function ClusterTMatrix(nₘₐₓ::Integer, monomer_solver;
         block_size::Integer = 16,
         fmm_leaf_size::Integer = 4,
         fmm_eta::Real = 1.25,
+        mlfma_digits::Integer = 6,
         strict::Bool = false)
     nₘₐₓ ≥ 1 || throw(ArgumentError("nₘₐₓ must be ≥ 1"))
-    linear_solver in (:auto, :lu, :gmres, :fmm) ||
-        throw(ArgumentError("linear_solver must be :auto, :lu, :gmres, or :fmm, got :$linear_solver"))
+    linear_solver in (:auto, :lu, :gmres, :fmm, :mlfma) ||
+        throw(ArgumentError("linear_solver must be :auto, :lu, :gmres, :fmm, or :mlfma, got :$linear_solver"))
     gmres_restart ≥ 1 || throw(ArgumentError("gmres_restart must be ≥ 1"))
     gmres_maxiter ≥ 1 || throw(ArgumentError("gmres_maxiter must be ≥ 1"))
     block_size ≥ 1 || throw(ArgumentError("block_size must be ≥ 1"))
     fmm_leaf_size ≥ 1 || throw(ArgumentError("fmm_leaf_size must be ≥ 1"))
+    mlfma_digits ≥ 2 || throw(ArgumentError("mlfma_digits must be ≥ 2"))
     eta_f = Float64(fmm_eta)
     (isfinite(eta_f) && eta_f ≥ 1.0) ||
         throw(ArgumentError("fmm_eta must be finite and ≥ 1.0 (got $fmm_eta)"))
@@ -1080,7 +1083,7 @@ function ClusterTMatrix(nₘₐₓ::Integer, monomer_solver;
     end
     return ClusterTMatrix(Int(nₘₐₓ), monomer_solver, linear_solver,
         tol, Int(gmres_restart), Int(gmres_maxiter),
-        Int(block_size), Int(fmm_leaf_size), eta_f, Bool(strict))
+        Int(block_size), Int(fmm_leaf_size), eta_f, Int(mlfma_digits), Bool(strict))
 end
 
 """
@@ -1123,6 +1126,7 @@ function cluster_transition_matrix(Ts::AbstractVector{<:AbstractTransitionMatrix
         block_size::Integer = 16,
         fmm_leaf_size::Integer = 4,
         fmm_eta::Real = 1.25,
+        mlfma_digits::Integer = 6,
         strict::Bool = false,
         backend::AbstractComputeBackend = CPUBackend(),
         dist::AbstractDistribution = SerialDistribution())
@@ -1132,18 +1136,23 @@ function cluster_transition_matrix(Ts::AbstractVector{<:AbstractTransitionMatrix
         throw(ArgumentError("Length of positions ($(length(positions))) must match Ts ($Np)"))
     n_cl = Int(nₘₐₓ)
     n_cl ≥ 1 || throw(ArgumentError("nₘₐₓ must be ≥ 1"))
-    linear_solver in (:auto, :lu, :gmres, :fmm) ||
-        throw(ArgumentError("linear_solver must be :auto, :lu, :gmres, or :fmm, got :$linear_solver"))
+    linear_solver in (:auto, :lu, :gmres, :fmm, :mlfma) ||
+        throw(ArgumentError("linear_solver must be :auto, :lu, :gmres, :fmm, or :mlfma, got :$linear_solver"))
     gmres_restart ≥ 1 || throw(ArgumentError("gmres_restart must be ≥ 1"))
     gmres_maxiter ≥ 1 || throw(ArgumentError("gmres_maxiter must be ≥ 1"))
     block_size ≥ 1 || throw(ArgumentError("block_size must be ≥ 1"))
     fmm_leaf_size ≥ 1 || throw(ArgumentError("fmm_leaf_size must be ≥ 1"))
+    mlfma_digits ≥ 2 || throw(ArgumentError("mlfma_digits must be ≥ 2"))
     eta_f = Float64(fmm_eta)
     (isfinite(eta_f) && eta_f ≥ 1.0) ||
         throw(ArgumentError("fmm_eta must be finite and ≥ 1.0 (got $fmm_eta)"))
     if backend isa KABackend && linear_solver === :lu
         throw(ArgumentError(
             "KABackend supports `linear_solver = :gmres`, `:fmm` (Float64), or `:auto` for cluster_transition_matrix (got `:lu`)"))
+    end
+    if backend isa KABackend && linear_solver === :mlfma
+        throw(ArgumentError(
+            "Cluster `linear_solver = :mlfma` runs on `CPUBackend()`; use `:gmres` (SMUTHI GPU) or Float64 `:fmm` on `KABackend`"))
     end
     is_fp32 = backend_precision(backend) === Float32
     if backend isa KABackend && linear_solver === :fmm && is_fp32
@@ -1179,9 +1188,9 @@ function cluster_transition_matrix(Ts::AbstractVector{<:AbstractTransitionMatrix
     else
         nothing
     end
-    if linear_solver === :fmm && rads_vec === nothing
+    if (linear_solver === :fmm || linear_solver === :mlfma) && rads_vec === nothing
         throw(ArgumentError(
-            "linear_solver = :fmm requires explicit circumscribing monomer `radii` (or use `ClusterShape` + `ClusterTMatrix`, or pass `linear_solver = :gmres`)"))
+            "linear_solver = :$linear_solver requires explicit circumscribing monomer `radii` (or use `ClusterShape` + `ClusterTMatrix`, or pass `linear_solver = :gmres`)"))
     end
 
     r0 = origin === nothing ? (sum(pos_vec) / Np) :
@@ -1293,7 +1302,7 @@ function cluster_transition_matrix(Ts::AbstractVector{<:AbstractTransitionMatrix
             sol[:, first:last] .= X_blk
         end
         sol
-    else # :fmm (MSTM v4 octree M2M -> M2L -> L2L + leaf Block-Jacobi + Block-GMRES)
+    elseif eff_solver === :fmm # MSTM v4 octree M2M -> M2L -> L2L + leaf Block-Jacobi + Block-GMRES
         cpu_fmm = _build_cluster_fmm(ops, ranges, pos_vec, rads_vec::Vector{Float64}, k;
             leaf_size = Int(fmm_leaf_size), eta = eta_f)
         fmm_op = backend isa KABackend ? _ka_build_cluster_fmm_action(backend, cpu_fmm) : cpu_fmm
@@ -1308,9 +1317,23 @@ function cluster_transition_matrix(Ts::AbstractVector{<:AbstractTransitionMatrix
             sol[:, first:last] .= X_blk
         end
         sol
+    else # :mlfma (FaSTMM / MSTM v4 diagonal plane-wave MLFMA + leaf Block-Jacobi)
+        mlf_op = _build_cluster_mlfma(ops, ranges, pos_vec, rads_vec::Vector{Float64}, k;
+            leaf_size = Int(fmm_leaf_size), eta = eta_f, digits = Int(mlfma_digits))
+        sol = Matrix{ComplexF64}(undef, d_tot, my_ncols)
+        bs = Int(block_size)
+        for first in 1:bs:my_ncols
+            last = min(first + bs - 1, my_ncols)
+            X_blk, _, res_blk = _sie_block_gmres(mlf_op, Matrix{ComplexF64}(view(B_loc, :, first:last));
+                precond = mlf_op.precond, restart = Int(gmres_restart),
+                maxiter = Int(gmres_maxiter), tol = eff_tol)
+            max_res_loc = max(max_res_loc, res_blk)
+            sol[:, first:last] .= X_blk
+        end
+        sol
     end
 
-    if strict && (eff_solver === :gmres || eff_solver === :fmm) && Np > 1
+    if strict && (eff_solver === :gmres || eff_solver === :fmm || eff_solver === :mlfma) && Np > 1
         fail_flag = Float64[!(max_res_loc ≤ eff_tol) ? 1.0 : 0.0]
         dist_allreduce!(fail_flag, +, dist)
         if fail_flag[1] > 0.0
@@ -1374,6 +1397,7 @@ function transition_matrix(c::ClusterShape, λ, slv::ClusterTMatrix;
         block_size = slv.block_size,
         fmm_leaf_size = slv.fmm_leaf_size,
         fmm_eta = slv.fmm_eta,
+        mlfma_digits = slv.mlfma_digits,
         strict = slv.strict,
         backend = backend,
         dist = dist)
