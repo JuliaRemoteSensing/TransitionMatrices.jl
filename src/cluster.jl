@@ -895,7 +895,7 @@ struct ClusterTMatrix{MS} <: AbstractFixedSolver
     nₘₐₓ::Int
     monomer_solver::MS
     linear_solver::Symbol
-    gmres_tol::Float64
+    gmres_tol::Union{Nothing, Float64}
     gmres_restart::Int
     gmres_maxiter::Int
     block_size::Int
@@ -905,7 +905,7 @@ end
 
 function ClusterTMatrix(nₘₐₓ::Integer, monomer_solver;
         linear_solver::Symbol = :auto,
-        gmres_tol::Real = 1e-8,
+        gmres_tol::Union{Nothing, Real} = nothing,
         gmres_restart::Integer = 40,
         gmres_maxiter::Integer = 200,
         block_size::Integer = 16,
@@ -914,17 +914,19 @@ function ClusterTMatrix(nₘₐₓ::Integer, monomer_solver;
     nₘₐₓ ≥ 1 || throw(ArgumentError("nₘₐₓ must be ≥ 1"))
     linear_solver in (:auto, :lu, :gmres, :fmm) ||
         throw(ArgumentError("linear_solver must be :auto, :lu, :gmres, or :fmm, got :$linear_solver"))
+    tol = gmres_tol === nothing ? nothing : Float64(gmres_tol)
     return ClusterTMatrix(Int(nₘₐₓ), monomer_solver, linear_solver,
-        Float64(gmres_tol), Int(gmres_restart), Int(gmres_maxiter),
+        tol, Int(gmres_restart), Int(gmres_maxiter),
         Int(block_size), Int(fmm_leaf_size), Float64(fmm_eta))
 end
 
 """
     cluster_transition_matrix(Ts, positions, λ, nₘₐₓ;
                               origin = nothing, radii = nothing,
-                              linear_solver = :auto, gmres_tol = 1e-8,
+                              linear_solver = :auto, gmres_tol = nothing,
                               gmres_restart = 40, gmres_maxiter = 200,
                               block_size = 16, fmm_leaf_size = 4, fmm_eta = 1.25,
+                              backend = CPUBackend(),
                               dist = SerialDistribution()) -> TransitionMatrix{ComplexF64, nₘₐₓ}
 
 Compute the exact multiple-scattering cluster `TransitionMatrix` of modal order
@@ -934,19 +936,23 @@ Compute the exact multiple-scattering cluster `TransitionMatrix` of modal order
 
 Supports `:lu`, matrix-free `O(N³)` Rotation–Axial–Rotation `:gmres`, MSTM v4
 octree multilevel `:fmm` (with leaf Block-Jacobi preconditioner), and `:auto`
-selection, as well as MPI RHS-column parallelism via `dist`.
+selection, as well as GPU acceleration via `backend = gpu_backend(...)`
+(`:gmres`, `:fmm`, `:auto`) and MPI RHS-column parallelism via `dist`.
+When `gmres_tol = nothing` (default), automatically selects `1e-8` on `Float64`
+backends and `1e-5` on `Float32` backends (e.g. Metal).
 """
 function cluster_transition_matrix(Ts::AbstractVector{<:AbstractTransitionMatrix},
         positions::AbstractVector, λ::Real, nₘₐₓ::Integer;
         origin = nothing,
         radii::Union{Nothing, AbstractVector{<:Real}} = nothing,
         linear_solver::Symbol = :auto,
-        gmres_tol::Real = 1e-8,
+        gmres_tol::Union{Nothing, Real} = nothing,
         gmres_restart::Integer = 40,
         gmres_maxiter::Integer = 200,
         block_size::Integer = 16,
         fmm_leaf_size::Integer = 4,
         fmm_eta::Real = 1.25,
+        backend::AbstractComputeBackend = CPUBackend(),
         dist::AbstractDistribution = SerialDistribution())
     Np = length(Ts)
     Np ≥ 1 || throw(ArgumentError("cluster_transition_matrix requires at least one monomer"))
@@ -956,6 +962,20 @@ function cluster_transition_matrix(Ts::AbstractVector{<:AbstractTransitionMatrix
     n_cl ≥ 1 || throw(ArgumentError("nₘₐₓ must be ≥ 1"))
     linear_solver in (:auto, :lu, :gmres, :fmm) ||
         throw(ArgumentError("linear_solver must be :auto, :lu, :gmres, or :fmm, got :$linear_solver"))
+    if backend isa KABackend && linear_solver === :lu
+        throw(ArgumentError(
+            "KABackend supports `linear_solver = :gmres`, `:fmm` (Float64), or `:auto` for cluster_transition_matrix (got `:lu`)"))
+    end
+    is_fp32 = backend_precision(backend) === Float32
+    if backend isa KABackend && linear_solver === :fmm && is_fp32
+        throw(ArgumentError(
+            "Hierarchical octree `:fmm` requires `Float64` precision on GPU backends due to high-order M2L Hankel cancellation (got `Float32`); use `linear_solver = :gmres` on Float32 GPUs (e.g. Metal), or run `:fmm` on a Float64 GPU (CUDA/AMDGPU) or `CPUBackend()`"))
+    end
+    eff_tol = gmres_tol === nothing ? (is_fp32 ? 1e-5 : 1e-8) : Float64(gmres_tol)
+    if is_fp32 && gmres_tol !== nothing && eff_tol < 1e-5
+        throw(ArgumentError(
+            "gmres_tol = $eff_tol is tighter than the 1e-5 precision floor of Float32 backends; omit `gmres_tol` for automatic selection, pass `gmres_tol ≥ 1e-5`, or use a Float64 backend"))
+    end
 
     k = 2π / Float64(λ)
     pos_vec = [SVector{3, Float64}(Float64(p[1]), Float64(p[2]), Float64(p[3])) for p in positions]
@@ -971,11 +991,11 @@ function cluster_transition_matrix(Ts::AbstractVector{<:AbstractTransitionMatrix
     end
     d_tot = cur
 
-    # Choose solver mode based on measured crossover
+    # Choose solver mode based on backend and measured crossover
     eff_solver = if linear_solver === :auto
-        if d_tot ≤ 600
+        if !(backend isa KABackend) && d_tot ≤ 600
             :lu
-        elseif Np ≤ 80
+        elseif is_fp32 || Np ≤ 80
             :gmres
         else
             :fmm
@@ -1048,14 +1068,15 @@ function cluster_transition_matrix(Ts::AbstractVector{<:AbstractTransitionMatrix
             pair_entries[idx] = (i, j) => _build_factored_translator(
                 pos_vec[i] - pos_vec[j], k, ops[i].N, ops[j].N; kind = :outgoing)
         end
-        act = _ClusterDirectAction(ops, ranges, Dict(pair_entries))
+        cpu_act = _ClusterDirectAction(ops, ranges, Dict(pair_entries))
+        act = backend isa KABackend ? _ka_build_cluster_direct_action(backend, cpu_act) : cpu_act
         sol = Matrix{ComplexF64}(undef, d_tot, my_ncols)
         bs = Int(block_size)
         for first in 1:bs:my_ncols
             last = min(first + bs - 1, my_ncols)
             X_blk, _, _ = _sie_block_gmres(act, Matrix{ComplexF64}(view(B_loc, :, first:last));
                 restart = Int(gmres_restart), maxiter = Int(gmres_maxiter),
-                tol = Float64(gmres_tol))
+                tol = eff_tol)
             sol[:, first:last] .= X_blk
         end
         sol
@@ -1066,15 +1087,16 @@ function cluster_transition_matrix(Ts::AbstractVector{<:AbstractTransitionMatrix
         else
             [0.5 * minimum(norm(pos_vec[i] - pos_vec[j]) for j in 1:Np if j != i) for i in 1:Np]
         end
-        fmm = _build_cluster_fmm(ops, ranges, pos_vec, rads, k;
+        cpu_fmm = _build_cluster_fmm(ops, ranges, pos_vec, rads, k;
             leaf_size = Int(fmm_leaf_size), eta = Float64(fmm_eta))
+        fmm_op = backend isa KABackend ? _ka_build_cluster_fmm_action(backend, cpu_fmm) : cpu_fmm
         sol = Matrix{ComplexF64}(undef, d_tot, my_ncols)
         bs = Int(block_size)
         for first in 1:bs:my_ncols
             last = min(first + bs - 1, my_ncols)
-            X_blk, _, _ = _sie_block_gmres(fmm, Matrix{ComplexF64}(view(B_loc, :, first:last));
-                precond = fmm.precond, restart = Int(gmres_restart),
-                maxiter = Int(gmres_maxiter), tol = Float64(gmres_tol))
+            X_blk, _, _ = _sie_block_gmres(fmm_op, Matrix{ComplexF64}(view(B_loc, :, first:last));
+                precond = fmm_op.precond, restart = Int(gmres_restart),
+                maxiter = Int(gmres_maxiter), tol = eff_tol)
             sol[:, first:last] .= X_blk
         end
         sol
@@ -1116,10 +1138,13 @@ function transition_matrix(c::ClusterShape, λ, slv::ClusterTMatrix;
     for i in 1:Np
         key = (c.shapes[i], solvers[i])
         Ts[i] = get!(cache, key) do
-            if backend isa CPUBackend
-                transition_matrix(c.shapes[i], λ, solvers[i])
+            mslv = solvers[i]
+            if !(backend isa CPUBackend) &&
+               (mslv isa IITM || mslv isa ConformalIITM ||
+                mslv isa SurfaceIntegral || mslv isa AdaptiveSurfaceIntegral)
+                transition_matrix(c.shapes[i], λ, mslv; backend = backend)
             else
-                transition_matrix(c.shapes[i], λ, solvers[i]; backend = backend)
+                transition_matrix(c.shapes[i], λ, mslv)
             end
         end
     end
@@ -1133,6 +1158,7 @@ function transition_matrix(c::ClusterShape, λ, slv::ClusterTMatrix;
         block_size = slv.block_size,
         fmm_leaf_size = slv.fmm_leaf_size,
         fmm_eta = slv.fmm_eta,
+        backend = backend,
         dist = dist)
 end
 
@@ -1241,7 +1267,25 @@ end
     @test norm(T12_fmm.container .- T12_lu.container) / norm(T12_lu.container) < 2e-5
     @test isapprox(scattering_cross_section(T12_fmm, λ), scattering_cross_section(T12_lu, λ); rtol = 2e-5)
 
-    # 6. Metadata & validation errors
+    # 6. GPU / KernelAbstractions backend (:gmres in Float64 & Float32, :fmm in Float64)
+    using KernelAbstractions
+    bk64 = TransitionMatrices.gpu_backend(KernelAbstractions.CPU())
+    bk32 = TransitionMatrices.gpu_backend(KernelAbstractions.CPU(); precision = Float32)
+    T_het_ka64 = cluster_transition_matrix([T1, T2, T3], pos3, λ, 7; linear_solver = :gmres, backend = bk64)
+    T_het_ka32 = cluster_transition_matrix([T1, T2, T3], pos3, λ, 7; linear_solver = :gmres, backend = bk32)
+    @test norm(T_het_ka64.container .- T_het.container) / norm(T_het.container) < 1e-7
+    @test norm(T_het_ka32.container .- T_het.container) / norm(T_het.container) < 5e-5
+    T12_fmm_ka64 = transition_matrix(cl12, λ, ClusterTMatrix(6, EBCM(3, 24); linear_solver = :fmm);
+        backend = bk64)
+    @test norm(T12_fmm_ka64.container .- T12_fmm.container) / norm(T12_fmm.container) < 1e-7
+    @test_throws ArgumentError cluster_transition_matrix([T_s, T_s], pos2, λ, 5;
+        linear_solver = :lu, backend = bk64)
+    @test_throws ArgumentError cluster_transition_matrix([T_s, T_s], pos2, λ, 5;
+        linear_solver = :fmm, backend = bk32)
+    @test_throws ArgumentError cluster_transition_matrix([T_s, T_s], pos2, λ, 5;
+        linear_solver = :gmres, gmres_tol = 1e-7, backend = bk32)
+
+    # 7. Metadata & validation errors
     spec = _solver_computation_spec(slv_het, T_het)
     @test occursin("MSTM", spec.method)
     @test_throws ArgumentError ClusterShape([s1, s1], [SVector(0.0, 0.0, 0.0), SVector(0.5, 0.0, 0.0)])
