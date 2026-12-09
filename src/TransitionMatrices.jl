@@ -30,8 +30,7 @@ include("EBCM/index.jl")
 include("IITM/index.jl")
 include("SIE/index.jl")
 include("solvers.jl")
-include("cluster.jl")
-include("cluster_fast.jl")
+include("STMM/index.jl")
 include("io.jl")
 
 # Various types of transition matrices
