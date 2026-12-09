@@ -11,6 +11,12 @@ struct Spheroid{T, CT} <: AbstractAxisymmetricShape{T, CT}
     a::T
     c::T
     m::CT
+    Spheroid{T, CT}(a, c, m) where {T, CT} = new{T, CT}(a, c, m)
+end
+
+function Spheroid(a::Real, c::Real, m::Number)
+    T = promote_type(typeof(a), typeof(c))
+    return Spheroid{T, typeof(m)}(T(a), T(c), m)
 end
 
 volume(s::Spheroid) = 4.0 / 3.0 * π * s.a^2 * s.c

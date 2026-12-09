@@ -32,7 +32,9 @@ function radial_value_and_gradient(s::Chebyshev{T}, û) where {T}
     un > zero(TF) || throw(ArgumentError("Direction vector must be non-zero"))
     u = u / un
     # r(ϑ) = r₀ (1 + ε cos(n ϑ)) = r₀ (1 + ε Tₙ(u_z))
-    ϑ = acos(clamp(u[3], -one(TF), one(TF)))
+    # Use atan(hypot(ux, uy), uz) so poles u = (0, 0, ±1) stay Dual-finite (no acos(±1) NaN).
+    ρ_u = hypot(u[1], u[2])
+    ϑ = _sie_primal(ρ_u) > 0.0 ? atan(ρ_u, u[3]) : (_sie_primal(u[3]) ≥ 0.0 ? zero(TF) : TF(π))
     n = s.n
     r₀ = TF(s.r₀)
     ε = TF(s.ε)
@@ -63,6 +65,9 @@ end
 end
 
 @inline _sie_norm3(a::SVector{3, T}) where {T} = hypot(a[1], a[2], a[3])
+@inline _sie_primal(x::Real) = Float64(ForwardDiff.value(x))
+@inline _sie_primal3(a::SVector{3}) = SVector{3, Float64}(
+    _sie_primal(a[1]), _sie_primal(a[2]), _sie_primal(a[3]))
 
 function _sie_chebyshev_nodes(order::Int)
     order ≥ 2 || throw(ArgumentError("Patch node order must be ≥ 2"))
@@ -112,9 +117,9 @@ function _sie_barycentric_matrix(nodes::Vector{Float64}, queries::Vector{Float64
     return B
 end
 
-struct _SIEPatch{S}
+struct _SIEPatch{S, RT <: Real}
     shape::S
-    center_offset::SVector{3, Float64}
+    center_offset::SVector{3, RT}
     face_normal::SVector{3, Float64}
     axis1::SVector{3, Float64}
     axis2::SVector{3, Float64}
@@ -126,7 +131,7 @@ struct _SIEPatch{S}
     bound_radius::Float64
 end
 
-function _sie_eval_patch(p::_SIEPatch, u::Float64, v::Float64)
+function _sie_eval_patch(p::_SIEPatch{S, RT}, u::Float64, v::Float64) where {S, RT}
     cube = p.face_normal + u * p.axis1 + v * p.axis2
     len = _sie_norm3(cube)
     inv_len = inv(len)
@@ -134,23 +139,23 @@ function _sie_eval_patch(p::_SIEPatch, u::Float64, v::Float64)
     d1 = (p.axis1 - dir * _sie_dot3(dir, p.axis1)) * inv_len
     d2 = (p.axis2 - dir * _sie_dot3(dir, p.axis2)) * inv_len
     r, grad = radial_value_and_gradient(p.shape, dir)
-    r64 = Float64(r)
-    g64 = SVector{3, Float64}(Float64(grad[1]), Float64(grad[2]), Float64(grad[3]))
-    dr1 = _sie_dot3(g64, d1)
-    dr2 = _sie_dot3(g64, d2)
-    dp1 = r64 * d1 + dr1 * dir
-    dp2 = r64 * d2 + dr2 * dir
+    rT = RT(r)
+    gT = SVector{3, RT}(RT(grad[1]), RT(grad[2]), RT(grad[3]))
+    dr1 = _sie_dot3(gT, d1)
+    dr2 = _sie_dot3(gT, d2)
+    dp1 = rT * d1 + dr1 * dir
+    dp2 = rT * d2 + dr2 * dir
     raw_n = _sie_cross3(dp1, dp2)
     jac = _sie_norm3(raw_n)
     n̂ = raw_n / jac
     t1 = dp1 / _sie_norm3(dp1)
     t2 = _sie_cross3(n̂, t1)
-    pos = p.center_offset + r64 * dir
+    pos = p.center_offset + rT * dir
     return pos, n̂, jac, t1, t2
 end
 
-function _sie_project_target(p::_SIEPatch, target::SVector{3, Float64})
-    rel = target - p.center_offset
+function _sie_project_target(p::_SIEPatch, target::SVector{3})
+    rel = _sie_primal3(target) - _sie_primal3(p.center_offset)
     denom = _sie_dot3(rel, p.face_normal)
     if denom ≤ 0.0
         return 0.5 * (p.u0 + p.u1), 0.5 * (p.v0 + p.v1)
@@ -160,17 +165,17 @@ function _sie_project_target(p::_SIEPatch, target::SVector{3, Float64})
     return u, v
 end
 
-struct _SIEMesh{S}
+struct _SIEMesh{S, RT <: Real}
     shape::S
-    center_offset::SVector{3, Float64}
+    center_offset::SVector{3, RT}
     subdivisions::Int
     order::Int
     local_nodes::Vector{Float64}
-    patches::Vector{_SIEPatch{S}}
-    positions::Vector{SVector{3, Float64}}
-    normals::Vector{SVector{3, Float64}}
-    t1::Vector{SVector{3, Float64}}
-    t2::Vector{SVector{3, Float64}}
+    patches::Vector{_SIEPatch{S, RT}}
+    positions::Vector{SVector{3, RT}}
+    normals::Vector{SVector{3, RT}}
+    t1::Vector{SVector{3, RT}}
+    t2::Vector{SVector{3, RT}}
     scale_radius::Float64
 end
 
@@ -183,13 +188,18 @@ const _CUBE_FACES = (
     (SVector(0.0, 0.0, -1.0), SVector(1.0, 0.0, 0.0), SVector(0.0, -1.0, 0.0)),
 )
 
-function _sie_build_mesh(s::AbstractShape, subdivisions::Int, order::Int;
-        center_offset::SVector{3, Float64} = SVector(0.0, 0.0, 0.0))
+function _sie_build_mesh(s::AbstractShape{TS}, subdivisions::Int, order::Int;
+        center_offset::SVector{3} = SVector(0.0, 0.0, 0.0)) where {TS}
     subdivisions ≥ 1 || throw(ArgumentError("subdivisions must be ≥ 1"))
     order ≥ 2 || throw(ArgumentError("node order must be ≥ 2"))
+    # Preserve Float64 for non-Dual shapes (e.g. BigFloat/Double64) in forward SIE solves,
+    # while propagating ForwardDiff.Dual tangents during SIELinearization.
+    RT = (TS <: ForwardDiff.Dual || eltype(center_offset) <: ForwardDiff.Dual) ?
+         float(promote_type(TS, eltype(center_offset), Float64)) : Float64
+    c_off = SVector{3, RT}(RT(center_offset[1]), RT(center_offset[2]), RT(center_offset[3]))
     local_nodes = _sie_chebyshev_nodes(order)
     edges = range(-1.0, 1.0; length = subdivisions + 1)
-    patches = _SIEPatch{typeof(s)}[]
+    patches = _SIEPatch{typeof(s), RT}[]
     sizehint!(patches, 6 * subdivisions^2)
 
     for (fn, a1, a2) in _CUBE_FACES
@@ -197,26 +207,27 @@ function _sie_build_mesh(s::AbstractShape, subdivisions::Int, order::Int;
             u0, u1 = edges[i], edges[i + 1]
             v0, v1 = edges[j], edges[j + 1]
             um, vm = 0.5 * (u0 + u1), 0.5 * (v0 + v1)
-            tmp = _SIEPatch(s, center_offset, fn, a1, a2, u0, u1, v0, v1,
+            tmp = _SIEPatch{typeof(s), RT}(s, c_off, fn, a1, a2, u0, u1, v0, v1,
                 SVector(0.0, 0.0, 0.0), 1.0)
-            pc, _, _, _, _ = _sie_eval_patch(tmp, um, vm)
+            pc_raw, _, _, _, _ = _sie_eval_patch(tmp, um, vm)
+            pc = _sie_primal3(pc_raw)
             # Tight patch bounding radius sampled on a 5×5 subgrid with 1.15 safety factor
             rmax_p = 0.0
             for sv in range(v0, v1; length = 5), su in range(u0, u1; length = 5)
-                pt, _, _, _, _ = _sie_eval_patch(tmp, su, sv)
-                d = _sie_norm3(pt - pc)
+                pt_raw, _, _, _, _ = _sie_eval_patch(tmp, su, sv)
+                d = _sie_norm3(_sie_primal3(pt_raw) - pc)
                 d > rmax_p && (rmax_p = d)
             end
-            push!(patches, _SIEPatch(s, center_offset, fn, a1, a2, u0, u1, v0, v1,
+            push!(patches, _SIEPatch{typeof(s), RT}(s, c_off, fn, a1, a2, u0, u1, v0, v1,
                 pc, 1.15 * rmax_p))
         end
     end
 
     n_nodes = length(patches) * order^2
-    positions = Vector{SVector{3, Float64}}(undef, n_nodes)
-    normals = Vector{SVector{3, Float64}}(undef, n_nodes)
-    t1s = Vector{SVector{3, Float64}}(undef, n_nodes)
-    t2s = Vector{SVector{3, Float64}}(undef, n_nodes)
+    positions = Vector{SVector{3, RT}}(undef, n_nodes)
+    normals = Vector{SVector{3, RT}}(undef, n_nodes)
+    t1s = Vector{SVector{3, RT}}(undef, n_nodes)
+    t2s = Vector{SVector{3, RT}}(undef, n_nodes)
     idx = 0
     for p in patches
         um, hu = 0.5 * (p.u0 + p.u1), 0.5 * (p.u1 - p.u0)
@@ -230,20 +241,20 @@ function _sie_build_mesh(s::AbstractShape, subdivisions::Int, order::Int;
             t2s[idx] = t2
         end
     end
-    return _SIEMesh(s, center_offset, subdivisions, order, local_nodes, patches,
-        positions, normals, t1s, t2s, Float64(rmax(s)))
+    return _SIEMesh{typeof(s), RT}(s, c_off, subdivisions, order, local_nodes, patches,
+        positions, normals, t1s, t2s, _sie_primal(rmax(s)))
 end
 
-struct _SIEPublicRule
+struct _SIEPublicRule{RT <: Real}
     order::Int
     interp_1d::Matrix{Float64}
     basis::Matrix{Float64}          # (q^2, p^2): maps local Chebyshev nodes -> Gauss nodes
-    positions::Vector{SVector{3, Float64}}
-    normals::Vector{SVector{3, Float64}}
-    weights::Vector{Float64}
+    positions::Vector{SVector{3, RT}}
+    normals::Vector{SVector{3, RT}}
+    weights::Vector{RT}
 end
 
-function _sie_public_rule(mesh::_SIEMesh, q_order::Int)
+function _sie_public_rule(mesh::_SIEMesh{S, RT}, q_order::Int) where {S, RT}
     (q_order ≥ 2 && iseven(q_order)) ||
         throw(ArgumentError("Public quadrature order must be an even integer ≥ 2"))
     xg, wg = gausslegendre(Float64, q_order)
@@ -264,9 +275,9 @@ function _sie_public_rule(mesh::_SIEMesh, q_order::Int)
     end
 
     n_pts = length(mesh.patches) * q2
-    positions = Vector{SVector{3, Float64}}(undef, n_pts)
-    normals = Vector{SVector{3, Float64}}(undef, n_pts)
-    weights = Vector{Float64}(undef, n_pts)
+    positions = Vector{SVector{3, RT}}(undef, n_pts)
+    normals = Vector{SVector{3, RT}}(undef, n_pts)
+    weights = Vector{RT}(undef, n_pts)
     idx = 0
     for patch in mesh.patches
         um, hu = 0.5 * (patch.u0 + patch.u1), 0.5 * (patch.u1 - patch.u0)
@@ -280,7 +291,7 @@ function _sie_public_rule(mesh::_SIEMesh, q_order::Int)
             weights[idx] = wg[iu] * wg[iv] * area_scale * jac
         end
     end
-    return _SIEPublicRule(q_order, interp, basis, positions, normals, weights)
+    return _SIEPublicRule{RT}(q_order, interp, basis, positions, normals, weights)
 end
 
 # ── Duffy polar-graded quadrature on a rectangle around projected origin ──────
@@ -382,7 +393,7 @@ function _sie_near_patch_lists(mesh::_SIEMesh, near_factor::Float64)
     end
 
     for ti in 1:n_t
-        pt = mesh.positions[ti]
+        pt = _sie_primal3(mesh.positions[ti])
         gx = floor(Int, pt[1] * inv_cw)
         gy = floor(Int, pt[2] * inv_cw)
         gz = floor(Int, pt[3] * inv_cw)

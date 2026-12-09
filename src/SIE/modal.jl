@@ -6,12 +6,15 @@
 
 # Evaluate Mishchenko regular VSWFs (𝐌ₘₙ⁽¹⁾, 𝐍ₘₙ⁽¹⁾) at a batch of Cartesian
 # points for all modes (n, m) with n ∈ n_range, m ∈ (-n):n.
-function _sie_vswf_regular_batch(positions::Vector{SVector{3, Float64}},
-        nₘₐₓ::Int, k::Float64, modes::Vector{Tuple{Int, Int}})
+function _sie_vswf_regular_batch(positions::Vector{SVector{3, RT}},
+        nₘₐₓ::Int, k::Real, modes::Vector{Tuple{Int, Int}}) where {RT <: Real}
     n_pts = length(positions)
     n_modes = length(modes)
-    M_arr = Matrix{SVector{3, ComplexF64}}(undef, n_pts, n_modes)
-    N_arr = Matrix{SVector{3, ComplexF64}}(undef, n_pts, n_modes)
+    TF = float(promote_type(RT, typeof(k)))
+    CT = Complex{TF}
+    kT = TF(k)
+    M_arr = Matrix{SVector{3, CT}}(undef, n_pts, n_modes)
+    N_arr = Matrix{SVector{3, CT}}(undef, n_pts, n_modes)
 
     # Precompute γₘₙ = (-1)^m √[(2n+1) / (4π n(n+1))]
     γ = OffsetArray(Matrix{Float64}(undef, 2nₘₐₓ + 1, nₘₐₓ), (-nₘₐₓ):nₘₐₓ, 1:nₘₐₓ)
@@ -25,36 +28,42 @@ function _sie_vswf_regular_batch(positions::Vector{SVector{3, Float64}},
     Threads.@threads for i in 1:n_pts
         x = positions[i]
         r = _sie_norm3(x)
-        kr = k * r
-        cϑ = clamp(x[3] / r, -1.0, 1.0)
-        ϑ = acos(cϑ)
-        φ = atan(x[2], x[1])
+        kr = kT * r
+        ρ_p = hypot(_sie_primal(x[1]), _sie_primal(x[2]))
+        if ρ_p > 1e-14 * _sie_primal(r)
+            ρ = hypot(x[1], x[2])
+            ϑ = atan(ρ, x[3])
+            φ = atan(x[2], x[1])
+        else
+            ϑ = _sie_primal(x[3]) ≥ 0.0 ? zero(TF) : TF(π)
+            φ = zero(TF)
+        end
         r̂, ϑ̂, φ̂ = _sph_unit_vectors(ϑ, φ)
 
         # Radial Riccati-Bessel j_n(kr) = ψ_n(kr)/(kr) and [kr j_n(kr)]'/(kr) = ψ'_n(kr)/(kr)
-        nₑₓₜᵣₐ = estimate_riccatibesselj_extra_terms(nₘₐₓ, kr)
-        ψ = zeros(Float64, nₘₐₓ)
-        ψ′ = zeros(Float64, nₘₐₓ)
-        z = zeros(Float64, nₘₐₓ + nₑₓₜᵣₐ)
+        nₑₓₜᵣₐ = estimate_riccatibesselj_extra_terms(nₘₐₓ, _sie_primal(kr))
+        ψ = zeros(TF, nₘₐₓ)
+        ψ′ = zeros(TF, nₘₐₓ)
+        z = zeros(TF, nₘₐₓ + nₑₓₜᵣₐ)
         riccatibesselj!(ψ, ψ′, z, nₘₐₓ, nₑₓₜᵣₐ, kr)
         inv_kr = inv(kr)
         jn = ψ .* inv_kr
         djn = ψ′ .* inv_kr
 
         # Wigner d^n_{0m}(ϑ), πₘₙ, τₘₙ for m ∈ 0:nₘₐₓ (negative m via (-1)^m symmetry)
-        d_tab = zeros(Float64, nₘₐₓ + 1, nₘₐₓ + 1)
-        τ_tab = zeros(Float64, nₘₐₓ + 1, nₘₐₓ + 1)
-        π_tab = zeros(Float64, nₘₐₓ + 1, nₘₐₓ + 1)
+        d_tab = zeros(TF, nₘₐₓ + 1, nₘₐₓ + 1)
+        τ_tab = zeros(TF, nₘₐₓ + 1, nₘₐₓ + 1)
+        π_tab = zeros(TF, nₘₐₓ + 1, nₘₐₓ + 1)
         for m in 0:nₘₐₓ
-            d_buf = zeros(Float64, nₘₐₓ - m + 1)
-            τ_buf = zeros(Float64, nₘₐₓ - m + 1)
+            d_buf = zeros(TF, nₘₐₓ - m + 1)
+            τ_buf = zeros(TF, nₘₐₓ - m + 1)
             wigner_d_recursion!(d_buf, 0, m, nₘₐₓ, ϑ; deriv = τ_buf)
             @inbounds for n in max(1, m):nₘₐₓ
                 idx = n - m + 1
                 dn = d_buf[idx]
                 d_tab[n, m + 1] = dn
                 τ_tab[n, m + 1] = τ_buf[idx]
-                π_tab[n, m + 1] = pi_func(Float64, m, n, ϑ; d = dn)
+                π_tab[n, m + 1] = pi_func(TF, m, n, ϑ; d = dn)
             end
         end
 
@@ -84,13 +93,16 @@ end
 
 # Build incident normalized-Müller RHS columns for the given modal list:
 # Each (n, m) produces 2 columns: p=1 (TE / 𝐌 incident) and p=2 (TM / 𝐍 incident).
-function _sie_incident_rhs(outer_mesh::_SIEMesh, nₘₐₓ::Int, k::Float64,
-        m_shell::ComplexF64, modes::Vector{Tuple{Int, Int}}, total_dim::Int)
+function _sie_incident_rhs(outer_mesh::_SIEMesh{S, RTM}, nₘₐₓ::Int, k::Real,
+        m_shell::Complex, modes::Vector{Tuple{Int, Int}}, total_dim::Int) where {S, RTM}
     n_out = length(outer_mesh.positions)
     n_modes = length(modes)
+    RT = float(promote_type(RTM, typeof(k), real(typeof(m_shell))))
+    CT = Complex{RT}
     M_arr, N_arr = _sie_vswf_regular_batch(outer_mesh.positions, nₘₐₓ, k, modes)
-    rhs = zeros(ComplexF64, total_dim, 2 * n_modes)
-    e_scale = 2.0 / (one(ComplexF64) + m_shell * m_shell)
+    rhs = zeros(CT, total_dim, 2 * n_modes)
+    ms = CT(m_shell)
+    e_scale = 2.0 / (one(CT) + ms * ms)
 
     @inbounds for (j, _) in enumerate(modes)
         col1 = 2j - 1
@@ -125,8 +137,8 @@ end
 
 # Build the (2 n_modes × 4 N_out) surface-to-VSWF projection matrix mapping solved
 # outer surface traces (e_t, h_t) directly to scattered VSWF coefficients (p, q).
-function _sie_projection_matrix(outer_mesh::_SIEMesh, nₘₐₓ::Int, k::Float64,
-        modes::Vector{Tuple{Int, Int}}; radiation_order::Int = 10)
+function _sie_projection_matrix(outer_mesh::_SIEMesh{S, RTM}, nₘₐₓ::Int, k::Real,
+        modes::Vector{Tuple{Int, Int}}; radiation_order::Int = 10) where {S, RTM}
     pub = _sie_public_rule(outer_mesh, radiation_order)
     n_modes = length(modes)
     n_out = length(outer_mesh.positions)
@@ -136,16 +148,20 @@ function _sie_projection_matrix(outer_mesh::_SIEMesh, nₘₐₓ::Int, k::Float6
     q2 = radiation_order * radiation_order
     basis = pub.basis
 
-    M_arr, N_arr = _sie_vswf_regular_batch(pub.positions, nₘₐₓ, k, modes)
-    P = Matrix{ComplexF64}(undef, 2 * n_modes, 4 * n_out)
-    k2 = k * k
+    RT = float(promote_type(RTM, typeof(k)))
+    CT = Complex{RT}
+    kT = RT(k)
+
+    M_arr, N_arr = _sie_vswf_regular_batch(pub.positions, nₘₐₓ, kT, modes)
+    P = Matrix{CT}(undef, 2 * n_modes, 4 * n_out)
+    k2 = kT * kT
 
     Threads.@threads for j in 1:n_modes
         row1 = 2j - 1
         row2 = 2j
-        z3 = zero(SVector{3, ComplexF64})
-        acc_M = Vector{SVector{3, ComplexF64}}(undef, p2)
-        acc_N = Vector{SVector{3, ComplexF64}}(undef, p2)
+        z3 = zero(SVector{3, CT})
+        acc_M = Vector{SVector{3, CT}}(undef, p2)
+        acc_N = Vector{SVector{3, CT}}(undef, p2)
 
         for pi in 1:n_patches
             fill!(acc_M, z3)
@@ -216,14 +232,15 @@ end
 # outer surface so the two-interface normalized Müller formulation is valid.
 function _sie_check_strict_nesting(outer::AbstractShape, inner_mesh::_SIEMesh,
         cross_order::Int)
-    outer_scale = Float64(rmax(outer))
+    outer_scale = _sie_primal(rmax(outer))
     tol = 1e-6 * outer_scale
     inner_pub = _sie_public_rule(inner_mesh, cross_order)
     for pts in (inner_mesh.positions, inner_pub.positions)
         for pt in pts
-            r_pt = _sie_norm3(pt)
+            pt_p = _sie_primal3(pt)
+            r_pt = _sie_norm3(pt_p)
             r_pt == 0.0 && continue
-            r_out = Float64(radial_value(outer, pt / r_pt))
+            r_out = _sie_primal(radial_value(outer, pt_p / r_pt))
             if r_pt ≥ r_out - tol
                 throw(ArgumentError(
                     "CoreShellShape interfaces must be strictly nested (non-touching) for two-interface SurfaceIntegral"))

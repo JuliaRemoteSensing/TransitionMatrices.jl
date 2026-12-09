@@ -4,9 +4,9 @@
 # polar-graded self/near-patch singular quadrature corrections) and the
 # separated two-interface coupling blocks for CoreShellShape.
 
-function _sie_assemble_self_block(mesh::_SIEMesh, k::Float64,
-        m_out::ComplexF64, m_in::ComplexF64;
-        public_order::Int = 8, near_order::Int = 10, near_factor::Float64 = 1.6)
+function _sie_assemble_self_block(mesh::_SIEMesh{S, RTM}, k::Real,
+        m_out::Complex, m_in::Complex;
+        public_order::Int = 8, near_order::Int = 10, near_factor::Float64 = 1.6) where {S, RTM}
     near_order ≥ 1 || throw(ArgumentError("near_order must be ≥ 1"))
     near_factor ≥ 1.0 || throw(ArgumentError("near_factor must be ≥ 1.0"))
     n_nodes = length(mesh.positions)
@@ -15,17 +15,23 @@ function _sie_assemble_self_block(mesh::_SIEMesh, k::Float64,
     p2 = p * p
     q2 = public_order * public_order
 
-    A = zeros(ComplexF64, 4 * n_nodes, 4 * n_nodes)
-    @inbounds for i in 1:(4 * n_nodes)
-        A[i, i] = one(ComplexF64)
-    end
-    m_out == m_in && return A
+    RT = float(promote_type(RTM, typeof(k), real(typeof(m_out)), real(typeof(m_in))))
+    CT = Complex{RT}
+    kT = RT(k)
+    mo = CT(m_out)
+    mi = CT(m_in)
 
-    denom = m_out * m_out + m_in * m_in
+    A = zeros(CT, 4 * n_nodes, 4 * n_nodes)
+    @inbounds for i in 1:(4 * n_nodes)
+        A[i, i] = one(CT)
+    end
+    mo == mi && return A
+
+    denom = mo * mo + mi * mi
     iszero(denom) && throw(ArgumentError("Normalized Müller form undefined at m_out² + m_in² = 0"))
     c_e1 = 2.0 / denom
-    c_e2 = (2.0im * k) / denom
-    c_h1 = -im * k
+    c_e2 = (2.0im * kT) / denom
+    c_h1 = -im * kT
 
     pub = _sie_public_rule(mesh, public_order)
     near_lists = _sie_near_patch_lists(mesh, near_factor)
@@ -45,14 +51,13 @@ function _sie_assemble_self_block(mesh::_SIEMesh, k::Float64,
         r1, r2, r3, r4 = 4 * ti - 3, 4 * ti - 2, 4 * ti - 1, 4 * ti
 
         # Workspace for accumulating one patch's (3 kernels × 2 target tangents × 3 cart) at p2 local nodes
-        # Stored as 6 vectors of SVector{3, ComplexF64} of length p2
-        n_k1_1 = Vector{SVector{3, ComplexF64}}(undef, p2)
-        n_k1_2 = Vector{SVector{3, ComplexF64}}(undef, p2)
-        n_k2_1 = Vector{SVector{3, ComplexF64}}(undef, p2)
-        n_k2_2 = Vector{SVector{3, ComplexF64}}(undef, p2)
-        n_q_1 = Vector{SVector{3, ComplexF64}}(undef, p2)
-        n_q_2 = Vector{SVector{3, ComplexF64}}(undef, p2)
-        z3 = zero(SVector{3, ComplexF64})
+        n_k1_1 = Vector{SVector{3, CT}}(undef, p2)
+        n_k1_2 = Vector{SVector{3, CT}}(undef, p2)
+        n_k2_1 = Vector{SVector{3, CT}}(undef, p2)
+        n_k2_2 = Vector{SVector{3, CT}}(undef, p2)
+        n_q_1 = Vector{SVector{3, CT}}(undef, p2)
+        n_q_2 = Vector{SVector{3, CT}}(undef, p2)
+        z3 = zero(SVector{3, CT})
 
         for pi in 1:n_patches
             fill!(n_k1_1, z3); fill!(n_k1_2, z3)
@@ -68,7 +73,7 @@ function _sie_assemble_self_block(mesh::_SIEMesh, k::Float64,
                     ns = pub.normals[sidx]
                     ws = pub.weights[sidx]
                     r = _sie_norm3(xt - xs)
-                    gw, gd, qid, qrad = _sie_regional_radial_factors(r, k, m_out, m_in)
+                    gw, gd, qid, qrad = _sie_regional_radial_factors(r, kT, mo, mi)
                     k11, k12, k21, k22, q1, q2v = _sie_point_kernels(
                         xt, nt, t1t, t2t, xs, ns, gw, gd, qid, qrad, r)
                     for j in 1:p2
@@ -86,7 +91,7 @@ function _sie_assemble_self_block(mesh::_SIEMesh, k::Float64,
                 patch = mesh.patches[pi]
                 uo, vo = _sie_project_target(patch, xt)
                 po, _, _, _, _ = _sie_eval_patch(patch, uo, vo)
-                dist = _sie_norm3(po - xt)
+                dist = _sie_norm3(_sie_primal3(po) - _sie_primal3(xt))
                 ratio = dist ≤ 64.0 * eps(Float64) * mesh.scale_radius ? 0.0 :
                         dist / (2.0 * patch.bound_radius)
                 us, vs, ws_param = _sie_duffy_rule(patch, uo, vo, near_order, ratio)
@@ -101,9 +106,9 @@ function _sie_assemble_self_block(mesh::_SIEMesh, k::Float64,
                 @inbounds for qi in eachindex(us)
                     xs, ns, jac, _, _ = _sie_eval_patch(patch, us[qi], vs[qi])
                     r = _sie_norm3(xt - xs)
-                    r ≤ 1e-14 * mesh.scale_radius && continue
+                    _sie_primal(r) ≤ 1e-14 * mesh.scale_radius && continue
                     w_tot = ws_param[qi] * jac
-                    gw, gd, qid, qrad = _sie_regional_radial_factors(r, k, m_out, m_in)
+                    gw, gd, qid, qrad = _sie_regional_radial_factors(r, kT, mo, mi)
                     k11, k12, k21, k22, q1, q2v = _sie_point_kernels(
                         xt, nt, t1t, t2t, xs, ns, gw, gd, qid, qrad, r)
                     pj = 0
@@ -156,9 +161,10 @@ function _sie_assemble_self_block(mesh::_SIEMesh, k::Float64,
 end
 
 # Separated two-interface Müller coupling block (outer <-> inner through shell medium `m_shell`).
-function _sie_assemble_cross_block(target_mesh::_SIEMesh, source_mesh::_SIEMesh,
-        k::Float64, m_shell::ComplexF64, target_m_out::ComplexF64,
-        target_m_in::ComplexF64, sgn::Float64; cross_order::Int = 10)
+function _sie_assemble_cross_block(target_mesh::_SIEMesh{S1, RT1},
+        source_mesh::_SIEMesh{S2, RT2}, k::Real, m_shell::Complex,
+        target_m_out::Complex, target_m_in::Complex, sgn::Float64;
+        cross_order::Int = 10) where {S1, RT1, S2, RT2}
     n_t = length(target_mesh.positions)
     n_s = length(source_mesh.positions)
     n_p = length(source_mesh.patches)
@@ -166,18 +172,26 @@ function _sie_assemble_cross_block(target_mesh::_SIEMesh, source_mesh::_SIEMesh,
     p2 = p * p
     q2 = cross_order * cross_order
 
-    denom = target_m_out * target_m_out + target_m_in * target_m_in
+    RT = float(promote_type(RT1, RT2, typeof(k), real(typeof(m_shell)),
+        real(typeof(target_m_out)), real(typeof(target_m_in))))
+    CT = Complex{RT}
+    kT = RT(k)
+    ms = CT(m_shell)
+    tmo = CT(target_m_out)
+    tmi = CT(target_m_in)
+
+    denom = tmo * tmo + tmi * tmi
     iszero(denom) && throw(ArgumentError("Zero target electric normalization denominator"))
-    ms2 = m_shell * m_shell
+    ms2 = ms * ms
     scale = 2.0 * ms2 / denom
     c_e1 = sgn * scale
-    c_e2 = sgn * scale * (im * k)
-    c_h1 = sgn * (-im * k * ms2)
+    c_e2 = sgn * scale * (im * kT)
+    c_h1 = sgn * (-im * kT * ms2)
     c_h2 = sgn
 
     pub = _sie_public_rule(source_mesh, cross_order)
     basis = pub.basis
-    C = zeros(ComplexF64, 4 * n_t, 4 * n_s)
+    C = zeros(CT, 4 * n_t, 4 * n_s)
 
     Threads.@threads for ti in 1:n_t
         xt = target_mesh.positions[ti]
@@ -186,11 +200,11 @@ function _sie_assemble_cross_block(target_mesh::_SIEMesh, source_mesh::_SIEMesh,
         t2t = target_mesh.t2[ti]
         r1, r2, r3, r4 = 4 * ti - 3, 4 * ti - 2, 4 * ti - 1, 4 * ti
 
-        n_k1_1 = Vector{SVector{3, ComplexF64}}(undef, p2)
-        n_k1_2 = Vector{SVector{3, ComplexF64}}(undef, p2)
-        n_q_1 = Vector{SVector{3, ComplexF64}}(undef, p2)
-        n_q_2 = Vector{SVector{3, ComplexF64}}(undef, p2)
-        z3 = zero(SVector{3, ComplexF64})
+        n_k1_1 = Vector{SVector{3, CT}}(undef, p2)
+        n_k1_2 = Vector{SVector{3, CT}}(undef, p2)
+        n_q_1 = Vector{SVector{3, CT}}(undef, p2)
+        n_q_2 = Vector{SVector{3, CT}}(undef, p2)
+        z3 = zero(SVector{3, CT})
 
         for pi in 1:n_p
             fill!(n_k1_1, z3); fill!(n_k1_2, z3)
@@ -202,7 +216,7 @@ function _sie_assemble_cross_block(target_mesh::_SIEMesh, source_mesh::_SIEMesh,
                 ns = pub.normals[sidx]
                 ws = pub.weights[sidx]
                 r = _sie_norm3(xt - xs)
-                gw, gd, qid, qrad = _sie_cross_radial_factors(r, k, m_shell)
+                gw, gd, qid, qrad = _sie_cross_radial_factors(r, kT, ms)
                 k11, k12, _, _, q1, q2v = _sie_point_kernels(
                     xt, nt, t1t, t2t, xs, ns, gw, gd, qid, qrad, r)
                 for j in 1:p2

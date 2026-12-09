@@ -19,6 +19,12 @@ struct Chebyshev{T, CT} <: AbstractAxisymmetricShape{T, CT}
     ε::T
     n::Int
     m::CT
+    Chebyshev{T, CT}(r₀, ε, n, m) where {T, CT} = new{T, CT}(r₀, ε, Int(n), m)
+end
+
+function Chebyshev(r₀::Real, ε::Real, n::Integer, m::Number)
+    T = promote_type(typeof(r₀), typeof(ε))
+    return Chebyshev{T, typeof(m)}(T(r₀), T(ε), Int(n), m)
 end
 
 function volume_equivalent_radius(c::Chebyshev)
