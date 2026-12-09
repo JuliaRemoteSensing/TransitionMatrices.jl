@@ -31,6 +31,7 @@ include("IITM/index.jl")
 include("SIE/index.jl")
 include("solvers.jl")
 include("STMM/index.jl")
+include("recommend.jl")
 include("io.jl")
 
 # Various types of transition matrices
@@ -62,6 +63,7 @@ export OrderDegreeIterator, rotate, amplitude_matrix, phase_matrix, scattering_m
        AbstractSolver, AbstractFixedSolver, EBCM, IITM, ConformalIITM, ShMatrix,
        SurfaceIntegral, AdaptiveSurfaceIntegral, ClusterTMatrix,
        cluster_transition_matrix, cluster_scattering_properties, vswf_translation_matrix,
+       recommend_solver,
        Iterative, ConvergencePolicy,
        export_tmatrix, load_tmatrix
 

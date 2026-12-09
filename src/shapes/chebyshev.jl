@@ -40,6 +40,14 @@ end
 
 has_symmetric_plane(c::Chebyshev) = iseven(c.n)
 
+function refractive_index(c::Chebyshev{T, CT}, x) where {T, CT}
+    r = hypot(x[1], x[2], x[3])
+    iszero(r) && return c.m
+    ϑ = atan(hypot(x[1], x[2]), x[3])
+    r_surf = c.r₀ * (one(T) + c.ε * cos(c.n * ϑ))
+    return r ≤ r_surf ? c.m : one(CT)
+end
+
 @testitem "Utility functions are correct" begin
     using TransitionMatrices: Chebyshev, volume, volume_equivalent_radius,
                               has_symmetric_plane

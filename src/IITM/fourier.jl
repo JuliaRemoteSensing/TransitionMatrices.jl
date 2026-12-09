@@ -218,6 +218,9 @@ end
 #   which is algebraically identical to Johnson (1988) Eq. (97) / Bi et al. (2013)
 #   Eq. (38) while needing only ONE 3L×3L factorization with 2L RHS columns
 #   instead of two separate LU solves (adapted from Guanglang Xu (2026), MIT).
+@inline _iitm_default_rmin(s::AbstractShape{T}) where {T} =
+    (hasfield(typeof(s), :m) || s isa CoreShellShape) ? rmin(s) : zero(T)
+
 function _iitm_seed_coeffs(s::AbstractShape{T, CT}, k, rₘᵢₙ, nₘₐₓ) where {T, CT}
     if rₘᵢₙ ≤ zero(T)
         return zeros(CT, nₘₐₓ), zeros(CT, nₘₐₓ)
@@ -234,7 +237,9 @@ function _iitm_seed_coeffs(s::AbstractShape{T, CT}, k, rₘᵢₙ, nₘₐₓ) w
             return bhmie(T, k * rₘᵢₙ, s.inner.m; nₘₐₓ = nₘₐₓ)
         end
     end
-    return bhmie(T, k * rₘᵢₙ, s.m; nₘₐₓ = nₘₐₓ)
+    m_seed = hasfield(typeof(s), :m) ? s.m :
+             refractive_index(s, (zero(T), zero(T), zero(T)))
+    return bhmie(T, k * rₘᵢₙ, m_seed; nₘₐₓ = nₘₐₓ)
 end
 
 function _iitm_riccati_step(::Type{CT}, 𝐓, 𝐔, 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ, s_curr, s_ratio, degs, wri,

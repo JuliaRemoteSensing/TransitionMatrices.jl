@@ -32,13 +32,14 @@ Sh-matrix variants, IITM).
 
 ```@autodocs
 Modules = [TransitionMatrices]
-Pages = ["solvers.jl", "backend.jl", "parallel.jl",
+Pages = ["solvers.jl", "recommend.jl", "backend.jl", "parallel.jl",
     "EBCM/index.jl", "EBCM/axisymmetric.jl", "EBCM/routines.jl",
     "EBCM/shmatrix.jl", "EBCM/stabilization.jl",
     "IITM/index.jl", "IITM/axisymmetric.jl", "IITM/arbitrary.jl",
     "IITM/nfold.jl", "IITM/conformal.jl", "IITM/fourier.jl",
     "SIE/index.jl", "SIE/mesh.jl", "SIE/kernels.jl", "SIE/assembly.jl",
     "SIE/iterative.jl", "SIE/mlfma.jl", "SIE/modal.jl",
+    "STMM/translation.jl", "STMM/solver.jl", "STMM/plane_wave.jl",
     "Mie/index.jl", "Mie/bhmie.jl", "Mie/bhcoat.jl", "Mie/MieTransitionMatrix.jl"]
 Filter = t -> !startswith(string(Base.nameof(t)), "_")
 ```
@@ -77,7 +78,7 @@ The differentiation framework and its backends (see
 ```@autodocs
 Modules = [TransitionMatrices]
 Pages = ["linearization.jl", "Mie/linearization.jl",
-    "EBCM/linearization.jl", "IITM/linearization.jl"]
+    "EBCM/linearization.jl", "IITM/linearization.jl", "SIE/linearization.jl"]
 Filter = t -> !startswith(string(Base.nameof(t)), "_")
 ```
 
