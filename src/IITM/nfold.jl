@@ -23,7 +23,7 @@ Returns:
 - `𝐓`: a `TransitionMatrix` struct representing the T-Matrix.
 """
 function transition_matrix_iitm(s::AbstractNFoldShape{N, T, CT}, λ, nₘₐₓ, Nr, Nϑ,
-        Nφ; rₘᵢₙ = rmin(s), backend::AbstractComputeBackend = CPUBackend(),
+        Nφ; rₘᵢₙ = _iitm_default_rmin(s), backend::AbstractComputeBackend = CPUBackend(),
         dist::AbstractDistribution = SerialDistribution()) where {N, T, CT}
     _check_dist_eltype(CT, dist)
     if backend isa KABackend && !(T === Float64 || T === Float32)

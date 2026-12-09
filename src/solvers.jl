@@ -391,8 +391,7 @@ function transition_matrix(s::AbstractShape{T}, λ, slv::IITM;
     # Built-in homogeneous shapes and CoreShellShape have exact analytic inscribed-sphere seeds;
     # unrestricted external AbstractShape wrappers default to rₘᵢₙ = 0 so inhomogeneous interiors
     # (e.g. core-shell or radial-gradient media) are always integrated faithfully from the origin.
-    default_rmin = (hasfield(typeof(s), :m) || s isa CoreShellShape) ? rmin(s) : zero(T)
-    rₘᵢₙ = slv.rₘᵢₙ === nothing ? default_rmin : slv.rₘᵢₙ
+    rₘᵢₙ = slv.rₘᵢₙ === nothing ? _iitm_default_rmin(s) : slv.rₘᵢₙ
     if slv.Nφ === nothing
         return transition_matrix_iitm(s, λ, slv.nₘₐₓ, slv.Nr, slv.Nϑ; rₘᵢₙ, backend, dist)
     elseif s isa AbstractNFoldShape

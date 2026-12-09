@@ -23,7 +23,7 @@ Returns:
 - `𝐓`: a `TransitionMatrix` struct representing the T-Matrix.
 """
 function transition_matrix_iitm(s::AbstractShape{T, CT}, λ, nₘₐₓ, Nr, Nϑ,
-        Nφ; rₘᵢₙ = rmin(s), backend::AbstractComputeBackend = CPUBackend()) where {T, CT}
+        Nφ; rₘᵢₙ = _iitm_default_rmin(s), backend::AbstractComputeBackend = CPUBackend()) where {T, CT}
     if backend isa KABackend && !(T === Float64 || T === Float32)
         throw(ArgumentError("KABackend IITM requires Float32 or Float64 geometry precision, got $T"))
     end

@@ -22,7 +22,7 @@ Returns:
 - `𝐓`: an `AxisymmetricTransitionMatrix` struct representing the T-Matrix.
 """
 function transition_matrix_iitm(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐₓ, Nr, Nϑ
-        ; rₘᵢₙ = rmin(s), backend::AbstractComputeBackend = CPUBackend(),
+        ; rₘᵢₙ = _iitm_default_rmin(s), backend::AbstractComputeBackend = CPUBackend(),
         dist::AbstractDistribution = SerialDistribution()) where {T, CT}
     _check_dist_eltype(CT, dist)
     if backend isa KABackend && !(T === Float64 || T === Float32)
