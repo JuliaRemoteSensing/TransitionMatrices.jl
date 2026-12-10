@@ -6,10 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-10
+
 ### Added
 
 - **Boundary-matching solvers & posterior residual diagnostics (`src/PMM/`)**
-  (integrated from `BoundaryTMatrixMethods.jl`):
+  (integrated from `BoundaryTMatrixMethods.jl`, PR #38):
   - `SVM`, `PMM`, and `PMMGuidedIITM` (`<: AbstractFixedSolver`) dispatching
     `transition_matrix(shape, λ, slv)` and composing with `ClusterTMatrix`.
   - Low-level boundary system, residual diagnostics, and applicability gate API:
@@ -21,6 +23,36 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     `pmm_residual_corrected_tmatrix`, `pmm_guided_iitm`, `auto_tmatrix`,
     `trust_blend_tmatrix`, `truncate_tmatrix`, `relative_tmatrix_error`,
     `mueller_relative_error`, and `cross_section_relative_errors`.
+
+### Changed & Improved
+
+- **Pure-Julia `Wigxjpf v0.4` integration & lock-free vectorized recurrences (PR #39)**:
+  - Upgraded `Wigxjpf` compat from `0.3` to `0.4` (pure Julia, removing the
+    `Wigxjpf_jll` binary dependency and removing global `_WIGXJPF_LOCK`
+    serialization across threads and processes).
+  - Vectorized `AxisymmetricTransitionMatrix.jl`, `AbstractTransitionMatrix.jl`,
+    and `_build_cluster_gaunt_tables` (`STMM/translation.jl`) with
+    Schulten–Gordon `wig3jj_all_j3!` sweeps (`expansion_coefficients` 11×–85×
+    faster for axisymmetric particles, 4.5× faster for general 3D particles;
+    `scattering_matrix` 9× faster).
+- **Contiguous 3-scalar SIMD `IITM` & `ConformalIITM` `U`-matrix assembly (PR #39, #40)**:
+  - Pre-packed contiguous angular tables and transposed quadrature-weighted
+    Fourier tables in `src/IITM/{fourier,nfold,arbitrary,conformal}.jl`
+    (`iitm/nfold_prism6` ~30× faster; `ConformalIITM` 1.9×–2.7× faster on
+    faceted bullets).
+- **Zero-allocation STMM translator & QR-first Block-GMRES (PR #39, #40)**:
+  - Added `@atomic`-published per-thread `_TranslatorScratch` workspace in
+    `src/STMM/translation.jl` and `LAPACK.trcon!`-guarded Householder QR
+    least-squares in `src/SIE/iterative.jl` (~2× speedup on 16-sphere STMM
+    `:gmres` and `:fmm`).
+- **Streamlined `SIE` radial kernels & patch geometry (PR #39, #40)**:
+  - Eliminated duplicate `_sie_complex_expm1` work in `src/SIE/kernels.jl` and
+    added `@inline _sie_eval_patch_pos_n_jac` skipping unused tangent frames on
+    Duffy quadrature points.
+- **Zero-FLINT regular `Float64` factorial and `SuperSpheroid` volume (PR #39)**:
+  - Added precomputed `Float64` factorial table (`0..170`) and pure-Julia
+    Lanczos `lgamma` (`0 B` allocations on `Float64`; arbitrary-precision
+    `Arblib` paths preserved for `Double64`/`Float128`/`BigFloat`/`Arb`).
 
 ## [0.8.0] - 2026-12-09
 
