@@ -404,34 +404,19 @@ end
 function _conformal_assemble_U_nfold!(𝐔, it, d, πₘₙ, τ, w, Nϑ, coeff_ε, coeff_εinv,
         kr, a½, A, N, sympl)
     CT = eltype(𝐔)
-    fill!(𝐔, zero(CT))
-    Nϑ == 0 && return nothing
-    Threads.@threads for (q, (n′, m′)) in it
-        for (p, (n, m)) in it
-            sig = iseven(m + m′) ? 1 : -1
-            if sympl
-                c = iseven(n + m + n′ + m′) ? 2 : 0
-                c̃ = 2 - c
-            else
-                c = 1
-                c̃ = 1
-            end
-            U = zero(SMatrix{3, 3, CT})
-            freq = m′ - m
-            for i in 1:Nϑ
-                pptt = πₘₙ[i, n, m] * πₘₙ[i, n′, m′] + τ[i, n, m] * τ[i, n′, m′]
-                pttp = πₘₙ[i, n, m] * τ[i, n′, m′] + τ[i, n, m] * πₘₙ[i, n′, m′]
-                dd = d[i, n, m] * d[i, n′, m′]
-                cε = coeff_ε[freq, i]
-                cεinv = coeff_εinv[freq, i]
-                U += w[i] * @SMatrix [c*pptt*cε -c̃*im*pttp*cε 0
-                                      c̃*im*pttp*cε c*pptt*cε 0
-                                      0 0 c * a½[n] * a½[n′] * dd * cεinv]
-            end
-            U *= (kr)^2 * sig * A[n] * A[n′] * N / 2 / π
-            𝐔[(3p - 2):(3p), (3q - 2):(3q)] .= U
-        end
+    if Nϑ == 0
+        fill!(𝐔, zero(CT))
+        return nothing
     end
+    T = eltype(w)
+    nₘₐₓ = last(axes(d, 2))
+    π_blk, τ_blk, d_blk, n_vec, m_vec = _iitm_pack_angular_block(πₘₙ, τ, d, it, Nϑ, T)
+    wcε = Matrix{CT}(undef, Nϑ, 4 * nₘₐₓ + 1)
+    wcεinv = Matrix{CT}(undef, Nϑ, 4 * nₘₐₓ + 1)
+    _iitm_transpose_weighted_fourier!(wcε, wcεinv, coeff_ε, coeff_εinv, w, Nϑ, nₘₐₓ)
+    scale_fac = (kr)^2 * N / (2 * T(π))
+    _iitm_assemble_U_fourier!(𝐔, π_blk, τ_blk, d_blk, n_vec, m_vec,
+        wcε, wcεinv, A, a½, scale_fac, sympl, Nϑ, nₘₐₓ)
     return nothing
 end
 
@@ -441,28 +426,73 @@ function _conformal_assemble_U_axisym(::Type{CT}, m, nₘₐₓ, d, πₘₙ, τ
     nn = nₘₐₓ - nₘᵢₙ + 1
     𝐔 = zeros(CT, 3nn, 3nn)
     Nϑ == 0 && return 𝐔
+    T = eltype(w)
     cε = m² - 1
     cεinv = (m² - 1) / m²
-    for n in nₘᵢₙ:nₘₐₓ, n′ in nₘᵢₙ:nₘₐₓ
-        if sympl
-            c = iseven(n + n′) ? 2 : 0
-            c̃ = 2 - c
-        else
-            c = 1
-            c̃ = 1
-        end
-        U = zero(SMatrix{3, 3, CT})
+    kr2 = (kr)^2
+    zCT = zero(CT)
+    # Contiguous (Nϑ × nn) slices for unit-stride @simd dot products
+    π_p = Matrix{T}(undef, Nϑ, nn)
+    τ_p = Matrix{T}(undef, Nϑ, nn)
+    d_p = Matrix{T}(undef, Nϑ, nn)
+    @inbounds for j in 1:nn
+        n = nₘᵢₙ + j - 1
         for i in 1:Nϑ
-            pptt = πₘₙ[i, n, m] * πₘₙ[i, n′, m] + τ[i, n, m] * τ[i, n′, m]
-            pttp = πₘₙ[i, n, m] * τ[i, n′, m] + τ[i, n, m] * πₘₙ[i, n′, m]
-            dd = d[i, n, m] * d[i, n′, m]
-            U += w[i] * @SMatrix [c*pptt*cε -c̃*im*pttp*cε 0
-                                  c̃*im*pttp*cε c*pptt*cε 0
-                                  0 0 c * a½[n] * a½[n′] * dd * cεinv]
+            π_p[i, j] = πₘₙ[i, n, m]
+            τ_p[i, j] = τ[i, n, m]
+            d_p[i, j] = d[i, n, m]
         end
-        U *= A[n] * A[n′] * (kr)^2
-        view(𝐔, (3(n - nₘᵢₙ + 1) - 2):(3(n - nₘᵢₙ + 1)),
-            (3(n′ - nₘᵢₙ + 1) - 2):(3(n′ - nₘᵢₙ + 1))) .= U
+    end
+    @inbounds for j in 1:nn
+        n′ = nₘᵢₙ + j - 1
+        An′ = A[n′]; a½n′ = a½[n′]
+        q3 = 3j; q1 = q3 - 2; q2 = q3 - 1
+        for k in 1:nn
+            n = nₘᵢₙ + k - 1
+            pref = A[n] * An′ * kr2
+            p3 = 3k; p1 = p3 - 2; p2 = p3 - 1
+            if sympl
+                if iseven(n + n′)
+                    u11 = zero(T); u33 = zero(T)
+                    @simd for i in 1:Nϑ
+                        wi = w[i]
+                        u11 += wi * (π_p[i, k] * π_p[i, j] + τ_p[i, k] * τ_p[i, j])
+                        u33 += wi * (d_p[i, k] * d_p[i, j])
+                    end
+                    p2c = T(2) * pref
+                    v11 = p2c * cε * u11
+                    v33 = p2c * a½[n] * a½n′ * cεinv * u33
+                    𝐔[p1, q1] = v11; 𝐔[p1, q2] = zCT; 𝐔[p1, q3] = zCT
+                    𝐔[p2, q1] = zCT; 𝐔[p2, q2] = v11; 𝐔[p2, q3] = zCT
+                    𝐔[p3, q1] = zCT; 𝐔[p3, q2] = zCT; 𝐔[p3, q3] = v33
+                else
+                    u12 = zero(T)
+                    @simd for i in 1:Nϑ
+                        u12 += w[i] * (π_p[i, k] * τ_p[i, j] + τ_p[i, k] * π_p[i, j])
+                    end
+                    v21 = (T(2) * pref * im * cε) * u12
+                    𝐔[p1, q1] = zCT; 𝐔[p1, q2] = -v21; 𝐔[p1, q3] = zCT
+                    𝐔[p2, q1] = v21; 𝐔[p2, q2] = zCT;  𝐔[p2, q3] = zCT
+                    𝐔[p3, q1] = zCT; 𝐔[p3, q2] = zCT;  𝐔[p3, q3] = zCT
+                end
+            else
+                u11 = zero(T); u12 = zero(T); u33 = zero(T)
+                @simd for i in 1:Nϑ
+                    wi = w[i]
+                    πk = π_p[i, k]; πj = π_p[i, j]
+                    τk = τ_p[i, k]; τj = τ_p[i, j]
+                    u11 += wi * (πk * πj + τk * τj)
+                    u12 += wi * (πk * τj + τk * πj)
+                    u33 += wi * (d_p[i, k] * d_p[i, j])
+                end
+                v11 = pref * cε * u11
+                v21 = (pref * im * cε) * u12
+                v33 = pref * a½[n] * a½n′ * cεinv * u33
+                𝐔[p1, q1] = v11; 𝐔[p1, q2] = -v21; 𝐔[p1, q3] = zCT
+                𝐔[p2, q1] = v21; 𝐔[p2, q2] = v11;  𝐔[p2, q3] = zCT
+                𝐔[p3, q1] = zCT; 𝐔[p3, q2] = zCT;  𝐔[p3, q3] = v33
+            end
+        end
     end
     return 𝐔
 end
@@ -1105,4 +1135,39 @@ end
         backend = bk64)
     @test_throws ArgumentError transition_matrix(pr_d64, Double64(λ), ConformalIITM(3, 4, 8);
         backend = bk64)
+end
+
+@testitem "ConformalIITM SIMD edge paths and SIE QR/SVD lstsq condition fallback" begin
+    nmax = 3
+    ϑ_half = [0.4, 0.9, 1.3]
+    w_half = [0.25, 0.35, 0.2]
+    ϑ_full = vcat(ϑ_half, π .- ϑ_half)
+    w_full = vcat(w_half, w_half)
+    d_h, π_h, τ_h = TransitionMatrices._conformal_angular_tables_nonneg(Float64, nmax, ϑ_half)
+    d_f, π_f, τ_f = TransitionMatrices._conformal_angular_tables_nonneg(Float64, nmax, ϑ_full)
+    a½ = [sqrt(Float64(n * (n + 1))) for n in 1:nmax]
+    A = [sqrt((2n + 1) / (2.0 * n * (n + 1))) for n in 1:nmax]
+    m² = ComplexF64(1.5^2)
+    U_sym = TransitionMatrices._conformal_assemble_U_axisym(
+        ComplexF64, 1, nmax, d_h, π_h, τ_h, w_half, length(ϑ_half), m², 1.2, a½, A, true)
+    U_nosym = TransitionMatrices._conformal_assemble_U_axisym(
+        ComplexF64, 1, nmax, d_f, π_f, τ_f, w_full, length(ϑ_full), m², 1.2, a½, A, false)
+    @test isapprox(U_nosym, U_sym; rtol = 1e-13, atol = 1e-14)
+
+    # Zero-node guard in _conformal_assemble_U_nfold!
+    𝐔0 = ones(ComplexF64, 3, 3)
+    TransitionMatrices._conformal_assemble_U_nfold!(
+        𝐔0, [(1, (1, 0))], d_h, π_h, τ_h, Float64[], 0, nothing, nothing, 1.0, a½, A, 6, true)
+    @test all(iszero, 𝐔0)
+
+    # Ill-conditioned upper-triangular R with unit diagonal triggers LAPACK.trcon! -> SVD fallback
+    t = 1e10 + 0.1
+    H = ComplexF64[1.0 t t; 0.0 1.0 t; 0.0 0.0 1.0]
+    rhs = ComplexF64[1.0; 2.0; 3.0][:, :]
+    y = TransitionMatrices._sie_lstsq_svd(H, rhs)
+    F = TransitionMatrices.LinearAlgebra.svd(H)
+    cutoff = 1e-13 * F.S[1]
+    y_svd = F.Vt' * ([s > cutoff ? inv(s) : 0.0 for s in F.S] .* (F.U' * rhs))
+    @test isapprox(y, y_svd; rtol = 1e-12, atol = 1e-12)
+    @test isempty(TransitionMatrices._sie_lstsq_svd(zeros(ComplexF64, 0, 0), zeros(ComplexF64, 0, 1)))
 end

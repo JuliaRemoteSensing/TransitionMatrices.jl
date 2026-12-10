@@ -131,6 +131,27 @@ struct _SIEPatch{S, RT <: Real}
     bound_radius::Float64
 end
 
+# Fast patch evaluation returning only (pos, n̂, jac), skipping unused tangent frame (t1, t2)
+@inline function _sie_eval_patch_pos_n_jac(p::_SIEPatch{S, RT}, u::Float64, v::Float64) where {S, RT}
+    cube = p.face_normal + u * p.axis1 + v * p.axis2
+    inv_len = inv(_sie_norm3(cube))
+    dir = cube * inv_len
+    d1 = (p.axis1 - dir * _sie_dot3(dir, p.axis1)) * inv_len
+    d2 = (p.axis2 - dir * _sie_dot3(dir, p.axis2)) * inv_len
+    r, grad = radial_value_and_gradient(p.shape, dir)
+    rT = RT(r)
+    gT = SVector{3, RT}(RT(grad[1]), RT(grad[2]), RT(grad[3]))
+    dr1 = _sie_dot3(gT, d1)
+    dr2 = _sie_dot3(gT, d2)
+    dp1 = rT * d1 + dr1 * dir
+    dp2 = rT * d2 + dr2 * dir
+    raw_n = _sie_cross3(dp1, dp2)
+    jac = _sie_norm3(raw_n)
+    n̂ = raw_n * inv(jac)
+    pos = p.center_offset + rT * dir
+    return pos, n̂, jac
+end
+
 function _sie_eval_patch(p::_SIEPatch{S, RT}, u::Float64, v::Float64) where {S, RT}
     cube = p.face_normal + u * p.axis1 + v * p.axis2
     len = _sie_norm3(cube)

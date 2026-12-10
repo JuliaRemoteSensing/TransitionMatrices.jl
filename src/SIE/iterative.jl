@@ -4,7 +4,7 @@
 # for irregular and internally inhomogeneous dielectric particles",
 # Zenodo, doi:10.5281/zenodo.24000896 (MIT License, Copyright (c) 2026 Guanglang Xu).
 
-using LinearAlgebra: LinearAlgebra, qr, svd, norm
+using LinearAlgebra: LinearAlgebra, LAPACK, qr, qr!, svd, norm, UpperTriangular, ldiv!
 
 # ── Rank-deflated restarted Block-GMRES with fixed right preconditioning ──────
 
@@ -26,8 +26,21 @@ end
 
 function _sie_lstsq_svd(H::AbstractMatrix{ComplexF64}, rhs::AbstractMatrix{ComplexF64};
         rcond::Float64 = 1e-13)
+    m, n = size(H)
+    (m == 0 || n == 0) && return zeros(ComplexF64, n, size(rhs, 2))
+    # Fast Householder QR path when R is well-conditioned (O(n^2) LAPACK.trcon! condition check,
+    # catching ill-conditioned off-diagonals too; falls back to SVD otherwise)
+    if m >= n
+        F_qr = qr!(Matrix(H))
+        R = Matrix(F_qr.R)
+        rcond_est = LAPACK.trcon!('1', 'U', 'N', R)
+        if isfinite(rcond_est) && rcond_est > 100.0 * rcond
+            Qtb = F_qr.Q' * rhs
+            return ldiv!(UpperTriangular(R), Matrix(view(Qtb, 1:n, :)))
+        end
+    end
     F = svd(Matrix(H))
-    isempty(F.S) && return zeros(ComplexF64, size(H, 2), size(rhs, 2))
+    isempty(F.S) && return zeros(ComplexF64, n, size(rhs, 2))
     cutoff = rcond * F.S[1]
     invS = [s > cutoff ? inv(s) : 0.0 for s in F.S]
     return F.Vt' * (invS .* (F.U' * rhs))
