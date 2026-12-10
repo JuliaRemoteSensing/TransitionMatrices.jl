@@ -90,7 +90,7 @@ function _sie_assemble_self_block(mesh::_SIEMesh{S, RTM}, k::Real,
                 # Self or near patch: Duffy polar-graded quadrature directly around projected target
                 patch = mesh.patches[pi]
                 uo, vo = _sie_project_target(patch, xt)
-                po, _, _, _, _ = _sie_eval_patch(patch, uo, vo)
+                po, _, _ = _sie_eval_patch_pos_n_jac(patch, uo, vo)
                 dist = _sie_norm3(_sie_primal3(po) - _sie_primal3(xt))
                 ratio = dist ≤ 64.0 * eps(Float64) * mesh.scale_radius ? 0.0 :
                         dist / (2.0 * patch.bound_radius)
@@ -104,7 +104,7 @@ function _sie_assemble_self_block(mesh::_SIEMesh{S, RTM}, k::Real,
                 Bv = _sie_barycentric_matrix(lnodes, lv_q)
 
                 @inbounds for qi in eachindex(us)
-                    xs, ns, jac, _, _ = _sie_eval_patch(patch, us[qi], vs[qi])
+                    xs, ns, jac = _sie_eval_patch_pos_n_jac(patch, us[qi], vs[qi])
                     r = _sie_norm3(xt - xs)
                     _sie_primal(r) ≤ 1e-14 * mesh.scale_radius && continue
                     w_tot = ws_param[qi] * jac
