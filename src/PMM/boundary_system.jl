@@ -51,8 +51,9 @@ function _pmm_angular_values(m::Integer, nmax::Integer, theta::Real)
 end
 
 function _pmm_mn_components(n::Integer, rho, psi_n, psip_n, d_n, pi_n, tau_n)
-    z = psi_n / rho
-    dz = psip_n / rho
+    γ_n = sqrt((2n + 1) / (4π * n * (n + 1)))
+    z = γ_n * (psi_n / rho)
+    dz = γ_n * (psip_n / rho)
 
     m_r = zero(ComplexF64)
     m_theta = 1im * pi_n * z
@@ -98,6 +99,9 @@ function boundary_system_m(shape, lambda::Real, nmax::Integer,
     _pmm_check_axisymmetric_shape(shape)
     0 <= m <= nmax || throw(ArgumentError("m must satisfy 0 <= m <= nmax"))
     ngauss >= 1 || throw(ArgumentError("ngauss must be >= 1"))
+    if has_symmetric_plane(shape) && !iseven(ngauss)
+        throw(ArgumentError("ngauss must be even for shapes with a reflection plane (got $ngauss)"))
+    end
 
     nmin = max(1, m)
     ns = collect(nmin:nmax)

@@ -47,7 +47,8 @@ function _pmm_split_blocks(system::BoundarySystemM)
 end
 
 function _pmm_external_projector(D)
-    qmat = Matrix(qr(Matrix(D)).Q)[:, 1:size(D, 2)]
+    k = min(size(D, 1), size(D, 2))
+    qmat = Matrix(qr(Matrix(D)).Q)[:, 1:k]
     return v -> v .- qmat * (qmat' * v)
 end
 
@@ -183,10 +184,15 @@ end
 Evaluate whether PMM converges stably and satisfies boundary-residual and
 passive-energy gates for `shape` at wavelength `λ`.
 """
+function _pmm_next_even(n::Integer)
+    ni = Int(n)
+    return iseven(ni) ? ni : ni + 1
+end
+
 function diagnose_pmm_applicability(shape, lambda::Real, nmax::Integer;
                                     ngauss::Integer = 120,
                                     refined_nmax::Integer = nmax + 2,
-                                    refined_ngauss::Integer = max(ngauss + 40, ceil(Int, 1.5 * ngauss)),
+                                    refined_ngauss::Integer = _pmm_next_even(max(ngauss + 40, ceil(Int, 1.5 * ngauss))),
                                     regularization::Real = 0.0,
                                     convergence_tol::Real = 5e-3,
                                     residual_tol::Real = 0.5,

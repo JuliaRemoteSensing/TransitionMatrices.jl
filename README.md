@@ -91,7 +91,7 @@ flowchart TB
         IITM["Invariant Imbedding<br/>IITM · ConformalIITM<br/>(large / faceted / inhomogeneous)"]
         SIE["Surface Integral (Müller)<br/>SurfaceIntegral · AdaptiveSIE<br/>(:lu · :gmres · :mlfma)"]
 
-        PMM -->|"residual-gated refinement<br/>PMMGuidedIITM / auto_tmatrix"| IITM
+        PMM -->|"residual-gated refinement (PMMGuidedIITM)<br/>&amp; selector fallback (auto_tmatrix)"| IITM
         MIE -.->|"inscribed-sphere seed"| IITM
         SIE -.->|"hybrid IITM feedback"| IITM
     end
@@ -109,9 +109,9 @@ flowchart TB
     subgraph Post["4. Outputs, Derivatives &amp; Backends"]
         direction LR
         OBS["Far-Field Observables<br/>Cext · Csca · Cabs · ω · g<br/>scattering_matrix · orientation_average"]
-        NF["Near-Field<br/>vswf · total_field · internal_field"]
+        NF["Near-Field<br/>vswf · total_field<br/>internal_field (via shape/EBCM)"]
         LIN["Differentiable T-Matrix<br/>Mie · EBCM · IITM · SIE<br/>Linearization / Jacobians"]
-        IO["Backends &amp; I/O<br/>CPU · GPU (KA) · MPI<br/>Double64 · Float128 · Arb<br/>HDF5 (.tmat.h5)"]
+        IO["Backends &amp; I/O<br/>CPU · GPU (KA) · MPI<br/>Double64 · Float128 · Arb (Mie/EBCM/IITM/SIE)<br/>HDF5 (.tmat.h5)"]
     end
 
     Single --> OBS & NF & LIN & IO
