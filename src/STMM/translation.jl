@@ -212,6 +212,98 @@ end
 #     A_{m,ν,n}(-d ẑ) = (-1)^{n + ν} A_{m,ν,n}(+d ẑ)
 #     B_{m,ν,n}(-d ẑ) = (-1)^{n + ν + 1} B_{m,ν,n}(+d ẑ)
 #   (VALID FOR BOTH :regular AND :outgoing because reflection z -> -z reverses ẑ while keeping d > 0 positive!).
+# Reusable per-thread workspace for zero-allocation `_apply_factored_translator!`
+mutable struct _TranslatorScratch
+    n_cap::Int
+    k_cap::Int
+    X_tmp_M::Matrix{ComplexF64}
+    X_tmp_N::Matrix{ComplexF64}
+    X_rot_M::Matrix{ComplexF64}
+    X_rot_N::Matrix{ComplexF64}
+    Y_rot_M::Matrix{ComplexF64}
+    Y_rot_N::Matrix{ComplexF64}
+    Sm::Matrix{ComplexF64}
+    Sn::Matrix{ComplexF64}
+    Dm::Matrix{ComplexF64}
+    Dn::Matrix{ComplexF64}
+    A_eff::Matrix{ComplexF64}
+    B_eff::Matrix{ComplexF64}
+    Y_tmp_M::Matrix{ComplexF64}
+    Y_tmp_N::Matrix{ComplexF64}
+end
+
+function _TranslatorScratch(n_cap::Int = 8, k_cap::Int = 8)
+    n_modes = n_cap * (n_cap + 2)
+    w_max = 2 * n_cap + 1
+    return _TranslatorScratch(
+        n_cap, k_cap,
+        Matrix{ComplexF64}(undef, w_max, k_cap),
+        Matrix{ComplexF64}(undef, w_max, k_cap),
+        Matrix{ComplexF64}(undef, n_modes, k_cap),
+        Matrix{ComplexF64}(undef, n_modes, k_cap),
+        Matrix{ComplexF64}(undef, n_modes, k_cap),
+        Matrix{ComplexF64}(undef, n_modes, k_cap),
+        Matrix{ComplexF64}(undef, n_cap, k_cap),
+        Matrix{ComplexF64}(undef, n_cap, k_cap),
+        Matrix{ComplexF64}(undef, n_cap, k_cap),
+        Matrix{ComplexF64}(undef, n_cap, k_cap),
+        Matrix{ComplexF64}(undef, n_cap, n_cap),
+        Matrix{ComplexF64}(undef, n_cap, n_cap),
+        Matrix{ComplexF64}(undef, w_max, k_cap),
+        Matrix{ComplexF64}(undef, w_max, k_cap),
+    )
+end
+
+mutable struct _AtomicTrScratchVec
+    @atomic val::Vector{_TranslatorScratch}
+end
+
+const _TR_SCRATCH_LOCK = ReentrantLock()
+const _TR_SCRATCH_VEC = _AtomicTrScratchVec(_TranslatorScratch[])
+
+@inline function _get_translator_scratch(n_req::Int, k_req::Int)::_TranslatorScratch
+    tid = Threads.threadid()
+    vec = @atomic :acquire _TR_SCRATCH_VEC.val
+    ws = if tid <= length(vec)
+        @inbounds vec[tid]
+    else
+        lock(_TR_SCRATCH_LOCK) do
+            tid_now = Threads.threadid()
+            v = @atomic :acquire _TR_SCRATCH_VEC.val
+            if tid_now > length(v)
+                nv = Vector{_TranslatorScratch}(undef, max(tid_now, Threads.maxthreadid()))
+                for i in eachindex(v); nv[i] = v[i]; end
+                for i in (length(v) + 1):length(nv); nv[i] = _TranslatorScratch(n_req, k_req); end
+                @atomic :release _TR_SCRATCH_VEC.val = nv
+                v = nv
+            end
+            v[tid_now]
+        end
+    end
+    if ws.n_cap < n_req || ws.k_cap < k_req
+        nc = max(n_req, ws.n_cap)
+        kc = max(k_req, ws.k_cap)
+        n_modes = nc * (nc + 2)
+        w_max = 2 * nc + 1
+        ws.n_cap = nc; ws.k_cap = kc
+        ws.X_tmp_M = Matrix{ComplexF64}(undef, w_max, kc)
+        ws.X_tmp_N = Matrix{ComplexF64}(undef, w_max, kc)
+        ws.X_rot_M = Matrix{ComplexF64}(undef, n_modes, kc)
+        ws.X_rot_N = Matrix{ComplexF64}(undef, n_modes, kc)
+        ws.Y_rot_M = Matrix{ComplexF64}(undef, n_modes, kc)
+        ws.Y_rot_N = Matrix{ComplexF64}(undef, n_modes, kc)
+        ws.Sm = Matrix{ComplexF64}(undef, nc, kc)
+        ws.Sn = Matrix{ComplexF64}(undef, nc, kc)
+        ws.Dm = Matrix{ComplexF64}(undef, nc, kc)
+        ws.Dn = Matrix{ComplexF64}(undef, nc, kc)
+        ws.A_eff = Matrix{ComplexF64}(undef, nc, nc)
+        ws.B_eff = Matrix{ComplexF64}(undef, nc, nc)
+        ws.Y_tmp_M = Matrix{ComplexF64}(undef, w_max, kc)
+        ws.Y_tmp_N = Matrix{ComplexF64}(undef, w_max, kc)
+    end
+    return ws
+end
+
 function _apply_factored_translator!(Y::AbstractMatrix{ComplexF64},
         tr::_FactoredTranslator, X::AbstractMatrix{ComplexF64};
         reverse_dir::Bool = false)
@@ -226,33 +318,41 @@ function _apply_factored_translator!(Y::AbstractMatrix{ComplexF64},
     neg_z = xor(tr.is_axial_neg, reverse_dir)
     skip_rot = tr.is_axial_pos || tr.is_axial_neg
 
-    # 1. De-interleave (M, N) and rotate source X into axial frame:
-    #    X_rot_M[n] (2n+1 × K), X_rot_N[n] (2n+1 × K)
-    X_rot_M = Vector{Matrix{ComplexF64}}(undef, N_src)
-    X_rot_N = Vector{Matrix{ComplexF64}}(undef, N_src)
+    ws = _get_translator_scratch(max(N_dst, N_src), K)
+    X_rot_M = ws.X_rot_M
+    X_rot_N = ws.X_rot_N
+    Y_rot_M = ws.Y_rot_M
+    Y_rot_N = ws.Y_rot_N
+
+    # 1. De-interleave (M, N) and rotate source X into axial frame in-place (zero allocations!)
     for n in 1:N_src
         w = 2n + 1
         off = _vswf_degree_offset(n)
-        Xm = Matrix{ComplexF64}(undef, w, K)
-        Xn = Matrix{ComplexF64}(undef, w, K)
-        @inbounds for c in 1:K, idx in 1:w
-            r0 = 2 * (off + idx - 1)
-            Xm[idx, c] = X[r0 + 1, c]
-            Xn[idx, c] = X[r0 + 2, c]
-        end
+        rng = (off + 1):(off + w)
         if skip_rot
-            X_rot_M[n] = Xm
-            X_rot_N[n] = Xn
+            @inbounds for c in 1:K, idx in 1:w
+                r0 = 2 * (off + idx - 1)
+                X_rot_M[off + idx, c] = X[r0 + 1, c]
+                X_rot_N[off + idx, c] = X[r0 + 2, c]
+            end
         else
+            Xm = @view ws.X_tmp_M[1:w, 1:K]
+            Xn = @view ws.X_tmp_N[1:w, 1:K]
+            @inbounds for c in 1:K, idx in 1:w
+                r0 = 2 * (off + idx - 1)
+                Xm[idx, c] = X[r0 + 1, c]
+                Xn[idx, c] = X[r0 + 2, c]
+            end
             Dn_adj = adjoint(D_src[n])
-            X_rot_M[n] = Dn_adj * Xm
-            X_rot_N[n] = Dn_adj * Xn
+            mul!(view(X_rot_M, rng, 1:K), Dn_adj, Xm)
+            mul!(view(X_rot_N, rng, 1:K), Dn_adj, Xn)
         end
     end
 
-    # 2. Apply block-diagonal axial (A_m, B_m) for each m ∈ -m_max:m_max via BLAS-3 GEMM
-    Y_rot_M = [zeros(ComplexF64, 2ν + 1, K) for ν in 1:N_dst]
-    Y_rot_N = [zeros(ComplexF64, 2ν + 1, K) for ν in 1:N_dst]
+    # 2. Apply block-diagonal axial (A_m, B_m) for each m ∈ -m_max:m_max via in-place BLAS-3 GEMM
+    n_dst_modes = N_dst * (N_dst + 2)
+    fill!(view(Y_rot_M, 1:n_dst_modes, 1:K), zero(ComplexF64))
+    fill!(view(Y_rot_N, 1:n_dst_modes, 1:K), zero(ComplexF64))
 
     for m in (-m_max):m_max
         ma = abs(m)
@@ -262,73 +362,94 @@ function _apply_factored_translator!(Y::AbstractMatrix{ComplexF64},
         Am_base = tr.A_pos[ma + 1]
         Bm_base = tr.B_pos[ma + 1]
 
-        # Fast zero-copy path when forward +z-oriented and m ≥ 0; otherwise apply exact parity/transpose
+        Sm = @view ws.Sm[1:ns, 1:K]
+        Sn = @view ws.Sn[1:ns, 1:K]
+        @inbounds for c in 1:K, j in 1:ns
+            n = lo + j - 1
+            row = _vswf_degree_offset(n) + m + n + 1
+            Sm[j, c] = X_rot_M[row, c]
+            Sn[j, c] = X_rot_N[row, c]
+        end
+
+        Dm = @view ws.Dm[1:nd, 1:K]
+        Dn = @view ws.Dn[1:nd, 1:K]
+
         if !reverse_dir && !neg_z && m ≥ 0
-            A_eff = Am_base
-            B_eff = Bm_base
+            mul!(Dm, Am_base, Sm)
+            mul!(Dn, Am_base, Sn)
+            if m != 0
+                mul!(Dm, Bm_base, Sn, one(ComplexF64), one(ComplexF64))
+                mul!(Dn, Bm_base, Sm, one(ComplexF64), one(ComplexF64))
+            end
+        elseif !reverse_dir && !neg_z && m < 0
+            # A_eff == Am_base, B_eff == -Bm_base (zero copy!)
+            mul!(Dm, Am_base, Sm)
+            mul!(Dn, Am_base, Sn)
+            mul!(Dm, Bm_base, Sn, -one(ComplexF64), one(ComplexF64))
+            mul!(Dn, Bm_base, Sm, -one(ComplexF64), one(ComplexF64))
+        elseif reverse_dir && !tr.is_axial_neg
+            # A_eff == transpose(Am_base), B_eff == (-sgn_B_m) * transpose(Bm_base) (zero copy!)
+            sB = m < 0 ? one(ComplexF64) : -one(ComplexF64)
+            mul!(Dm, transpose(Am_base), Sm)
+            mul!(Dn, transpose(Am_base), Sn)
+            if m != 0
+                mul!(Dm, transpose(Bm_base), Sn, sB, one(ComplexF64))
+                mul!(Dn, transpose(Bm_base), Sm, sB, one(ComplexF64))
+            end
         else
-            A_eff = Matrix{ComplexF64}(undef, nd, ns)
-            B_eff = Matrix{ComplexF64}(undef, nd, ns)
+            A_eff = @view ws.A_eff[1:nd, 1:ns]
+            B_eff = @view ws.B_eff[1:nd, 1:ns]
             sgn_B_m = m < 0 ? -1.0 : 1.0
             @inbounds for j in 1:ns, i in 1:nd
                 ν = lo + i - 1
                 n = lo + j - 1
                 if reverse_dir
-                    if tr.is_axial_neg
-                        par = isodd(n + ν) ? -1.0 : 1.0
-                        A_eff[i, j] = par * Am_base[j, i]
-                        B_eff[i, j] = par * sgn_B_m * Bm_base[j, i]
-                    else
-                        A_eff[i, j] = Am_base[j, i]
-                        B_eff[i, j] = -sgn_B_m * Bm_base[j, i]
-                    end
+                    par = isodd(n + ν) ? -1.0 : 1.0
+                    A_eff[i, j] = par * Am_base[j, i]
+                    B_eff[i, j] = par * sgn_B_m * Bm_base[j, i]
                 else
-                    if neg_z
-                        par = isodd(n + ν) ? -1.0 : 1.0
-                        A_eff[i, j] = par * Am_base[i, j]
-                        B_eff[i, j] = -par * sgn_B_m * Bm_base[i, j]
-                    else
-                        A_eff[i, j] = Am_base[i, j]
-                        B_eff[i, j] = sgn_B_m * Bm_base[i, j]
-                    end
+                    par = isodd(n + ν) ? -1.0 : 1.0
+                    A_eff[i, j] = par * Am_base[i, j]
+                    B_eff[i, j] = -par * sgn_B_m * Bm_base[i, j]
                 end
             end
-        end
-
-        # Gather source slice for azimuthal order m across n = lo:N_src
-        Sm = Matrix{ComplexF64}(undef, ns, K)
-        Sn = Matrix{ComplexF64}(undef, ns, K)
-        @inbounds for c in 1:K, j in 1:ns
-            n = lo + j - 1
-            Sm[j, c] = X_rot_M[n][m + n + 1, c]
-            Sn[j, c] = X_rot_N[n][m + n + 1, c]
-        end
-
-        # BLAS-3 GEMM: Dm = A*Sm + B*Sn, Dn = B*Sm + A*Sn
-        Dm = A_eff * Sm
-        Dn = A_eff * Sn
-        if m != 0
-            mul!(Dm, B_eff, Sn, one(ComplexF64), one(ComplexF64))
-            mul!(Dn, B_eff, Sm, one(ComplexF64), one(ComplexF64))
+            mul!(Dm, A_eff, Sm)
+            mul!(Dn, A_eff, Sn)
+            if m != 0
+                mul!(Dm, B_eff, Sn, one(ComplexF64), one(ComplexF64))
+                mul!(Dn, B_eff, Sm, one(ComplexF64), one(ComplexF64))
+            end
         end
 
         @inbounds for c in 1:K, i in 1:nd
             ν = lo + i - 1
-            Y_rot_M[ν][m + ν + 1, c] = Dm[i, c]
-            Y_rot_N[ν][m + ν + 1, c] = Dn[i, c]
+            row = _vswf_degree_offset(ν) + m + ν + 1
+            Y_rot_M[row, c] = Dm[i, c]
+            Y_rot_N[row, c] = Dn[i, c]
         end
     end
 
-    # 3. Rotate destination back to lab frame and accumulate into Y
+    # 3. Rotate destination back to lab frame and accumulate into Y in-place (zero allocations!)
     for ν in 1:N_dst
         w = 2ν + 1
         off = _vswf_degree_offset(ν)
-        Ym = skip_rot ? Y_rot_M[ν] : D_dst[ν] * Y_rot_M[ν]
-        Yn = skip_rot ? Y_rot_N[ν] : D_dst[ν] * Y_rot_N[ν]
-        @inbounds for c in 1:K, idx in 1:w
-            r0 = 2 * (off + idx - 1)
-            Y[r0 + 1, c] += Ym[idx, c]
-            Y[r0 + 2, c] += Yn[idx, c]
+        rng = (off + 1):(off + w)
+        if skip_rot
+            @inbounds for c in 1:K, idx in 1:w
+                r0 = 2 * (off + idx - 1)
+                Y[r0 + 1, c] += Y_rot_M[off + idx, c]
+                Y[r0 + 2, c] += Y_rot_N[off + idx, c]
+            end
+        else
+            Ym = @view ws.Y_tmp_M[1:w, 1:K]
+            Yn = @view ws.Y_tmp_N[1:w, 1:K]
+            mul!(Ym, D_dst[ν], view(Y_rot_M, rng, 1:K))
+            mul!(Yn, D_dst[ν], view(Y_rot_N, rng, 1:K))
+            @inbounds for c in 1:K, idx in 1:w
+                r0 = 2 * (off + idx - 1)
+                Y[r0 + 1, c] += Ym[idx, c]
+                Y[r0 + 2, c] += Yn[idx, c]
+            end
         end
     end
     return Y
