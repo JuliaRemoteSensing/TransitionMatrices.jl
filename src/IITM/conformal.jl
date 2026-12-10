@@ -1138,7 +1138,6 @@ end
 end
 
 @testitem "ConformalIITM SIMD edge paths and SIE QR/SVD lstsq condition fallback" begin
-    using LinearAlgebra: svd
     nmax = 3
     ϑ_half = [0.4, 0.9, 1.3]
     w_half = [0.25, 0.35, 0.2]
@@ -1166,7 +1165,7 @@ end
     H = ComplexF64[1.0 t t; 0.0 1.0 t; 0.0 0.0 1.0]
     rhs = ComplexF64[1.0; 2.0; 3.0][:, :]
     y = TransitionMatrices._sie_lstsq_svd(H, rhs)
-    F = svd(H)
+    F = TransitionMatrices.LinearAlgebra.svd(H)
     cutoff = 1e-13 * F.S[1]
     y_svd = F.Vt' * ([s > cutoff ? inv(s) : 0.0 for s in F.S] .* (F.U' * rhs))
     @test isapprox(y, y_svd; rtol = 1e-12, atol = 1e-12)
