@@ -333,13 +333,11 @@ function expansion_coefficients(𝐓::AxisymmetricTransitionMatrix{CT, N, V, T},
                 lom > him && continue
                 lm_lo = lom >> 1
                 lm_hi = him >> 1
-                sgnm = isodd(n′ + m) ? -1.0 : 1.0
-                c00 = sgnm * ss[n′] * d00
-                c0m0 = sgnm * ss[n′] * d0m0
+                fac = (isodd(n′ + m) ? -1.0 : 1.0) * ss[n′]
                 for l in lm_lo:lm_hi
-                    w = wm[l - lm_lo + 1]
-                    sm00_vec[l + 1] += w * c00
-                    sm0m0_vec[l + 1] += w * c0m0
+                    cg = fac * wm[l - lm_lo + 1]
+                    sm00_vec[l + 1] += cg * d00
+                    sm0m0_vec[l + 1] += cg * d0m0
                 end
             end
 
@@ -365,16 +363,12 @@ function expansion_coefficients(𝐓::AxisymmetricTransitionMatrix{CT, N, V, T},
                     lm_lo = max(2, lom >> 1)
                     lm_base = lom >> 1
                     lm_hi = him >> 1
-                    sgnm = isodd(n′ - m) ? -1.0 : 1.0
-                    fac = sgnm * ss[n′]
-                    c22 = fac * d22
-                    c2m2 = fac * d2m2
-                    c02 = fac * d02
+                    fac = (isodd(n′ - m) ? -1.0 : 1.0) * ss[n′]
                     for l in lm_lo:lm_hi
-                        w = wm[l - lm_base + 1]
-                        sm22_vec[l + 1] += w * c22
-                        sm2m2_vec[l + 1] += w * c2m2
-                        sm02_vec[l + 1] += w * c02
+                        cg = fac * wm[l - lm_base + 1]
+                        sm22_vec[l + 1] += cg * d22
+                        sm2m2_vec[l + 1] += cg * d2m2
+                        sm02_vec[l + 1] += cg * d02
                     end
                 end
                 for l in max(2, l_lo):l_hi
@@ -389,11 +383,11 @@ function expansion_coefficients(𝐓::AxisymmetricTransitionMatrix{CT, N, V, T},
         end
     end
 
-    g₀₀ = OffsetArray(sum(g₀₀_rows), 0:(2N))
-    g₀₋₀ = OffsetArray(sum(g₀₋₀_rows), 0:(2N))
-    g₂₂ = OffsetArray(sum(g₂₂_rows), 0:(2N))
-    g₂₋₂ = OffsetArray(sum(g₂₋₂_rows), 0:(2N))
-    g₀₂ = OffsetArray(sum(g₀₂_rows), 0:(2N))
+    g₀₀ = OffsetArray(reduce(+, g₀₀_rows; init = zeros(Float64, 2N + 1)), 0:(2N))
+    g₀₋₀ = OffsetArray(reduce(+, g₀₋₀_rows; init = zeros(Float64, 2N + 1)), 0:(2N))
+    g₂₂ = OffsetArray(reduce(+, g₂₂_rows; init = zeros(Float64, 2N + 1)), 0:(2N))
+    g₂₋₂ = OffsetArray(reduce(+, g₂₋₂_rows; init = zeros(Float64, 2N + 1)), 0:(2N))
+    g₀₂ = OffsetArray(reduce(+, g₀₂_rows; init = zeros(ComplexF64, 2N + 1)), 0:(2N))
 
     α₁ = g₀₀ + g₀₋₀
     α₂ = g₂₂ + g₂₋₂

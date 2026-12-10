@@ -366,7 +366,7 @@ end
 function _iitm_assemble_U_fourier!(𝐔::Matrix{CT}, π_blk::Matrix{T}, τ_blk::Matrix{T},
         d_blk::Matrix{T}, n_vec::Vector{Int}, m_vec::Vector{Int},
         wcε::Matrix{CT}, wcεinv::Matrix{CT}, A, a½,
-        scale_fac::T, sym_plane::Bool, Nϑ::Int, nₘₐₓ::Int) where {T, CT}
+        scale_fac, sym_plane::Bool, Nϑ::Int, nₘₐₓ::Int) where {T, CT}
     M = length(n_vec)
     freq_off = 2 * nₘₐₓ + 1
     zCT = zero(CT)

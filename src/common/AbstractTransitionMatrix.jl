@@ -682,13 +682,12 @@ function expansion_coefficients(𝐓::AbstractTransitionMatrix{CT, N}, λ;
                     lm_lo = lom >> 1
                     lm_hi = him >> 1
                     fac = (isodd(n′ + m) ? -1.0 : 1.0) * ssnp
-                    c1 = fac * d1; c2 = fac * d2; c3 = fac * d3
                     for l in lm_lo:lm_hi
-                        w = wm[l - lm_lo + 1]
+                        cg = fac * wm[l - lm_lo + 1]
                         li = l + 1
-                        sm[1, li] += w * c1
-                        sm[2, li] += w * c2
-                        sm[3, li] += w * c3
+                        sm[1, li] += cg * d1
+                        sm[2, li] += cg * d2
+                        sm[3, li] += cg * d3
                     end
                 end
 
@@ -716,15 +715,14 @@ function expansion_coefficients(𝐓::AbstractTransitionMatrix{CT, N}, λ;
                         lm_lo = max(2, lm_base)
                         lm_hi = him >> 1
                         fac = (isodd(n′ - m) ? -1.0 : 1.0) * ssnp
-                        c4 = fac * d4; c5 = fac * d5; c6 = fac * d6; c7 = fac * d7; c8 = fac * d8
                         for l in lm_lo:lm_hi
-                            w = wm[l - lm_base + 1]
+                            cg = fac * wm[l - lm_base + 1]
                             li = l + 1
-                            sm[4, li] += w * c4
-                            sm[5, li] += w * c5
-                            sm[6, li] += w * c6
-                            sm[7, li] += w * c7
-                            sm[8, li] += w * c8
+                            sm[4, li] += cg * d4
+                            sm[5, li] += cg * d5
+                            sm[6, li] += cg * d6
+                            sm[7, li] += cg * d7
+                            sm[8, li] += cg * d8
                         end
                     end
                     for l in max(2, l_lo):l_hi
@@ -745,9 +743,9 @@ function expansion_coefficients(𝐓::AbstractTransitionMatrix{CT, N}, λ;
             end
         end
 
-        g = g_rows[1]
-        for n in 2:N
-            g .+= g_rows[n]
+        g = zeros(ComplexF64, 8, 2N + 1)
+        for gn in g_rows
+            g .+= gn
         end
 
         α₁ = OffsetArray([0.5 * real(g[1, i] + 2g[2, i] + g[3, i]) for i in 1:(2N + 1)], 0:(2N))
