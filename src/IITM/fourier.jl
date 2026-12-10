@@ -327,6 +327,119 @@ function _iitm_repack_axisym!(Ts, nₘₐₓ)
     return Ts
 end
 
+# ── Fast Contiguous SIMD U-Matrix Assembly (shared by nfold.jl & arbitrary.jl)
+
+function _iitm_pack_angular_block(πₘₙ, τ, d, it, Nϑ::Int, ::Type{T}) where {T}
+    M = length(it)
+    π_blk = Matrix{T}(undef, Nϑ, M)
+    τ_blk = Matrix{T}(undef, Nϑ, M)
+    d_blk = Matrix{T}(undef, Nϑ, M)
+    n_vec = Vector{Int}(undef, M)
+    m_vec = Vector{Int}(undef, M)
+    @inbounds for (idx, (_, (n, m))) in enumerate(it)
+        n_vec[idx] = n
+        m_vec[idx] = m
+        for i in 1:Nϑ
+            π_blk[i, idx] = πₘₙ[i, n, m]
+            τ_blk[i, idx] = τ[i, n, m]
+            d_blk[i, idx] = d[i, n, m]
+        end
+    end
+    return π_blk, τ_blk, d_blk, n_vec, m_vec
+end
+
+function _iitm_transpose_weighted_fourier!(wcε::Matrix{CT}, wcεinv::Matrix{CT},
+        coeff_ε, coeff_εinv, w, Nϑ::Int, nₘₐₓ::Int) where {CT}
+    cε_p = parent(coeff_ε)
+    cεi_p = parent(coeff_εinv)
+    nfreq = 4 * nₘₐₓ + 1
+    @inbounds for f in 1:nfreq
+        for i in 1:Nϑ
+            wi = w[i]
+            wcε[i, f] = wi * cε_p[f, i]
+            wcεinv[i, f] = wi * cεi_p[f, i]
+        end
+    end
+    return nothing
+end
+
+function _iitm_assemble_U_fourier!(𝐔::Matrix{CT}, π_blk::Matrix{T}, τ_blk::Matrix{T},
+        d_blk::Matrix{T}, n_vec::Vector{Int}, m_vec::Vector{Int},
+        wcε::Matrix{CT}, wcεinv::Matrix{CT}, A, a½,
+        scale_fac, sym_plane::Bool, Nϑ::Int, nₘₐₓ::Int) where {T, CT}
+    M = length(n_vec)
+    freq_off = 2 * nₘₐₓ + 1
+    zCT = zero(CT)
+    Threads.@threads for q in 1:M
+        @inbounds begin
+            n′ = n_vec[q]
+            m′ = m_vec[q]
+            An′ = A[n′]
+            a½n′ = a½[n′]
+            q3 = 3q
+            q1 = q3 - 2
+            q2 = q3 - 1
+            for p in 1:M
+                n = n_vec[p]
+                m = m_vec[p]
+                sig = iseven(m + m′) ? one(T) : -one(T)
+                pref = scale_fac * sig * A[n] * An′
+                fidx = (m′ - m) + freq_off
+                p3 = 3p
+                p1 = p3 - 2
+                p2 = p3 - 1
+
+                if sym_plane
+                    if iseven(n + m + n′ + m′)
+                        u11 = zCT
+                        u33 = zCT
+                        @simd for i in 1:Nϑ
+                            pptt = π_blk[i, p] * π_blk[i, q] + τ_blk[i, p] * τ_blk[i, q]
+                            u11 += wcε[i, fidx] * pptt
+                            u33 += wcεinv[i, fidx] * (d_blk[i, p] * d_blk[i, q])
+                        end
+                        p2c = T(2) * pref
+                        v11 = p2c * u11
+                        v33 = p2c * a½[n] * a½n′ * u33
+                        𝐔[p1, q1] = v11; 𝐔[p1, q2] = zCT; 𝐔[p1, q3] = zCT
+                        𝐔[p2, q1] = zCT; 𝐔[p2, q2] = v11; 𝐔[p2, q3] = zCT
+                        𝐔[p3, q1] = zCT; 𝐔[p3, q2] = zCT; 𝐔[p3, q3] = v33
+                    else
+                        u12 = zCT
+                        @simd for i in 1:Nϑ
+                            pttp = π_blk[i, p] * τ_blk[i, q] + τ_blk[i, p] * π_blk[i, q]
+                            u12 += wcε[i, fidx] * pttp
+                        end
+                        v21 = (T(2) * pref * im) * u12
+                        𝐔[p1, q1] = zCT; 𝐔[p1, q2] = -v21; 𝐔[p1, q3] = zCT
+                        𝐔[p2, q1] = v21; 𝐔[p2, q2] = zCT;  𝐔[p2, q3] = zCT
+                        𝐔[p3, q1] = zCT; 𝐔[p3, q2] = zCT;  𝐔[p3, q3] = zCT
+                    end
+                else
+                    u11 = zCT
+                    u12 = zCT
+                    u33 = zCT
+                    @simd for i in 1:Nϑ
+                        cε = wcε[i, fidx]
+                        πp = π_blk[i, p]; πq = π_blk[i, q]
+                        τp = τ_blk[i, p]; τq = τ_blk[i, q]
+                        u11 += cε * (πp * πq + τp * τq)
+                        u12 += cε * (πp * τq + τp * πq)
+                        u33 += wcεinv[i, fidx] * (d_blk[i, p] * d_blk[i, q])
+                    end
+                    v11 = pref * u11
+                    v21 = (pref * im) * u12
+                    v33 = pref * a½[n] * a½n′ * u33
+                    𝐔[p1, q1] = v11; 𝐔[p1, q2] = -v21; 𝐔[p1, q3] = zCT
+                    𝐔[p2, q1] = v21; 𝐔[p2, q2] = v11;  𝐔[p2, q3] = zCT
+                    𝐔[p3, q1] = zCT; 𝐔[p3, q2] = zCT;  𝐔[p3, q3] = v33
+                end
+            end
+        end
+    end
+    return 𝐔
+end
+
 function _iitm_gather_general(Ts, its, nₘₐₓ, ::Type{CT}) where {CT}
     𝐓′ = OffsetArray(zeros(CT, 2nₘₐₓ + 1, nₘₐₓ, 2nₘₐₓ + 1, nₘₐₓ, 2, 2),
         (-nₘₐₓ):nₘₐₓ, 1:nₘₐₓ, (-nₘₐₓ):nₘₐₓ, 1:nₘₐₓ, 1:2, 1:2)

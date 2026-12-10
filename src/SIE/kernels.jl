@@ -6,37 +6,48 @@
 #   - Electric trace: n̂ × E_total, Magnetic trace: n̂ × (Z₀ H_total)
 #   - Three tangential kernels: (K_ε, K_diff, Q_diff)
 
+const _SIE_INV_INT = ntuple(i -> 1.0 / Float64(i), 36)
+
 @inline function _sie_complex_expm1(z::Complex{RT}) where {RT <: Real}
     a, b = real(z), imag(z)
-    cb = cos(b)
-    sb = sin(b)
-    sh = sin(0.5 * b)
-    re = expm1(a) * cb - 2.0 * sh * sh
-    im_v = exp(a) * sb
-    return Complex(re, im_v)
+    sb, cb = sincos(b)
+    ema = expm1(a)
+    ea = ema + one(RT)
+    cosm1 = abs(b) < RT(0.5) ? (-RT(2) * sin(RT(0.5) * b)^2) : (cb - one(RT))
+    re = ema * cb + cosm1
+    im_v = ea * sb
+    return Complex(re, im_v), Complex(ea * cb, im_v)
 end
 
 @inline function _sie_exp_moments(z::Complex{RT}) where {RT <: Real}
     CT = Complex{RT}
-    if abs(z) < one(RT)
+    if abs2(z) < one(RT)
         s0 = zero(CT)
         s1 = zero(CT)
         s2 = zero(CT)
         term = one(CT)
-        for deg in 0:31
-            s0 += term / (deg + 1)
-            s1 += term / (deg + 2)
-            s2 += term / (deg + 3)
-            term = term * z / (deg + 1)
+        # Early exit when |term|^2 <= eps(RT)^2 * |s0|^2 (converges in ~8-16 steps for |z| < 1)
+        tol2 = eps(RT)^2 * RT(0.0625)
+        @inbounds for deg in 0:31
+            inv1 = RT(_SIE_INV_INT[deg + 1])
+            inv2 = RT(_SIE_INV_INT[deg + 2])
+            inv3 = RT(_SIE_INV_INT[deg + 3])
+            s0 += term * inv1
+            s1 += term * inv2
+            s2 += term * inv3
+            term = (term * z) * inv1
+            if deg >= 5 && abs2(term) <= tol2 * max(one(RT), abs2(s0))
+                break
+            end
         end
-        return s0, s1, s2
+        return s0, s1, s2, z * s0
     else
-        ez = exp(z)
+        expm1_z, ez = _sie_complex_expm1(z)
         invz = inv(z)
-        m0 = _sie_complex_expm1(z) * invz
+        m0 = expm1_z * invz
         m1 = (ez - m0) * invz
-        m2 = (ez - 2.0 * m1) * invz
-        return m0, m1, m2
+        m2 = (ez - RT(2) * m1) * invz
+        return m0, m1, m2, expm1_z
     end
 end
 
@@ -55,22 +66,26 @@ end
         anchor, other, sgn = mi, mo, -one(RT)
     end
     Δm = other - anchor
-    phase = kT * anchor * rT
-    arg = im * (kT * Δm * rT)
-    m0, m1, m2 = _sie_exp_moments(arg)
-    e_phase = exp(im * phase)
+    kr = kT * rT
+    phase = anchor * kr
+    arg = im * (Δm * kr)
+    m0, m1, m2, expm1_arg = _sie_exp_moments(arg)
+    # Fast cis(real(phase)) when anchor is lossless (imag(anchor) == 0)
+    e_phase = iszero(imag(phase)) ? cis(real(phase)) : exp(im * phase)
     a_first = Δm * (anchor * m0 + Δm * m1)
     first_term = -sgn * a_first
-    second_term = sgn * (a_first - im * kT * rT * Δm *
-                  (anchor * anchor * m0 + 2.0 * anchor * Δm * m1 + Δm * Δm * m2))
+    second_term = sgn * (a_first - im * kr * Δm *
+                  (anchor * anchor * m0 + RT(2) * anchor * Δm * m1 + Δm * Δm * m2))
     ε_delta = (mi - mo) * (mi + mo)
-    inv_4π = inv(4.0 * π)
+    inv_4π = RT(1 / (4.0 * π))
+    inv_r = inv(rT)
+    inv_4π_r = inv_4π * inv_r
+    e_4π_r = e_phase * inv_4π_r
     grad_diff = e_phase * first_term * (kT * kT * inv_4π)
-    grad_weighted = ε_delta * e_phase * (im * phase - one(RT)) * (inv_4π / (rT * rT)) +
+    grad_weighted = ε_delta * (e_4π_r * inv_r) * (im * phase - one(RT)) +
                     other * other * grad_diff
-    q_id = e_phase * (ε_delta + other * other * sgn * _sie_complex_expm1(arg) +
-                      first_term) * (inv_4π / rT)
-    q_rad = e_phase * second_term * (inv_4π / rT)
+    q_id = e_4π_r * (ε_delta + other * other * sgn * expm1_arg + first_term)
+    q_rad = e_4π_r * second_term
     return grad_weighted, grad_diff, q_id, q_rad
 end
 
@@ -82,14 +97,16 @@ end
     rT, kT, ms = RT(r), RT(k), CT(m_shell)
     ks = kT * ms
     phase = ks * rT
-    e_4π = exp(im * phase) / (4.0 * π)
+    e_phase = iszero(imag(phase)) ? cis(real(phase)) : exp(im * phase)
+    e_4π = e_phase * RT(1 / (4.0 * π))
     first = e_4π * (im * phase - one(RT))
-    second = e_4π * (3.0 - 3.0im * phase - phase * phase)
-    inv_r2 = inv(rT * rT)
-    inv_ks2r3 = inv(ks * ks * rT * rT * rT)
+    second = e_4π * (RT(3) - RT(3) * im * phase - phase * phase)
+    inv_r = inv(rT)
+    inv_r2 = inv_r * inv_r
+    inv_ks2r3 = inv(ks * ks) * (inv_r2 * inv_r)
     grad_weighted = first * inv_r2
     grad_diff = zero(CT)
-    q_id = e_4π / rT + first * inv_ks2r3
+    q_id = e_4π * inv_r + first * inv_ks2r3
     q_rad = second * inv_ks2r3
     return grad_weighted, grad_diff, q_id, q_rad
 end
@@ -102,7 +119,8 @@ end
         x_s::SVector{3}, n_s::SVector{3},
         grad_w::Complex, grad_d::Complex, q_id::Complex, q_rad::Complex,
         r::Real)
-    d = (x_t - x_s) / r
+    inv_r = inv(r)
+    d = (x_t - x_s) * inv_r
     nt_d = _sie_dot3(n_t, d)
 
     # Helper: for magnetic kernel M(f) = f * (d ⊗ n_t - (n_t · d) I)
@@ -121,9 +139,6 @@ end
     k2_row2 = grad_d * m2_tan
 
     # Electric dyadic kernel: Q = n_t × (q_id I + q_rad d ⊗ d)
-    # Row 1: t1ᵀ (n_t × D) = (t1 × n_t)ᵀ D = (-t2)ᵀ D
-    # Row 2: t2ᵀ (n_t × D) = (t2 × n_t)ᵀ D = (+t1)ᵀ D
-    # (Since t1, t2, n_t form a right-handed basis: t2 = n_t × t1 => t1 × n_t = -t2, t2 × n_t = +t1!)
     q_row1_raw = -(q_id * t2_t + (q_rad * t2_d) * d)
     q_row2_raw = (q_id * t1_t + (q_rad * t1_d) * d)
     q_row1 = q_row1_raw - _sie_dot3(q_row1_raw, n_s) * n_s

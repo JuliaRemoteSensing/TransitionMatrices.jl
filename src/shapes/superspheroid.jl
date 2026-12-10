@@ -40,6 +40,10 @@ SuperSpheroid(a, c, n, m) = SuperSpheroid{typeof(a), typeof(m)}(a, c, n, m)
 # needless detour and, because `BigFloat(::Arb)` uses the *global* precision, silently
 # truncate high-precision `T` (Arb, large BigFloat). `precision(x)` reads the instance's
 # precision, so Float64/Double64/Float128/BigFloat/Arb shapes each compute at their own.
+@inline function _beta_lgamma(x::Float64, y::Float64)
+    return exp(_lanczos_lgamma(x) + _lanczos_lgamma(y) - _lanczos_lgamma(x + y))
+end
+
 function _beta_lgamma(x::T, y::T) where {T <: Real}
     prec = max(precision(x), precision(y))
     lΓx = Arblib.lgamma!(Arb(; prec), Arb(x; prec); prec)

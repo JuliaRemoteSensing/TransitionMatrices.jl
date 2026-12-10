@@ -154,27 +154,19 @@ function expansion_coefficients(𝐓::AxisymmetricTransitionMatrix{CT, N, V, T},
 
     T1 = OffsetArray(zeros(ComplexF64, 2N + 1, N, N), (-N):N, 1:N, 1:N)
     T2 = OffsetArray(zeros(ComplexF64, 2N + 1, N, N), (-N):N, 1:N, 1:N)
-    A1 = zeros(ComplexF64, N, N)
-    A2 = zeros(ComplexF64, N, N)
     B1 = OffsetArray(zeros(ComplexF64, 2N + 1, 2N + 1, N), 0:(2N), (-N):N, 1:N)
     B2 = OffsetArray(zeros(ComplexF64, 2N + 1, 2N + 1, N), 0:(2N), (-N):N, 1:N)
-
-    tid_offset = VERSION >= v"1.11" ? Threads.nthreads(:interactive) : 0
-    nthreads = Threads.nthreads()
-
-    return lock(_WIGXJPF_LOCK) do
-        wig_table_init(4N, 3)
-        @sync for i in 1:nthreads
-            StableTasks.@spawnat i + tid_offset wig_thread_temp_init(4N)
-        end
-        try
 
     @debug "Calculating B..."
     Threads.@threads for n in 1:N
         @debug "n = $n..."
+        # Thread-local A1(n′, n₁), A2(n′, n₁) and reusable wig3jj_all_j3! buffer
+        A1_n = OffsetArray(zeros(ComplexF64, N, N + n + 1), 1:N, 0:(N + n))
+        A2_n = OffsetArray(zeros(ComplexF64, N, N + n + 1), 1:N, 0:(N + n))
+        wbuf = Vector{Float64}(undef, 2N + 2)
 
         # Calculate T1 and T2
-        for n′ in 1:N
+        @inbounds for n′ in 1:N
             for m in 0:min(n, n′)
                 T11 = 𝐓[m, n, m, n′, 1, 1]
                 T12 = 𝐓[m, n, m, n′, 1, 2]
@@ -190,30 +182,45 @@ function expansion_coefficients(𝐓::AxisymmetricTransitionMatrix{CT, N, V, T},
             end
         end
 
-        for n₁ in 0:(N + n)
-            # Calculate A1 and A2
-            for n′ in max(1, abs(n - n₁)):min(N, n₁ + n)
-                a₁ = 0.0im
-                a₂ = 0.0im
-                for m₁ in (-min(n, n′)):min(n, n′)
-                    cg = clebschgordan(n, m₁, n₁, 0, n′)
-                    a₁ += cg * T1[m₁, n′, n]
-                    a₂ += cg * T2[m₁, n′, n]
+        # Vectorized A1/A2 via wig3jj_all_j3! across ALL n₁ ∈ |n - n′| : n + n′
+        # cg(n, m₁, n₁, 0, n′) = (-1)^(n′ + m₁) * ss[n′] * wig3jj(2n, 2n′, 2n₁, 2m₁, -2m₁, 0)
+        # Note A1/A2 divides by ss[n′], so ss[n′] cancels identically!
+        @inbounds for n′ in 1:N
+            ci_fac = ci[n′ - n]
+            mlim = min(n, n′)
+            for m₁ in (-mlim):mlim
+                t1v = T1[m₁, n′, n] * ci_fac
+                t2v = T2[m₁, n′, n] * ci_fac
+                (iszero(t1v) && iszero(t2v)) && continue
+                lo2, hi2 = wig3jj_all_j3!(wbuf, 2n, 2n′, 2m₁, -2m₁)
+                lo2 > hi2 && continue
+                lo = lo2 >> 1
+                hi = min(hi2 >> 1, N + n)
+                sgn = isodd(n′ + m₁) ? -1.0 : 1.0
+                for n₁ in lo:hi
+                    w = sgn * wbuf[n₁ - lo + 1]
+                    A1_n[n′, n₁] += w * t1v
+                    A2_n[n′, n₁] += w * t2v
                 end
-                a₁ *= ci[n′ - n] / ss[n′]
-                a₂ *= ci[n′ - n] / ss[n′]
-                A1[n′, n] = a₁
-                A2[n′, n] = a₂
             end
+        end
 
-            # Calculate B1 and B2
+        # Vectorized B1/B2 via wig3jj_all_j3! across ALL n′ ∈ |n - n₁| : min(N, n + n₁)
+        # cg(n, m, n₁, 1 - m, n′) = (-1)^(n - n₁ + 1) * ss[n′] * wig3jj(2n, 2n₁, 2n′, 2m, 2(1-m), -2)
+        @inbounds for n₁ in 0:(N + n)
+            sgn_b = isodd(n - n₁ + 1) ? -1.0 : 1.0
             for m in max(1 - n₁, -n):min(n₁ + 1, n)
+                lo2, hi2 = wig3jj_all_j3!(wbuf, 2n, 2n₁, 2m, 2 * (1 - m))
+                lo2 > hi2 && continue
+                lo = lo2 >> 1
+                hi = min(hi2 >> 1, N)
+                n′_start = max(1, lo)
                 b₁ = 0.0im
                 b₂ = 0.0im
-                for n′ in max(1, abs(n - n₁)):min(N, n₁ + n)
-                    cg = clebschgordan(n, m, n₁, 1 - m, n′)
-                    b₁ += cg * A1[n′, n]
-                    b₂ += cg * A2[n′, n]
+                for n′ in n′_start:hi
+                    cg = sgn_b * ss[n′] * wbuf[n′ - lo + 1]
+                    b₁ += cg * A1_n[n′, n₁]
+                    b₂ += cg * A2_n[n′, n₁]
                 end
                 B1[n₁, m, n] = b₁
                 B2[n₁, m, n] = b₂
@@ -278,48 +285,109 @@ function expansion_coefficients(𝐓::AxisymmetricTransitionMatrix{CT, N, V, T},
         1:N)
 
     @debug "Calculating g..."
-    g₀₀ = OffsetArray(zeros(2N + 1), 0:(2N))
-    g₀₋₀ = OffsetArray(zeros(2N + 1), 0:(2N))
-    g₂₂ = OffsetArray(zeros(2N + 1), 0:(2N))
-    g₂₋₂ = OffsetArray(zeros(2N + 1), 0:(2N))
-    g₀₂ = OffsetArray(zeros(ComplexF64, 2N + 1), 0:(2N))
+    g₀₀_rows = [zeros(Float64, 2N + 1) for _ in 1:N]
+    g₀₋₀_rows = [zeros(Float64, 2N + 1) for _ in 1:N]
+    g₂₂_rows = [zeros(Float64, 2N + 1) for _ in 1:N]
+    g₂₋₂_rows = [zeros(Float64, 2N + 1) for _ in 1:N]
+    g₀₂_rows = [zeros(ComplexF64, 2N + 1) for _ in 1:N]
 
-    Threads.@threads for l in 0:(2N)
-        for n in 1:N
-            for n′ in max(1, abs(n - l)):min(N, n + l)
-                cg1 = clebschgordan(n, 1, l, 0, n′)
-                sm₀₀ = 0.0
-                sm₀₋₀ = 0.0
+    Threads.@threads for n in 1:N
+        g00 = g₀₀_rows[n]
+        g0m0 = g₀₋₀_rows[n]
+        g22 = g₂₂_rows[n]
+        g2m2 = g₂₋₂_rows[n]
+        g02 = g₀₂_rows[n]
+        w1 = Vector{Float64}(undef, 2N + 2)
+        w2 = Vector{Float64}(undef, 2N + 2)
+        wm = Vector{Float64}(undef, 2N + 2)
+        sm00_vec = zeros(Float64, 2N + 1)
+        sm0m0_vec = zeros(Float64, 2N + 1)
+        sm22_vec = zeros(Float64, 2N + 1)
+        sm2m2_vec = zeros(Float64, 2N + 1)
+        sm02_vec = zeros(ComplexF64, 2N + 1)
 
-                for m in (-min(n, n′)):min(n, n′)
-                    cg = clebschgordan(n, m, l, 0, n′)
-                    sm₀₀ += cg * D₀₀[m, n′, n]
-                    sm₀₋₀ += cg * D₀₋₀[m, n′, n]
+        @inbounds for n′ in 1:N
+            l_lo = abs(n - n′)
+            l_hi = n + n′
+            for l in l_lo:l_hi
+                idx = l + 1
+                sm00_vec[idx] = 0.0
+                sm0m0_vec[idx] = 0.0
+                sm22_vec[idx] = 0.0
+                sm2m2_vec[idx] = 0.0
+                sm02_vec[idx] = 0.0im
+            end
+
+            # cg(n, 1, l, 0, n′) = (-1)^(n′ + 1) * ss[n′] * wig3jj(2n, 2n′, 2l, 2, -2, 0)
+            lo1, hi1 = wig3jj_all_j3!(w1, 2n, 2n′, 2, -2)
+            l1_lo = lo1 >> 1
+            sgn1 = isodd(n′ + 1) ? -1.0 : 1.0
+
+            # Sweep m for sm₀₀, sm₀₋₀ via wig3jj_all_j3!(wm, 2n, 2n′, 2m, -2m)
+            mlim = min(n, n′)
+            for m in (-mlim):mlim
+                d00 = D₀₀[m, n′, n]
+                d0m0 = D₀₋₀[m, n′, n]
+                (d00 == 0.0 && d0m0 == 0.0) && continue
+                lom, him = wig3jj_all_j3!(wm, 2n, 2n′, 2m, -2m)
+                lom > him && continue
+                lm_lo = lom >> 1
+                lm_hi = him >> 1
+                fac = (isodd(n′ + m) ? -1.0 : 1.0) * ss[n′]
+                for l in lm_lo:lm_hi
+                    cg = fac * wm[l - lm_lo + 1]
+                    sm00_vec[l + 1] += cg * d00
+                    sm0m0_vec[l + 1] += cg * d0m0
                 end
+            end
 
-                g₀₀[l] += h[l, n, n′] * cg1 * sm₀₀
-                g₀₋₀[l] += h[l, n, n′] * cg1 * sig[n + n′ + l] * sm₀₋₀
+            for l in l_lo:l_hi
+                cg1 = (lo1 <= 2l <= hi1) ? (sgn1 * ss[n′] * w1[l - l1_lo + 1]) : 0.0
+                hc = h[l, n, n′] * cg1
+                g00[l + 1] += hc * sm00_vec[l + 1]
+                g0m0[l + 1] += hc * sig[n + n′ + l] * sm0m0_vec[l + 1]
+            end
 
-                if l >= 2
-                    cg2 = clebschgordan(n, -1, l, 2, n′)
-                    sm₂₂ = 0.0
-                    sm₂₋₂ = 0.0
-                    sm₀₂ = complex(0.0)
-
-                    for m in max(-n, -n′ + 2):min(n, n′ + 2)
-                        cg = clebschgordan(n, -m, l, 2, n′)
-                        sm₂₂ += cg * D₂₂[m, n′, n]
-                        sm₂₋₂ += cg * D₂₋₂[m, n′, n]
-                        sm₀₂ += cg * D₀₂[m, n′, n]
+            if l_hi >= 2
+                # cg(n, -1, l, 2, n′) = (-1)^(n′ + 1) * ss[n′] * wig3jj(2n, 2n′, 2l, -2, -2, 4)
+                lo2, hi2 = wig3jj_all_j3!(w2, 2n, 2n′, -2, -2)
+                l2_lo = lo2 >> 1
+                for m in max(-n, -n′ + 2):min(n, n′ + 2)
+                    d22 = D₂₂[m, n′, n]
+                    d2m2 = D₂₋₂[m, n′, n]
+                    d02 = D₀₂[m, n′, n]
+                    (d22 == 0.0 && d2m2 == 0.0 && iszero(d02)) && continue
+                    # cg(n, -m, l, 2, n′) = (-1)^(n′ - m) * ss[n′] * wig3jj(2n, 2n′, 2l, -2m, 2m - 4, 4)
+                    lom, him = wig3jj_all_j3!(wm, 2n, 2n′, -2m, 2m - 4)
+                    lom > him && continue
+                    lm_lo = max(2, lom >> 1)
+                    lm_base = lom >> 1
+                    lm_hi = him >> 1
+                    fac = (isodd(n′ - m) ? -1.0 : 1.0) * ss[n′]
+                    for l in lm_lo:lm_hi
+                        cg = fac * wm[l - lm_base + 1]
+                        sm22_vec[l + 1] += cg * d22
+                        sm2m2_vec[l + 1] += cg * d2m2
+                        sm02_vec[l + 1] += cg * d02
                     end
-
-                    g₂₂[l] += h[l, n, n′] * cg2 * sm₂₂
-                    g₂₋₂[l] += h[l, n, n′] * cg2 * sig[n + n′ + l] * sm₂₋₂
-                    g₀₂[l] += -h[l, n, n′] * cg1 * sm₀₂
+                end
+                for l in max(2, l_lo):l_hi
+                    cg1 = (lo1 <= 2l <= hi1) ? (sgn1 * ss[n′] * w1[l - l1_lo + 1]) : 0.0
+                    cg2 = (lo2 <= 2l <= hi2) ? (sgn1 * ss[n′] * w2[l - l2_lo + 1]) : 0.0
+                    hl = h[l, n, n′]
+                    g22[l + 1] += hl * cg2 * sm22_vec[l + 1]
+                    g2m2[l + 1] += hl * cg2 * sig[n + n′ + l] * sm2m2_vec[l + 1]
+                    g02[l + 1] += -hl * cg1 * sm02_vec[l + 1]
                 end
             end
         end
     end
+
+    g₀₀ = OffsetArray(reduce(+, g₀₀_rows; init = zeros(Float64, 2N + 1)), 0:(2N))
+    g₀₋₀ = OffsetArray(reduce(+, g₀₋₀_rows; init = zeros(Float64, 2N + 1)), 0:(2N))
+    g₂₂ = OffsetArray(reduce(+, g₂₂_rows; init = zeros(Float64, 2N + 1)), 0:(2N))
+    g₂₋₂ = OffsetArray(reduce(+, g₂₋₂_rows; init = zeros(Float64, 2N + 1)), 0:(2N))
+    g₀₂ = OffsetArray(reduce(+, g₀₂_rows; init = zeros(ComplexF64, 2N + 1)), 0:(2N))
 
     α₁ = g₀₀ + g₀₋₀
     α₂ = g₂₂ + g₂₋₂
@@ -328,14 +396,7 @@ function expansion_coefficients(𝐓::AxisymmetricTransitionMatrix{CT, N, V, T},
     β₁ = 2real.(g₀₂)
     β₂ = 2imag.(g₀₂)
 
-        return α₁, α₂, α₃, α₄, β₁, β₂
-        finally
-            @sync for i in 1:nthreads
-                StableTasks.@spawnat i + tid_offset wig_temp_free()
-            end
-            wig_table_free()
-        end
-    end
+    return α₁, α₂, α₃, α₄, β₁, β₂
 end
 
 @testitem "Can calculate scattering matrix from axisymmetric T-Matrix" begin
