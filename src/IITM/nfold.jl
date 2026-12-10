@@ -130,6 +130,11 @@ function transition_matrix_iitm(s::AbstractNFoldShape{N, T, CT}, λ, nₘₐₓ,
         nothing
     end
 
+    sym_plane = has_symmetric_plane(s)
+    packed_blks = [_iitm_pack_angular_block(πₘₙ, τ, d, it, Nϑ, T) for it in its]
+    wcε_buf = Matrix{CT}(undef, Nϑ, 4 * nₘₐₓ + 1)
+    wcεinv_buf = Matrix{CT}(undef, Nϑ, 4 * nₘₐₓ + 1)
+
     # Radial recursion
     for (r, wri) in zip(xr, wr)
         @debug "Calculating layer r = $r"
@@ -182,51 +187,52 @@ function transition_matrix_iitm(s::AbstractNFoldShape{N, T, CT}, λ, nₘₐₓ,
         end
 
         # Calculate for each owned rem block
-        for idx in my_blks
-            𝐓, 𝐔, it, degs = 𝐓s[idx], 𝐔s[idx], its[idx], degrees_list[idx]
-            Threads.@threads for (q, (n′, m′)) in it
-                for (p, (n, m)) in it
-                    sig = iseven(m + m′) ? 1 : -1
+        scale_fac = (kr)^2 * T(N) / (2 * T(π))
+        if !isnothing(fourier_coeffs)
+            coeff_ε, coeff_εinv = fourier_coeffs
+            _iitm_transpose_weighted_fourier!(wcε_buf, wcεinv_buf, coeff_ε, coeff_εinv, w, Nϑ, nₘₐₓ)
+            for idx in my_blks
+                𝐓, 𝐔, degs = 𝐓s[idx], 𝐔s[idx], degrees_list[idx]
+                π_blk, τ_blk, d_blk, n_vec, m_vec = packed_blks[idx]
+                _iitm_assemble_U_fourier!(𝐔, π_blk, τ_blk, d_blk, n_vec, m_vec,
+                    wcε_buf, wcεinv_buf, A, a½, scale_fac, sym_plane, Nϑ, nₘₐₓ)
+                𝐓 .= _iitm_riccati_step(CT, 𝐓, 𝐔, 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ, s_curr, s_ratio, degs, wri, k)
+            end
+        else
+            for idx in my_blks
+                𝐓, 𝐔, it, degs = 𝐓s[idx], 𝐔s[idx], its[idx], degrees_list[idx]
+                Threads.@threads for (q, (n′, m′)) in it
+                    for (p, (n, m)) in it
+                        sig = iseven(m + m′) ? 1 : -1
 
-                    if has_symmetric_plane(s)
-                        c = iseven(n + m + n′ + m′) ? 2 : 0
-                        c̃ = 2 - c
-                    else
-                        c = 1
-                        c̃ = 1
-                    end
+                        if sym_plane
+                            c = iseven(n + m + n′ + m′) ? 2 : 0
+                            c̃ = 2 - c
+                        else
+                            c = 1
+                            c̃ = 1
+                        end
 
-                    U = zero(SMatrix{3, 3, CT})
-
-                    for i in 1:Nϑ
-                        pptt = πₘₙ[i, n, m] * πₘₙ[i, n′, m′] + τ[i, n, m] * τ[i, n′, m′]
-                        pttp = πₘₙ[i, n, m] * τ[i, n′, m′] + τ[i, n, m] * πₘₙ[i, n′, m′]
-                        dd = d[i, n, m] * d[i, n′, m′]
-
-                        if isnothing(fourier_coeffs)
+                        U = zero(SMatrix{3, 3, CT})
+                        for i in 1:Nϑ
+                            pptt = πₘₙ[i, n, m] * πₘₙ[i, n′, m′] + τ[i, n, m] * τ[i, n′, m′]
+                            pttp = πₘₙ[i, n, m] * τ[i, n′, m′] + τ[i, n, m] * πₘₙ[i, n′, m′]
+                            dd = d[i, n, m] * d[i, n′, m′]
                             for (j, φ) in enumerate(xφ)
                                 ΔU = @SMatrix [c*pptt -c̃*im*pttp 0
                                                c̃*im*pttp c*pptt 0
                                                0 0 c * a½[n] * a½[n′] * dd/ε[j, i]]
                                 U += w[i] * wφ[j] * cis((m′ - m) * φ) * (ε[j, i] - 1) * ΔU
                             end
-                        else
-                            coeff_ε, coeff_εinv = fourier_coeffs
-                            freq = m′ - m
-                            cε = coeff_ε[freq, i]
-                            cεinv = coeff_εinv[freq, i]
-                            U += w[i] * @SMatrix [c*pptt*cε -c̃*im*pttp*cε 0
-                                           c̃*im*pttp*cε c*pptt*cε 0
-                                           0 0 c * a½[n] * a½[n′] * dd * cεinv]
                         end
+
+                        U *= scale_fac * sig * A[n] * A[n′]
+                        𝐔[(3p - 2):(3p), (3q - 2):(3q)] .= U
                     end
-
-                    U *= (kr)^2 * sig * A[n] * A[n′] * N / 2 / π
-                    𝐔[(3p - 2):(3p), (3q - 2):(3q)] .= U
                 end
-            end
 
-            𝐓 .= _iitm_riccati_step(CT, 𝐓, 𝐔, 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ, s_curr, s_ratio, degs, wri, k)
+                𝐓 .= _iitm_riccati_step(CT, 𝐓, 𝐔, 𝐉ᵈ, 𝐇ᵈ, 𝐆ᵈ, s_curr, s_ratio, degs, wri, k)
+            end
         end
 
         copyto!(s_prev, s_curr)

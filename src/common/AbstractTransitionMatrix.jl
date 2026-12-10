@@ -496,14 +496,7 @@ function expansion_coefficients(𝐓::AbstractTransitionMatrix{CT, N}, λ;
     tid_offset = VERSION >= v"1.11" ? Threads.nthreads(:interactive) : 0
     nthreads = Threads.nthreads()
 
-    return lock(_WIGXJPF_LOCK) do
-        wig_table_init(4N, 3)
-        @sync for i in 1:nthreads
-            StableTasks.@spawnat i + tid_offset wig_thread_temp_init(4N)
-        end
-
-        try
-        @debug "Calculating B and D (streaming)..."
+    @debug "Calculating B and D (streaming)..."
         worker_bytes = sizeof(ComplexF64) *
                        ((4N + 1) * N * (2N + 1) * 4 + N * N * (2N + 1) * 8 +
                         N * (2N + 1) + 4N + (4N + 1) * N)
@@ -524,6 +517,8 @@ function expansion_coefficients(𝐓::AbstractTransitionMatrix{CT, N}, λ;
                     local C = zeros(ComplexF64, N, 2N + 1)
                     local A = zeros(ComplexF64, N, 4)
                     local Ybuf = Matrix{ComplexF64}(undef, 4N + 1, N)
+                    local wbuf = Vector{Float64}(undef, 2N + 2)
+                    local ss_loc = [√(Float64(2n + 1)) for n in 1:N]
                     local D_w = Dpartials[worker]
 
                     for J in jobs
@@ -531,33 +526,51 @@ function expansion_coefficients(𝐓::AbstractTransitionMatrix{CT, N}, λ;
                         for n in max(1, J - N):N
                             npr = max(1, abs(n - J)):min(n + J, N)
                             mr = max(-n, 1 - J):min(n, 1 + J)
-                            @inbounds for n′ in npr
-                                fac = phases[n′ - n + N + 1] * inv_sqrt[n′]
-                                for m in mr
-                                    C[n′, m + N + 1] = clebschgordan(n, m, J, 1 - m, n′) * fac
+                            # Vectorized C[n′, m]: cg(n, m, J, 1-m, n′) * phases[n′-n] / √(2n′+1)
+                            # Notice √(2n′+1) cancels inv_sqrt[n′] identically!
+                            sgn_c = isodd(n - J + 1) ? -1.0 : 1.0
+                            @inbounds for m in mr
+                                mi = m + N + 1
+                                for n′ in npr
+                                    C[n′, mi] = zero(ComplexF64)
+                                end
+                                lo2, hi2 = wig3jj_all_j3!(wbuf, 2n, 2J, 2m, 2 * (1 - m))
+                                lo2 > hi2 && continue
+                                lo = lo2 >> 1
+                                hi = min(hi2 >> 1, N)
+                                for n′ in max(first(npr), lo):hi
+                                    C[n′, mi] = (sgn_c * wbuf[n′ - lo + 1]) * phases[n′ - n + N + 1]
                                 end
                             end
                             ni = n * (n + 1)
                             @inbounds for k in (-J):J
                                 for n′ in npr
-                                    a1 = zero(ComplexF64)
-                                    a2 = zero(ComplexF64)
-                                    a3 = zero(ComplexF64)
-                                    a4 = zero(ComplexF64)
-                                    nj = n′ * (n′ + 1)
-                                    for m₁ in max(-n, -n′ - k):min(n, n′ - k)
-                                        cg = clebschgordan(n, m₁, J, k, n′)
-                                        idx_i = ni + m₁
-                                        idx_j = nj + m₁ + k
-                                        a1 += cg * F[idx_i, idx_j, 1]
-                                        a2 += cg * F[idx_i, idx_j, 2]
-                                        a3 += cg * F[idx_i, idx_j, 3]
-                                        a4 += cg * F[idx_i, idx_j, 4]
+                                    A[n′, 1] = zero(ComplexF64)
+                                    A[n′, 2] = zero(ComplexF64)
+                                    A[n′, 3] = zero(ComplexF64)
+                                    A[n′, 4] = zero(ComplexF64)
+                                end
+                                # Vectorized A[n′, 1:4] via wig3jj_all_j3! across ALL n′!
+                                m1_lo = max(-n, -N - k)
+                                m1_hi = min(n, N - k)
+                                for m₁ in m1_lo:m1_hi
+                                    lo2, hi2 = wig3jj_all_j3!(wbuf, 2n, 2J, 2m₁, 2k)
+                                    lo2 > hi2 && continue
+                                    lo = lo2 >> 1
+                                    hi = min(hi2 >> 1, last(npr))
+                                    n′_lo = max(first(npr), lo)
+                                    n′_lo > hi && continue
+                                    sgn_a = isodd(n - J + m₁ + k) ? -1.0 : 1.0
+                                    idx_i = ni + m₁
+                                    m1k = m₁ + k
+                                    for n′ in n′_lo:hi
+                                        cg = sgn_a * ss_loc[n′] * wbuf[n′ - lo + 1]
+                                        idx_j = n′ * (n′ + 1) + m1k
+                                        A[n′, 1] += cg * F[idx_i, idx_j, 1]
+                                        A[n′, 2] += cg * F[idx_i, idx_j, 2]
+                                        A[n′, 3] += cg * F[idx_i, idx_j, 3]
+                                        A[n′, 4] += cg * F[idx_i, idx_j, 4]
                                     end
-                                    A[n′, 1] = a1
-                                    A[n′, 2] = a2
-                                    A[n′, 3] = a3
-                                    A[n′, 4] = a4
                                 end
                                 ki = k + 2N + 1
                                 for m in mr
@@ -630,60 +643,111 @@ function expansion_coefficients(𝐓::AbstractTransitionMatrix{CT, N}, λ;
         @debug "Calculating g..."
         h_const = λ^2 / (Cˢᶜᵃ * 4 * π)
         ss = [√(Float64(2n + 1)) for n in 1:N]
-        g = zeros(ComplexF64, 8, 2N + 1)
+        g_rows = [zeros(ComplexF64, 8, 2N + 1) for _ in 1:N]
 
-        Threads.@threads for l in 0:(2N)
-            hl = (2l + 1) * h_const
-            g1 = zero(ComplexF64); g2 = zero(ComplexF64); g3 = zero(ComplexF64)
-            g4 = zero(ComplexF64); g5 = zero(ComplexF64); g6 = zero(ComplexF64)
-            g7 = zero(ComplexF64); g8 = zero(ComplexF64)
-            @inbounds for n in 1:N
-                ssn = ss[n]
-                for n′ in max(1, abs(n - l)):min(n + l, N)
-                    cg1 = clebschgordan(n, 1, l, 0, n′)
-                    h_val = hl * ssn / ss[n′]
-                    parity = isodd(n + n′ + l) ? -1.0 : 1.0
-                    sm1 = zero(ComplexF64); sm2 = zero(ComplexF64); sm3 = zero(ComplexF64)
-                    for m in (-min(n, n′)):min(n, n′)
-                        cg = clebschgordan(n, m, l, 0, n′)
-                        mi = m + N + 1
-                        sm1 += cg * D[n, n′, mi, 1]
-                        sm2 += cg * D[n, n′, mi, 2]
-                        sm3 += cg * D[n, n′, mi, 3]
+        Threads.@threads for n in 1:N
+            gn = g_rows[n]
+            ssn = ss[n]
+            w1 = Vector{Float64}(undef, 2N + 2)
+            w2 = Vector{Float64}(undef, 2N + 2)
+            wm = Vector{Float64}(undef, 2N + 2)
+            sm = zeros(ComplexF64, 8, 2N + 1)
+
+            @inbounds for n′ in 1:N
+                l_lo = abs(n - n′)
+                l_hi = n + n′
+                ssnp = ss[n′]
+                ratio_s = ssn / ssnp
+                for l in l_lo:l_hi
+                    li = l + 1
+                    for ch in 1:8
+                        sm[ch, li] = zero(ComplexF64)
                     end
-                    hc1 = h_val * cg1
-                    g1 += hc1 * sm1
-                    g2 += hc1 * parity * sm2
-                    g3 += hc1 * sm3
+                end
 
-                    if l ≥ 2
-                        cg2 = clebschgordan(n, -1, l, 2, n′)
-                        sm4 = zero(ComplexF64); sm5 = zero(ComplexF64)
-                        sm6 = zero(ComplexF64); sm7 = zero(ComplexF64)
-                        sm8 = zero(ComplexF64)
-                        for m in max(-n, -n′ + 2):min(n, n′ + 2)
-                            cg = clebschgordan(n, -m, l, 2, n′)
-                            mi = m + N + 1
-                            sm4 += cg * D[n, n′, mi, 4]
-                            sm5 += cg * D[n, n′, mi, 5]
-                            sm6 += cg * D[n, n′, mi, 6]
-                            sm7 += cg * D[n, n′, mi, 7]
-                            sm8 += cg * D[n, n′, mi, 8]
+                # cg(n, 1, l, 0, n′) = (-1)^(n′ + 1) * ss[n′] * wig3jj(2n, 2n′, 2l, 2, -2, 0)
+                lo1, hi1 = wig3jj_all_j3!(w1, 2n, 2n′, 2, -2)
+                l1_lo = lo1 >> 1
+                sgn1 = isodd(n′ + 1) ? -1.0 : 1.0
+
+                mlim = min(n, n′)
+                for m in (-mlim):mlim
+                    mi = m + N + 1
+                    d1 = D[n, n′, mi, 1]
+                    d2 = D[n, n′, mi, 2]
+                    d3 = D[n, n′, mi, 3]
+                    (iszero(d1) && iszero(d2) && iszero(d3)) && continue
+                    lom, him = wig3jj_all_j3!(wm, 2n, 2n′, 2m, -2m)
+                    lom > him && continue
+                    lm_lo = lom >> 1
+                    lm_hi = him >> 1
+                    fac = (isodd(n′ + m) ? -1.0 : 1.0) * ssnp
+                    c1 = fac * d1; c2 = fac * d2; c3 = fac * d3
+                    for l in lm_lo:lm_hi
+                        w = wm[l - lm_lo + 1]
+                        li = l + 1
+                        sm[1, li] += w * c1
+                        sm[2, li] += w * c2
+                        sm[3, li] += w * c3
+                    end
+                end
+
+                for l in l_lo:l_hi
+                    cg1 = (lo1 <= 2l <= hi1) ? (sgn1 * ssnp * w1[l - l1_lo + 1]) : 0.0
+                    hc1 = (2l + 1) * h_const * ratio_s * cg1
+                    parity = isodd(n + n′ + l) ? -1.0 : 1.0
+                    li = l + 1
+                    gn[1, li] += hc1 * sm[1, li]
+                    gn[2, li] += hc1 * parity * sm[2, li]
+                    gn[3, li] += hc1 * sm[3, li]
+                end
+
+                if l_hi >= 2
+                    lo2, hi2 = wig3jj_all_j3!(w2, 2n, 2n′, -2, -2)
+                    l2_lo = lo2 >> 1
+                    for m in max(-n, -n′ + 2):min(n, n′ + 2)
+                        mi = m + N + 1
+                        d4 = D[n, n′, mi, 4]; d5 = D[n, n′, mi, 5]
+                        d6 = D[n, n′, mi, 6]; d7 = D[n, n′, mi, 7]; d8 = D[n, n′, mi, 8]
+                        (iszero(d4) && iszero(d5) && iszero(d6) && iszero(d7) && iszero(d8)) && continue
+                        lom, him = wig3jj_all_j3!(wm, 2n, 2n′, -2m, 2m - 4)
+                        lom > him && continue
+                        lm_base = lom >> 1
+                        lm_lo = max(2, lm_base)
+                        lm_hi = him >> 1
+                        fac = (isodd(n′ - m) ? -1.0 : 1.0) * ssnp
+                        c4 = fac * d4; c5 = fac * d5; c6 = fac * d6; c7 = fac * d7; c8 = fac * d8
+                        for l in lm_lo:lm_hi
+                            w = wm[l - lm_base + 1]
+                            li = l + 1
+                            sm[4, li] += w * c4
+                            sm[5, li] += w * c5
+                            sm[6, li] += w * c6
+                            sm[7, li] += w * c7
+                            sm[8, li] += w * c8
                         end
+                    end
+                    for l in max(2, l_lo):l_hi
+                        cg1 = (lo1 <= 2l <= hi1) ? (sgn1 * ssnp * w1[l - l1_lo + 1]) : 0.0
+                        cg2 = (lo2 <= 2l <= hi2) ? (sgn1 * ssnp * w2[l - l2_lo + 1]) : 0.0
+                        h_val = (2l + 1) * h_const * ratio_s
+                        hc1 = h_val * cg1
                         hc2 = h_val * cg2
-                        g4 += hc2 * sm4
-                        g5 += hc2 * parity * sm5
-                        g6 += hc2 * sm6
-                        g7 -= hc1 * sm7
-                        g8 -= hc1 * parity * sm8
+                        parity = isodd(n + n′ + l) ? -1.0 : 1.0
+                        li = l + 1
+                        gn[4, li] += hc2 * sm[4, li]
+                        gn[5, li] += hc2 * parity * sm[5, li]
+                        gn[6, li] += hc2 * sm[6, li]
+                        gn[7, li] -= hc1 * sm[7, li]
+                        gn[8, li] -= hc1 * parity * sm[8, li]
                     end
                 end
             end
-            @inbounds begin
-                g[1, l + 1] = g1; g[2, l + 1] = g2; g[3, l + 1] = g3
-                g[4, l + 1] = g4; g[5, l + 1] = g5; g[6, l + 1] = g6
-                g[7, l + 1] = g7; g[8, l + 1] = g8
-            end
+        end
+
+        g = g_rows[1]
+        for n in 2:N
+            g .+= g_rows[n]
         end
 
         α₁ = OffsetArray([0.5 * real(g[1, i] + 2g[2, i] + g[3, i]) for i in 1:(2N + 1)], 0:(2N))
@@ -701,13 +765,6 @@ function expansion_coefficients(𝐓::AbstractTransitionMatrix{CT, N}, λ;
         else
             return α₁, α₂, α₃, α₄, β₁, β₂
         end
-        finally
-            @sync for i in 1:nthreads
-                StableTasks.@spawnat i + tid_offset wig_temp_free()
-            end
-            wig_table_free()
-        end
-    end
 end
 
 @doc raw"""

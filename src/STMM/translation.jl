@@ -390,57 +390,58 @@ function _build_cluster_gaunt_tables(N_max::Int)
     p0_B = zeros(Int32, M, M)
     cnt_B = zeros(Int32, M, M)
 
-    lock(_WIGXJPF_LOCK) do
-        wig_table_init(2 * (2N_max + 2), 3)
-        wig_temp_init(2 * (2N_max + 2))
-        try
-            @inbounds for j in 1:M
-                n, m = modes[j]
-                for i in 1:M
-                    ν, μ = modes[i]
-                    q = m - μ
-                    aq = abs(q)
-                    pref = (isodd(μ) ? -1.0 : 1.0) * 0.5 *
-                           sqrt(Float64((2n + 1) * (2ν + 1)) /
-                                Float64(n * (n + 1) * ν * (ν + 1)))
+    w0_buf = Vector{Float64}(undef, 2N_max + 2)
+    wm_buf = Vector{Float64}(undef, 2N_max + 2)
+    @inbounds for j in 1:M
+        n, m = modes[j]
+        for i in 1:M
+            ν, μ = modes[i]
+            q = m - μ
+            aq = abs(q)
+            pref = (isodd(μ) ? -1.0 : 1.0) * 0.5 *
+                   sqrt(Float64((2n + 1) * (2ν + 1)) /
+                        Float64(n * (n + 1) * ν * (ν + 1)))
 
-                    # A terms: p ∈ [abs(n-ν), n+ν], p >= |q|, n + ν + p even
-                    p_lo_a = max(abs(n - ν), aq)
-                    if isodd(n + ν + p_lo_a)
-                        p_lo_a += 1
-                    end
-                    p0_A[i, j] = Int32(p_lo_a)
-                    ka = 0
-                    for p in p_lo_a:2:(n + ν)
-                        ka += 1
-                        g = (2p + 1) * wig3jj(2n, 2ν, 2p, 0, 0, 0) *
-                            wig3jj(2n, 2ν, 2p, 2m, -2μ, -2q)
-                        cA[ka, i, j] = pref * (im^(ν - n + p)) *
-                                       Float64(n * (n + 1) + ν * (ν + 1) - p * (p + 1)) * g
-                    end
-                    cnt_A[i, j] = Int32(ka)
+            lo0_2, hi0_2 = wig3jj_all_j3!(w0_buf, 2n, 2ν, 0, 0)
+            lom_2, him_2 = wig3jj_all_j3!(wm_buf, 2n, 2ν, 2m, -2μ)
+            lo0 = lo0_2 >> 1
+            lom = lom_2 >> 1
 
-                    # B terms: p ∈ [abs(n-ν)+1, n+ν-1], p >= |q|, n + ν + p odd
-                    p_lo_b = max(abs(n - ν) + 1, aq)
-                    if iseven(n + ν + p_lo_b)
-                        p_lo_b += 1
-                    end
-                    p0_B[i, j] = Int32(p_lo_b)
-                    kb = 0
-                    for p in p_lo_b:2:(n + ν - 1)
-                        kb += 1
-                        gB = (2p + 1) *
-                             sqrt(Float64((p * p - (n - ν)^2) * ((n + ν + 1)^2 - p * p))) *
-                             wig3jj(2n, 2ν, 2 * (p - 1), 0, 0, 0) *
-                             wig3jj(2n, 2ν, 2p, 2m, -2μ, -2q)
-                        cB[kb, i, j] = pref * (im^(ν - n + p)) * gB
-                    end
-                    cnt_B[i, j] = Int32(kb)
-                end
+            # A terms: p ∈ [abs(n-ν), n+ν], p >= |q|, n + ν + p even
+            p_lo_a = max(abs(n - ν), aq)
+            if isodd(n + ν + p_lo_a)
+                p_lo_a += 1
             end
-        finally
-            wig_temp_free()
-            wig_table_free()
+            p0_A[i, j] = Int32(p_lo_a)
+            ka = 0
+            for p in p_lo_a:2:(n + ν)
+                ka += 1
+                w0 = (lo0_2 <= 2p <= hi0_2) ? w0_buf[p - lo0 + 1] : 0.0
+                wm = (lom_2 <= 2p <= him_2) ? wm_buf[p - lom + 1] : 0.0
+                g = (2p + 1) * w0 * wm
+                cA[ka, i, j] = pref * (im^(ν - n + p)) *
+                               Float64(n * (n + 1) + ν * (ν + 1) - p * (p + 1)) * g
+            end
+            cnt_A[i, j] = Int32(ka)
+
+            # B terms: p ∈ [abs(n-ν)+1, n+ν-1], p >= |q|, n + ν + p odd
+            p_lo_b = max(abs(n - ν) + 1, aq)
+            if iseven(n + ν + p_lo_b)
+                p_lo_b += 1
+            end
+            p0_B[i, j] = Int32(p_lo_b)
+            kb = 0
+            for p in p_lo_b:2:(n + ν - 1)
+                kb += 1
+                pm1 = p - 1
+                w0 = (lo0_2 <= 2pm1 <= hi0_2) ? w0_buf[pm1 - lo0 + 1] : 0.0
+                wm = (lom_2 <= 2p <= him_2) ? wm_buf[p - lom + 1] : 0.0
+                gB = (2p + 1) *
+                     sqrt(Float64((p * p - (n - ν)^2) * ((n + ν + 1)^2 - p * p))) *
+                     w0 * wm
+                cB[kb, i, j] = pref * (im^(ν - n + p)) * gB
+            end
+            cnt_B[i, j] = Int32(kb)
         end
     end
     return cA, cB, p0_A, cnt_A, p0_B, cnt_B

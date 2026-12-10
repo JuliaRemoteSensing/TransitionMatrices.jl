@@ -112,6 +112,11 @@ function transition_matrix_iitm(s::AbstractShape{T, CT}, λ, nₘₐₓ, Nr, Nϑ
         nothing
     end
 
+    sym_plane = has_symmetric_plane(s)
+    π_blk, τ_blk, d_blk, n_vec, m_vec = _iitm_pack_angular_block(πₘₙ, τ, d, collect(enumerate(it)), Nϑ, T)
+    wcε_buf = Matrix{CT}(undef, Nϑ, 4 * nₘₐₓ + 1)
+    wcεinv_buf = Matrix{CT}(undef, Nϑ, 4 * nₘₐₓ + 1)
+
     # Radial recursion
     for (r, wri) in zip(xr, wr)
         @debug "Calculating layer r = $r"
@@ -157,45 +162,41 @@ function transition_matrix_iitm(s::AbstractShape{T, CT}, λ, nₘₐₓ, Nr, Nϑ
             continue
         end
 
-        Threads.@threads for (q, (n′, m′)) in enumerate(it)
-            for (p, (n, m)) in enumerate(it)
-                sig = iseven(m + m′) ? 1 : -1
+        scale_fac = (kr)^2 / (2 * T(π))
+        if !isnothing(fourier_coeffs)
+            coeff_ε, coeff_εinv = fourier_coeffs
+            _iitm_transpose_weighted_fourier!(wcε_buf, wcεinv_buf, coeff_ε, coeff_εinv, w, Nϑ, nₘₐₓ)
+            _iitm_assemble_U_fourier!(𝐔, π_blk, τ_blk, d_blk, n_vec, m_vec,
+                wcε_buf, wcεinv_buf, A, a½, scale_fac, sym_plane, Nϑ, nₘₐₓ)
+        else
+            Threads.@threads for (q, (n′, m′)) in enumerate(it)
+                for (p, (n, m)) in enumerate(it)
+                    sig = iseven(m + m′) ? 1 : -1
 
-                if has_symmetric_plane(s)
-                    c = iseven(n + m + n′ + m′) ? 2 : 0
-                    c̃ = 2 - c
-                else
-                    c = 1
-                    c̃ = 1
-                end
+                    if sym_plane
+                        c = iseven(n + m + n′ + m′) ? 2 : 0
+                        c̃ = 2 - c
+                    else
+                        c = 1
+                        c̃ = 1
+                    end
 
-                U = zero(SMatrix{3, 3, CT})
-
-                for i in 1:Nϑ
-                    pptt = πₘₙ[i, n, m] * πₘₙ[i, n′, m′] + τ[i, n, m] * τ[i, n′, m′]
-                    pttp = πₘₙ[i, n, m] * τ[i, n′, m′] + τ[i, n, m] * πₘₙ[i, n′, m′]
-                    dd = d[i, n, m] * d[i, n′, m′]
-
-                    if isnothing(fourier_coeffs)
+                    U = zero(SMatrix{3, 3, CT})
+                    for i in 1:Nϑ
+                        pptt = πₘₙ[i, n, m] * πₘₙ[i, n′, m′] + τ[i, n, m] * τ[i, n′, m′]
+                        pttp = πₘₙ[i, n, m] * τ[i, n′, m′] + τ[i, n, m] * πₘₙ[i, n′, m′]
+                        dd = d[i, n, m] * d[i, n′, m′]
                         for (j, φ) in enumerate(xφ)
                             ΔU = @SMatrix [c*pptt -c̃*im*pttp 0
                                            c̃*im*pttp c*pptt 0
                                            0 0 c * a½[n] * a½[n′] * dd/ε[j, i]]
                             U += w[i] * wφ * cis((m′ - m) * φ) * (ε[j, i] - 1) * ΔU
                         end
-                    else
-                        coeff_ε, coeff_εinv = fourier_coeffs
-                        freq = m′ - m
-                        cε = coeff_ε[freq, i]
-                        cεinv = coeff_εinv[freq, i]
-                        U += w[i] * @SMatrix [c*pptt*cε -c̃*im*pttp*cε 0
-                                       c̃*im*pttp*cε c*pptt*cε 0
-                                       0 0 c * a½[n] * a½[n′] * dd * cεinv]
                     end
-                end
 
-                U *= (kr)^2 * sig * A[n] * A[n′] / 2 / π
-                𝐔[(3p - 2):(3p), (3q - 2):(3q)] .= U
+                    U *= scale_fac * sig * A[n] * A[n′]
+                    𝐔[(3p - 2):(3p), (3q - 2):(3q)] .= U
+                end
             end
         end
 
