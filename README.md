@@ -144,7 +144,7 @@ paper:
 
 > Y. Xiong and Z. Wu, *TransitionMatrices.jl: An Open-Source IITM-Based Framework
 > for Electromagnetic Scattering Simulation of Nonspherical Atmospheric Particles
-> and Remote-Sensing Forward Modeling*, Comput. Phys. Commun. 110439 (2026),
+> and Remote-Sensing Forward Modeling*, Comput. Phys. Commun. **330**, 110439 (2027),
 > [doi:10.1016/j.cpc.2026.110439](https://doi.org/10.1016/j.cpc.2026.110439)
 
 BibTeX entries for the paper and the software are provided in
