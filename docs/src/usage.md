@@ -446,6 +446,20 @@ slv, reason = recommend_solver(shape, λ; backend = CPUBackend(), rtol = 1e-4, e
 𝐓 = transition_matrix(shape, λ, slv)
 ```
 
+## Boundary-matching solvers (SVM / PMM) and residual diagnostics
+
+For axisymmetric scatterers supporting `gaussquad`, `TransitionMatrices.jl`
+provides direct boundary-matching solvers (`SVM`, `PMM`, `PMMGuidedIITM <: AbstractFixedSolver`)
+and posterior tangential E/H boundary-residual diagnostics (`src/PMM/`):
+
+```julia
+s = Spheroid(0.8, 1.2, 1.5 + 0.02im)
+𝐓_pmm = transition_matrix(s, 2π, PMM(6, 96))
+𝐓_svm = transition_matrix(s, 2π, SVM(6, 96))
+diag  = residual_diagnostics(𝐓_pmm, s, 2π, 6, 96)
+gate  = diagnose_pmm_applicability(s, 2π, 6; ngauss = 96)
+```
+
 ## Multi-particle clusters / aggregates (STMM)
 
 `TransitionMatrices.jl` implements a general Superposition T-Matrix Method

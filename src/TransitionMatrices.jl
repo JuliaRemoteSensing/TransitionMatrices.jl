@@ -6,7 +6,7 @@ using FastGaussQuadrature: FastGaussQuadrature
 import FFTW
 using ForwardDiff: ForwardDiff
 using GenericLinearAlgebra: Diagonal, GenericLinearAlgebra, cond, inv
-using LinearAlgebra: I, LU, dot, lu, lu!, mul!, norm
+using LinearAlgebra: I, LU, dot, lu, lu!, mul!, norm, qr
 using OffsetArrays: OffsetArray
 using Rotations: Angle2d, Rotation, RotMatrix2, RotZYZ
 using StableTasks: StableTasks
@@ -30,6 +30,7 @@ include("EBCM/index.jl")
 include("IITM/index.jl")
 include("SIE/index.jl")
 include("solvers.jl")
+include("PMM/index.jl")
 include("STMM/index.jl")
 include("recommend.jl")
 include("io.jl")
@@ -62,6 +63,15 @@ export OrderDegreeIterator, rotate, amplitude_matrix, phase_matrix, scattering_m
        AbstractDistribution, SerialDistribution, MPIDistribution, mpi_distribution,
        AbstractSolver, AbstractFixedSolver, EBCM, IITM, ConformalIITM, ShMatrix,
        SurfaceIntegral, AdaptiveSurfaceIntegral, ClusterTMatrix,
+       SVM, PMM, PMMGuidedIITM,
+       BoundarySystemM, ResidualDiagnostics, PmmApplicability,
+       CorrectionResult, SelectionResult,
+       boundary_system_m, svm_tmatrix, pmm_tmatrix, solve_svm_block, solve_pmm_block,
+       boundary_residual, projected_boundary_residual, residual_diagnostics,
+       diagnose_pmm_applicability, residual_corrected_iitm,
+       pmm_residual_corrected_tmatrix, pmm_guided_iitm, auto_tmatrix,
+       trust_blend_tmatrix, truncate_tmatrix,
+       relative_tmatrix_error, mueller_relative_error, cross_section_relative_errors,
        cluster_transition_matrix, cluster_scattering_properties, vswf_translation_matrix,
        recommend_solver,
        Iterative, ConvergencePolicy,

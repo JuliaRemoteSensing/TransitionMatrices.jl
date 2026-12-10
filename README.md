@@ -46,13 +46,14 @@ g    = asymmetry_parameter(𝐓, 2π)
 
 - Calculate the T-Matrix of various types of scatterers
   - Homogeneous spheres (via `bhmie`) and coated spheres (via `bhcoat`)
-  - Homogeneous axisymmetric shapes (via EBCM, stabilized `F⁺` EBCM, Sh-matrix, IITM, and `ConformalIITM`)
+  - Homogeneous axisymmetric shapes (via EBCM, stabilized `F⁺` EBCM, Sh-matrix, boundary-matching `SVM`/`PMM`/`PMMGuidedIITM` + `boundary_residual` diagnostics, IITM, and `ConformalIITM`)
     - Spheroids, Cylinders, Chebyshev particles, and revolved super-spheroids (`SuperSpheroidRevolved`)
   - Non-axisymmetric, faceted, and internally inhomogeneous shapes (via IITM, `ConformalIITM`, `SurfaceIntegral`, and `AdaptiveSurfaceIntegral`)
     - Regular `N`-fold prisms (`Prism`), pyramid-capped bullets (`Bullet`), `SuperSpheroid`, `SuperEllipsoid`, `GaussianRandomSphere`, and two-interface `CoreShellShape`
   - Multi-particle clusters & arbitrary non-spherical aggregates (`src/STMM/`: `ClusterShape`, `ClusterTMatrix`, `cluster_transition_matrix`, `cluster_scattering_properties`, `vswf_translation_matrix`)
     - Exact `O(N³)` Mackowski/Chew axial recurrence, Rotation–Axial–Rotation `:gmres`, SMUTHI-style `O(N_p N²)` VRAM on-the-fly GPU coupling, MSTM v4 octree `:fmm`, FaSTMM diagonal plane-wave `:mlfma`, and Fibonacci QMC plane-wave orientation averaging
   - Transparent solver recommendation via `recommend_solver(shape, λ; backend, rtol, explain)`
+  - Seamless geometry & physical dielectric companion via [`ParticleModels.jl`](https://github.com/JuliaRemoteSensing/ParticleModels.jl)
 - Portable GPU (`KernelAbstractions.jl`: Apple Metal, CUDA, AMDGPU) and distributed MPI (`MPI.jl`) extensions with zero core dependencies
 - Calculate far-field scattering properties and near-field maps using the T-Matrix
   - Cross sections, single scattering albedo (SSA), and asymmetry parameter
@@ -68,6 +69,54 @@ g    = asymmetry_parameter(𝐓, 2π)
   - Analytical fixed-geometry IITM material/wavelength slices for axisymmetric,
     n-fold, and arbitrary-shape solvers
   - Implicit-adjoint SIE linearization (`SIELinearization`) for smooth non-axisymmetric shapes and eccentric core-shell particles
+
+## Method Overview & Relationships
+
+```mermaid
+flowchart TB
+    subgraph Input["1. Scatterer Definition"]
+        direction LR
+        PM["ParticleModels.jl<br/>(Optional Geometry &amp; Dielectrics)"] -.->|weakdep ext| SH["AbstractShape<br/>Spheroid · Cylinder · Chebyshev<br/>Prism · Bullet · SuperSpheroid<br/>GaussianRandomSphere · CoreShellShape"]
+        CL["ClusterShape / ParticleEnsemble<br/>(Multi-Particle Aggregates)"]
+    end
+
+    REC["recommend_solver(shape, λ; backend, rtol)"]
+    SH --> REC
+
+    subgraph Single["2. Single-Particle T-Matrix Solvers"]
+        direction LR
+        MIE["Mie / Coated Sphere<br/>bhmie · bhcoat"]
+        EBCM["EBCM &amp; Sh-Matrix<br/>EBCM(stable=true F⁺)<br/>ShMatrix (fast λ/m sweeps)"]
+        PMM["Boundary Matching<br/>SVM · PMM<br/>boundary_residual gate"]
+        IITM["Invariant Imbedding<br/>IITM · ConformalIITM<br/>(large / faceted / inhomogeneous)"]
+        SIE["Surface Integral (Müller)<br/>SurfaceIntegral · AdaptiveSIE<br/>(:lu · :gmres · :mlfma)"]
+
+        PMM -->|"residual-gated refinement (PMMGuidedIITM)<br/>&amp; selector fallback (auto_tmatrix)"| IITM
+        MIE -.->|"inscribed-sphere seed"| IITM
+        SIE -.->|"hybrid IITM feedback"| IITM
+    end
+
+    REC --> MIE & EBCM & IITM & SIE
+    SH --> PMM
+
+    subgraph Multi["3. Multi-Particle Superposition (STMM)"]
+        STMM["ClusterTMatrix / cluster_transition_matrix<br/>:lu · :gmres · :fmm (MSTM) · :mlfma (FaSTMM)<br/>SMUTHI GPU · cluster_scattering_properties (QMC)"]
+    end
+
+    Single -->|"monomer T-matrices (deduplicated &amp; rotated)"| STMM
+    CL --> STMM
+
+    subgraph Post["4. Outputs, Derivatives &amp; Backends"]
+        direction LR
+        OBS["Far-Field Observables<br/>Cext · Csca · Cabs · ω · g<br/>scattering_matrix · orientation_average"]
+        NF["Near-Field<br/>vswf · total_field<br/>internal_field (via shape/EBCM)"]
+        LIN["Differentiable T-Matrix<br/>Mie · EBCM · IITM · SIE<br/>Linearization / Jacobians"]
+        IO["Backends &amp; I/O<br/>CPU · GPU (KA) · MPI<br/>Double64 · Float128 · Arb (Mie/EBCM/IITM/SIE)<br/>HDF5 (.tmat.h5)"]
+    end
+
+    Single --> OBS & NF & LIN & IO
+    STMM --> OBS & IO
+```
 
 Compared to existing packages, `TransitionMatrices.jl` is special in that it is generic and supports various floating-point types, e.g.:
 
@@ -161,6 +210,29 @@ in-source docstrings and comments point to the specific equations used.
 - The term-by-term radial integration reuses the `F⁺` projection of Somerville
   et al. (2013) and the Riccati–Bessel power series of
   [DLMF §10.53](https://dlmf.nist.gov/10.53).
+
+**Boundary-matching methods (SVM / PMM) & residual diagnostics** (`SVM`, `PMM`, `PMMGuidedIITM`, `boundary_residual`, `diagnose_pmm_applicability`)
+
+- T. Oguchi, *Attenuation and phase rotation of radio waves due to rain:
+  Calculations at 19.3 and 34.8 GHz*, Radio Sci. **8**(1), 31–38 (1973),
+  [doi:10.1029/RS008i001p00031](https://doi.org/10.1029/RS008i001p00031) —
+  classic point-matching method for axisymmetric scatterers.
+- J. A. Morrison & M.-J. Cross, *Scattering of a plane electromagnetic wave by
+  axisymmetric raindrops*, Bell Syst. Tech. J. **53**(6), 955–1019 (1974),
+  [doi:10.1002/j.1538-7305.1974.tb02778.x](https://doi.org/10.1002/j.1538-7305.1974.tb02778.x)
+  — least-squares point-matching formulation for axisymmetric particles.
+- S. Asano & G. Yamamoto, *Light scattering by a spheroidal particle*,
+  Appl. Opt. **14**(1), 29–49 (1975),
+  [doi:10.1364/AO.14.000029](https://doi.org/10.1364/AO.14.000029), and
+  N. V. Voshchinnikov & V. G. Farafonov, *Optical properties of spheroidal
+  particles*, Astrophys. Space Sci. **204**, 19–86 (1993),
+  [doi:10.1007/BF00658095](https://doi.org/10.1007/BF00658095) — separation of
+  variables method (SVM).
+- T. A. Nieminen, H. Rubinsztein-Dunlop & N. R. Heckenberg, *Calculation of the
+  T-matrix: general considerations and application of the point-matching method*,
+  JQSRT **79–80**, 1019–1029 (2003),
+  [doi:10.1016/S0022-4073(02)00336-9](https://doi.org/10.1016/S0022-4073(02)00336-9)
+  — weighted point-matching T-matrix computation and boundary residual checks.
 
 **Invariant Imbedding T-Matrix (IITM)** (axisymmetric, N-fold, and arbitrary shapes)
 
