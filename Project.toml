@@ -36,7 +36,7 @@ TransitionMatricesQuadmathExt = "Quadmath"
 
 [compat]
 Arblib = "1"
-DoubleFloats = "1"
+DoubleFloats = "1, 2"
 FFTW = "1"
 FastGaussQuadrature = "1"
 ForwardDiff = "1"
